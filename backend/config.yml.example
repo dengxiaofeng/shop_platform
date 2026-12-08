@@ -1,0 +1,39 @@
+app:
+  secret_key: change-me
+
+database:
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: your-password
+  name: shop_platform
+  charset: utf8mb4
+  # 也可直接写完整连接串：
+  # url: mysql+pymysql://user:pass@host:3306/shop_platform?charset=utf8mb4
+
+jwt:
+  secret_key: change-me-too
+  access_token_minutes: 30
+  refresh_token_days: 7
+
+redis:
+  url: redis://127.0.0.1:6379/0
+
+celery:
+  broker_url: redis://127.0.0.1:6379/0
+  result_backend: redis://127.0.0.1:6379/1
+
+s3:
+  endpoint: http://127.0.0.1:9000
+  access_key: minioadmin
+  secret_key: minioadmin
+  bucket: shop-platform
+  region: us-east-1
+
+cors:
+  origins:
+    - http://localhost:3000
+
+admin:
+  username: admin
+  initial_password: Admin@123456

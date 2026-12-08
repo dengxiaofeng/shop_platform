@@ -1,0 +1,1608 @@
+import re
+
+from flask import Blueprint, Flask
+
+from app.common.auth import login_required, permission_required
+from app.common.response import fail, ok
+from app.services.access import get_user_access, serialize_access
+from app.services.tokens import issue_session, revoke_session, rotate_session
+
+# permission "*" means any authenticated user.
+# "a|b" means either permission is enough.
+STUBS = [
+    ("GET", "/products/export", "product.export"),
+    ("POST", "/products/batch-import", "product.import"),
+    ("POST", "/products/batch-update", "product.update"),
+    ("POST", "/products/batch-delete", "product.archive"),
+    ("PUT", "/products/<int:product_id>", "product.update"),
+    ("DELETE", "/products/<int:product_id>", "product.archive"),
+    ("POST", "/products/<int:product_id>/submit-review", "product.update"),
+    ("POST", "/products/<int:product_id>/review", "product.review"),
+    ("POST", "/files/uploads", "product.create|menu.ai.recognition"),
+    ("GET", "/ai/tasks", "menu.ai.records"),
+    ("POST", "/ai/product-match", "menu.ai.recognition"),
+    ("POST", "/platforms/accounts", "account.authorize"),
+    ("PUT", "/platforms/accounts/<int:account_id>", "account.authorize"),
+    ("DELETE", "/platforms/accounts/<int:account_id>", "account.authorize"),
+    ("POST", "/platforms/accounts/<int:account_id>/authorize", "account.authorize"),
+    ("POST", "/platforms/accounts/<int:account_id>/refresh", "account.authorize"),
+    ("POST", "/platforms/accounts/<int:account_id>/batch-unpublish", "publishing.store_unpublish"),
+    ("GET", "/platforms/accounts/<int:account_id>/mappings", "menu.platforms.mappings"),
+    ("PUT", "/platforms/accounts/<int:account_id>/mappings", "menu.platforms.mappings"),
+    ("POST", "/publishing/validate", "publishing.publish"),
+    ("GET", "/publishing/tasks", "menu.publishing.records"),
+    ("POST", "/publishing/tasks", "publishing.publish"),
+    ("GET", "/publishing/tasks/<int:task_id>", "menu.publishing.records"),
+    ("GET", "/platform-products/<int:listing_id>", "menu.publishing.records"),
+    ("POST", "/platform-products/publish", "publishing.publish"),
+    ("POST", "/platform-products/unpublish", "publishing.unpublish"),
+    ("POST", "/platform-products/batch-publish", "publishing.publish"),
+    ("POST", "/platform-products/batch-unpublish", "publishing.unpublish"),
+    ("POST", "/platform-products/reconcile", "publishing.publish"),
+    ("POST", "/orders/sync", "menu.orders"),
+    ("POST", "/orders/<int:order_id>/ship", "order.ship"),
+    ("POST", "/orders/<int:order_id>/refund", "order.refund"),
+    ("GET", "/inventory", "menu.inventory"),
+    ("GET", "/inventory/logs", "menu.inventory"),
+    ("POST", "/inventory/adjust", "inventory.adjust"),
+    ("POST", "/inventory/sync", "menu.inventory"),
+    ("POST", "/inventory/stocktake", "inventory.stocktake"),
+    ("GET", "/tasks", "menu.tasks"),
+    ("GET", "/tasks/<int:task_id>", "menu.tasks"),
+    ("POST", "/tasks/<int:task_id>/retry", "menu.tasks"),
+    ("POST", "/tasks/<int:task_id>/cancel", "menu.tasks"),
+    ("GET", "/dashboard/summary", "menu.dashboard"),
+    ("GET", "/dashboard/trends", "menu.dashboard|menu.reports"),
+    ("GET", "/notifications", "*"),
+]
+
+
+def register_blueprints(app: Flask) -> None:
+    bp = Blueprint("api_v1", __name__)
+    _register_health(bp)
+    _register_auth(bp)
+    _register_catalog(bp)
+    _register_publishing(bp)
+    _register_ai(bp)
+    _register_collection(bp)
+    _register_orders(bp)
+    from app.api.system import register_system_routes
+
+    register_system_routes(bp)
+    _register_stubs(bp)
+    _register_webhooks(bp)
+    app.register_blueprint(bp, url_prefix="/api/v1")
+
+
+def _register_health(bp: Blueprint) -> None:
+    @bp.get("/health")
+    def health():
+        return ok({"status": "up", "service": "mall-erp-api"})
+
+
+def _register_auth(bp: Blueprint) -> None:
+    @bp.post("/auth/login")
+    def login():
+        from flask import current_app, request
+        from werkzeug.security import check_password_hash
+
+        from app.common.time import utcnow
+        from sqlalchemy import select
+
+        from app.extensions import db
+        from app.models.entities import User
+
+        body = request.get_json(silent=True) or {}
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        if not username or not password:
+            return fail("用户名和密码不能为空", 42201, 422)
+
+        user = db.session.scalar(select(User).where(User.username == username))
+        if (
+            user is None
+            or user.deleted_at is not None
+            or user.status != "active"
+            or not check_password_hash(user.password_hash, password)
+        ):
+            return fail("用户名或密码错误", 40101, 401)
+
+        access = get_user_access(user.id)
+        if access is None:
+            return fail("用户名或密码错误", 40101, 401)
+        user.last_login_at = utcnow()
+        access_token, refresh_token = issue_session(user)
+        db.session.commit()
+        expires = int(current_app.config["JWT_ACCESS_TOKEN_EXPIRES"].total_seconds())
+        return ok(
+            {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "token_type": "Bearer",
+                "expires_in": expires,
+                "user": serialize_access(access),
+            }
+        )
+
+    @bp.post("/auth/refresh")
+    def refresh():
+        from flask import current_app, request
+
+        body = request.get_json(silent=True) or {}
+        raw = str(body.get("refresh_token") or "")
+        if not raw:
+            return fail("缺少刷新令牌", 42201, 422)
+        rotated = rotate_session(raw)
+        if rotated is None:
+            return fail("刷新令牌无效", 40100, 401)
+        access_token, refresh_token, user = rotated
+        access = get_user_access(user.id)
+        if access is None:
+            return fail("刷新令牌无效", 40100, 401)
+        return ok(
+            {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "token_type": "Bearer",
+                "expires_in": int(current_app.config["JWT_ACCESS_TOKEN_EXPIRES"].total_seconds()),
+                "user": serialize_access(access),
+            }
+        )
+
+    @bp.post("/auth/logout")
+    def logout():
+        from flask import request
+
+        body = request.get_json(silent=True) or {}
+        raw = str(body.get("refresh_token") or "")
+        if raw:
+            revoke_session(raw)
+        return ok({"logged_out": True})
+
+    @bp.get("/auth/profile")
+    @login_required
+    def profile():
+        from flask import g
+
+        return ok(serialize_access(g.access))
+
+    @bp.post("/auth/change-password")
+    @login_required
+    def change_password():
+        from flask import g, request
+        from werkzeug.security import check_password_hash, generate_password_hash
+
+        from app.extensions import db
+
+        body = request.get_json(silent=True) or {}
+        old_password = str(body.get("old_password") or "")
+        new_password = str(body.get("new_password") or "")
+        if len(new_password) < 8:
+            return fail("新密码至少 8 位", 42201, 422)
+        user = g.access["user"]
+        if not old_password or not check_password_hash(user.password_hash, old_password):
+            return fail("原密码不正确", 42201, 422)
+        user.password_hash = generate_password_hash(new_password)
+        user.must_change_password = False
+        db.session.commit()
+        return ok({"must_change_password": False})
+
+
+
+def _register_catalog(bp: Blueprint) -> None:
+    from flask import current_app, request, send_file
+    from pathlib import Path
+    from urllib.parse import urlparse
+    from sqlalchemy import func, or_, select
+
+    from app.common.auth import permission_required
+    from app.extensions import db
+    from app.models.entities import Inventory, Product, ProductBrand, ProductCategory, ProductImage, ProductSku, Warehouse
+
+    @bp.post("/products")
+    @permission_required("product.create")
+    def create_product():
+        import secrets
+        from datetime import date
+        from decimal import Decimal, InvalidOperation
+
+        from flask import g
+
+        payload = request.get_json(silent=True) or {}
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            return fail("请填写商品名称", 42201, 422)
+        category_id = payload.get("category_id")
+        brand_id = payload.get("brand_id")
+        submit_review = bool(payload.get("submit_review"))
+        if submit_review and not category_id:
+            return fail("提交审核前请选择分类", 42201, 422)
+        if category_id is not None:
+            category = db.session.get(ProductCategory, int(category_id))
+            if category is None:
+                return fail("分类不存在", 42201, 422)
+        if brand_id is not None:
+            brand = db.session.get(ProductBrand, int(brand_id))
+            if brand is None:
+                return fail("品牌不存在", 42201, 422)
+
+        def parse_money(key: str, default: str = "0") -> Decimal | None:
+            raw = payload.get(key, default)
+            if raw in (None, ""):
+                return Decimal(default)
+            try:
+                value = Decimal(str(raw))
+            except (InvalidOperation, ValueError):
+                return None
+            if value < 0:
+                return None
+            return value
+
+        cost_price = parse_money("cost_price", "0")
+        sale_price = parse_money("sale_price", "0")
+        if cost_price is None or sale_price is None:
+            return fail("价格必须为非负数字", 42201, 422)
+        currency = str(payload.get("currency") or "CNY").strip().upper()
+        if len(currency) != 3:
+            return fail("币种无效", 42201, 422)
+        try:
+            on_hand = int(payload.get("on_hand", 1))
+        except (TypeError, ValueError):
+            return fail("库存数量无效", 42201, 422)
+        if on_hand < 0:
+            return fail("库存数量无效", 42201, 422)
+
+        stamp = date.today().strftime("%Y%m%d")
+        product_no = None
+        for _ in range(12):
+            candidate = f"OWN-{stamp}-{secrets.token_hex(3).upper()}"
+            exists = db.session.scalar(select(Product.id).where(Product.product_no == candidate))
+            if not exists:
+                product_no = candidate
+                break
+        if product_no is None:
+            return fail("生成商品编号失败，请重试", 50000, 500)
+
+        user_id = getattr(g, "current_user_id", None)
+        product = Product(
+            product_no=product_no,
+            title=title[:255],
+            brand_id=int(brand_id) if brand_id else None,
+            category_id=int(category_id) if category_id else None,
+            series=(str(payload.get("series") or "").strip() or None),
+            article_no=(str(payload.get("article_no") or "").strip() or None),
+            model_name=(str(payload.get("model_name") or "").strip() or None),
+            color=(str(payload.get("color") or "").strip() or None),
+            material=(str(payload.get("material") or "").strip() or None),
+            specification=(str(payload.get("specification") or "").strip() or None),
+            condition_grade=(str(payload.get("condition_grade") or "").strip() or None),
+            defects=(str(payload.get("defects") or "").strip() or None),
+            description=(str(payload.get("description") or "").strip() or None),
+            review_status="pending_review" if submit_review else "draft",
+            lifecycle_status="available",
+            source_type="manual",
+            attributes={"platform_status": "unknown"},
+            created_by=user_id,
+            updated_by=user_id,
+        )
+        db.session.add(product)
+        db.session.flush()
+
+        sku = ProductSku(
+            product_id=product.id,
+            sku_code=product_no,
+            cost_price=cost_price,
+            sale_price=sale_price,
+            currency=currency,
+        )
+        db.session.add(sku)
+        db.session.flush()
+
+        warehouse = db.session.scalar(select(Warehouse).where(Warehouse.code == "MAIN"))
+        if warehouse is not None and on_hand > 0:
+            db.session.add(
+                Inventory(
+                    sku_id=sku.id,
+                    warehouse_id=warehouse.id,
+                    on_hand=on_hand,
+                    reserved=0,
+                )
+            )
+
+        db.session.commit()
+        return ok({
+            "id": product.id,
+            "product_no": product.product_no,
+            "title": product.title,
+            "review_status": product.review_status,
+        })
+
+    @bp.get("/products")
+    @permission_required("menu.products")
+    def list_products():
+        try:
+            page = max(1, int(request.args.get("page", "1")))
+        except ValueError:
+            return fail("页码无效", 42201, 422)
+        page = min(page, 100000)
+        query = request.args.get("q", "").strip()[:100]
+        status = request.args.get("status", "all")
+        if status not in {"all", "available", "sold", "archived", "selling", "offline", "draft", "pending_review"}:
+            return fail("商品状态无效", 42201, 422)
+        origin = request.args.get("origin", "all")
+        brand_id = request.args.get("brand_id", type=int)
+        category_id = request.args.get("category_id", type=int)
+        platforms = {"share", "plums", "zgyp", "huimai", "eco"}
+        if origin not in {"all", "owned", *platforms}:
+            return fail("商品来源无效", 42201, 422)
+        origin_conditions = []
+        if origin in platforms:
+            origin_conditions.append(Product.source_ref.like(f"django_luxury:{origin}:%"))
+        elif origin == "owned":
+            origin_conditions.append(or_(Product.source_ref.is_(None), ~Product.source_ref.like("django_luxury:%"),
+                                         Product.source_ref.like("django_luxury:procurement_purchaseitem:%")))
+        source_status = func.json_unquote(func.json_extract(Product.attributes, "$.platform_status"))
+        confirmed_status = or_(source_status.is_(None), source_status != "unknown")
+        if status == "archived":
+            conditions = [Product.archived_at.is_not(None)]
+        elif status == "offline":
+            conditions = [source_status == "offline"]
+        else:
+            conditions = [Product.archived_at.is_(None)]
+        conditions.extend(origin_conditions)
+        if brand_id is not None:
+            conditions.append(Product.brand_id == brand_id)
+        if category_id is not None:
+            conditions.append(Product.category_id == category_id)
+        if status == "selling":
+            conditions.append(source_status == "selling")
+        elif status == "draft":
+            conditions.append(Product.review_status == "draft")
+        elif status == "pending_review":
+            conditions.append(Product.review_status == "pending_review")
+        elif status in {"available", "sold"}:
+            conditions.append(Product.lifecycle_status == status)
+            if status == "available":
+                conditions.append(confirmed_status)
+        if query:
+            conditions.append(or_(Product.product_no.like(f"%{query}%"), Product.title.like(f"%{query}%")))
+        total = db.session.scalar(select(func.count(Product.id)).where(*conditions)) or 0
+        rows = db.session.execute(
+            select(Product, ProductBrand.name)
+            .outerjoin(ProductBrand, Product.brand_id == ProductBrand.id)
+            .where(*conditions)
+            .order_by(Product.created_at.desc(), Product.id.desc())
+            .limit(20).offset((page - 1) * 20)
+        ).all()
+        ids = [product.id for product, _ in rows]
+        skus = {}
+        images = {}
+        if ids:
+            for sku in db.session.scalars(select(ProductSku).where(ProductSku.product_id.in_(ids)).order_by(ProductSku.id)):
+                skus.setdefault(sku.product_id, sku)
+            for image in db.session.scalars(select(ProductImage).where(ProductImage.product_id.in_(ids)).order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id)):
+                images.setdefault(image.product_id, image)
+        summary = {
+            "total": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), *origin_conditions)) or 0,
+            "available": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), Product.lifecycle_status == "available", confirmed_status, *origin_conditions)) or 0,
+            "sold": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), Product.lifecycle_status == "sold", *origin_conditions)) or 0,
+            "archived": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_not(None), *origin_conditions)) or 0,
+            "unknown": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), source_status == "unknown", *origin_conditions)) or 0,
+        }
+        items = []
+        for product, brand_name in rows:
+            platform_status = (product.attributes or {}).get("platform_status")
+            can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
+            items.append({
+                "id": product.id, "product_no": product.product_no, "title": product.title,
+                "brand": brand_name, "condition": product.condition_grade or (product.attributes or {}).get("condition_text"),
+                "lifecycle_status": product.lifecycle_status,
+                "review_status": product.review_status,
+                "origin": next((platform for platform in platforms if (product.source_ref or "").startswith(f"django_luxury:{platform}:")), "owned"),
+                "platform_status": platform_status,
+                "has_image": product.id in images,
+                "cost_price": str(skus[product.id].cost_price) if product.id in skus else None,
+                "sale_price": str(skus[product.id].sale_price) if product.id in skus else None,
+                "currency": skus[product.id].currency if product.id in skus else None,
+                "created_at": product.created_at.isoformat() if product.created_at else None,
+                "can_shelf_up": can_shelf_up,
+                "can_shelf_down": can_shelf_down,
+            })
+        return ok({
+            "items": items,
+            "total": total, "page": page, "page_size": 20, "summary": summary,
+        })
+
+    def _product_shelf_actions(product: Product, platform_status: str | None) -> tuple[bool, bool]:
+        if product.lifecycle_status == "sold":
+            return False, False
+        offline = (
+            product.archived_at is not None
+            or product.lifecycle_status == "archived"
+            or platform_status == "offline"
+        )
+        if offline:
+            return True, False
+        if platform_status == "selling":
+            return False, True
+        if platform_status in {None, "unknown"} and product.lifecycle_status == "available":
+            return True, False
+        return False, False
+
+    def _apply_product_shelf(product: Product, action: str):
+        from app.common.time import utcnow
+
+        if product.lifecycle_status == "sold":
+            return fail("已售商品不能变更上下架状态", 42201, 422)
+        attributes = dict(product.attributes or {})
+        platform_status = attributes.get("platform_status")
+        if action == "up":
+            if product.archived_at is None and platform_status == "selling" and product.lifecycle_status == "available":
+                return fail("商品已在售", 42201, 422)
+            attributes["platform_status"] = "selling"
+            product.lifecycle_status = "available"
+            product.archived_at = None
+        elif action == "down":
+            if product.archived_at is not None or platform_status == "offline":
+                return fail("商品已下架", 42201, 422)
+            attributes["platform_status"] = "offline"
+            product.lifecycle_status = "archived"
+            product.archived_at = utcnow()
+        else:
+            return fail("操作无效", 42201, 422)
+        product.attributes = attributes
+        return None
+
+    @bp.post("/products/<int:product_id>/shelf-up")
+    @permission_required("publishing.publish")
+    def shelf_up_product(product_id: int):
+        product = db.session.get(Product, product_id)
+        if product is None:
+            return fail("商品不存在", 40400, 404)
+        error = _apply_product_shelf(product, "up")
+        if error is not None:
+            return error
+        db.session.commit()
+        platform_status = (product.attributes or {}).get("platform_status")
+        can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
+        return ok({
+            "id": product.id,
+            "platform_status": platform_status,
+            "lifecycle_status": product.lifecycle_status,
+            "can_shelf_up": can_shelf_up,
+            "can_shelf_down": can_shelf_down,
+        })
+
+    @bp.post("/products/<int:product_id>/shelf-down")
+    @permission_required("publishing.unpublish")
+    def shelf_down_product(product_id: int):
+        product = db.session.get(Product, product_id)
+        if product is None:
+            return fail("商品不存在", 40400, 404)
+        error = _apply_product_shelf(product, "down")
+        if error is not None:
+            return error
+        db.session.commit()
+        platform_status = (product.attributes or {}).get("platform_status")
+        can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
+        return ok({
+            "id": product.id,
+            "platform_status": platform_status,
+            "lifecycle_status": product.lifecycle_status,
+            "can_shelf_up": can_shelf_up,
+            "can_shelf_down": can_shelf_down,
+        })
+
+    @bp.get("/products/<int:product_id>/image")
+    @permission_required("menu.products")
+    def product_image(product_id: int):
+        image = db.session.scalar(select(ProductImage).where(ProductImage.product_id == product_id).order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id))
+        return serve_product_image(image)
+
+    def serve_product_image(image):
+        if image is None:
+            return fail("商品图片不存在", 40400, 404)
+        root = Path(current_app.config["PRODUCT_MEDIA_ROOT"]).resolve()
+        file_path = (root / image.object_key).resolve()
+        if not file_path.is_relative_to(root) or not file_path.is_file():
+            return fail("商品图片文件不存在", 40400, 404)
+        response = send_file(file_path, mimetype=image.mime_type, conditional=True)
+        response.headers["Cache-Control"] = "private, max-age=300"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @bp.get("/products/<int:product_id>/images/<int:image_id>")
+    @permission_required("menu.products")
+    def product_gallery_image(product_id: int, image_id: int):
+        image = db.session.scalar(select(ProductImage).where(ProductImage.id == image_id, ProductImage.product_id == product_id))
+        return serve_product_image(image)
+
+    @bp.get("/products/<int:product_id>")
+    @permission_required("menu.products")
+    def product_detail(product_id: int):
+        row = db.session.execute(
+            select(Product, ProductBrand.name, ProductCategory.name)
+            .outerjoin(ProductBrand, Product.brand_id == ProductBrand.id)
+            .outerjoin(ProductCategory, Product.category_id == ProductCategory.id)
+            .where(Product.id == product_id)
+        ).first()
+        if row is None:
+            return fail("商品不存在", 40400, 404)
+        product, brand_name, category_name = row
+        skus = db.session.scalars(select(ProductSku).where(ProductSku.product_id == product_id).order_by(ProductSku.id)).all()
+        images = db.session.scalars(select(ProductImage).where(ProductImage.product_id == product_id).order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id)).all()
+        attributes = product.attributes or {}
+        source_record = attributes.get("source_record") or {}
+        source_detail = attributes.get("source_detail") or {}
+        source_ref = product.source_ref or ""
+        platforms = {"share", "plums", "zgyp", "huimai", "eco"}
+        origin = next((platform for platform in platforms if source_ref.startswith(f"django_luxury:{platform}:")), "owned")
+        image_hosts = {"share": {"img.goshare2.com"}, "plums": {"imgcdn.aplum.com"},
+                       "zgyp": {"file.jiuzhuan.online", "f.sheshouduo.cn"},
+                       "huimai": {"qiniu.huimaihuishou.com"}, "eco": {"assets.ecoauc.com"}}
+        def safe_image_urls(candidates):
+            safe = []
+            if not isinstance(candidates, list):
+                return safe
+            for candidate in candidates:
+                url = candidate.get("image_url") if isinstance(candidate, dict) else candidate
+                if isinstance(url, str) and len(url) <= 1000:
+                    parsed = urlparse(url)
+                    if parsed.scheme == "https" and parsed.hostname in image_hosts.get(origin, set()) and not any(item["url"] == url for item in safe):
+                        safe.append({"url": url, "label": candidate.get("label") if isinstance(candidate, dict) else ""})
+                if len(safe) >= 30:
+                    break
+            return safe
+        source_images = attributes.get("detail_image_urls") or source_detail.get("product_images") or []
+        detail_images = safe_image_urls(source_images)
+        flaw_images = safe_image_urls(attributes.get("flaw_image_urls") or source_detail.get("flaw_images") or [])
+        return ok({
+            "id": product.id, "product_no": product.product_no, "title": product.title,
+            "brand": brand_name, "category": category_name, "series": product.series,
+            "color": product.color, "material": product.material,
+            "specification": product.specification, "condition": product.condition_grade or attributes.get("condition_text") or source_record.get("degree_name"),
+            "description": product.description or attributes.get("condition_description") or source_detail.get("condition_description"),
+            "defects": source_detail.get("flaws") or product.defects or attributes.get("flaws"),
+            "accessories": attributes.get("accessories") or source_detail.get("accessories"),
+            "origin": origin, "platform_status": attributes.get("platform_status"),
+            "lifecycle_status": product.lifecycle_status,
+            "source_sku": attributes.get("platform_sku") or source_record.get("sku"),
+            "platform_item_id": attributes.get("platform_item_id"),
+            "store": attributes.get("store"),
+            "release_date": attributes.get("release_date") or source_record.get("release_date"),
+            "sold_at": attributes.get("sold_at") or source_record.get("sold_at") or source_record.get("sold_date"),
+            "market_price": attributes.get("market_price") or source_record.get("market_price"),
+            "settlement_price": attributes.get("settlement_price") or source_record.get("settlement_price"),
+            "source_url": source_record.get("source_url"),
+            "details": attributes.get("detail_attributes") or source_detail.get("attributes") or {},
+            "maintenance": source_detail.get("maintenance"),
+            "inspection_details": source_detail.get("inspection_details"),
+            "inspected_at": source_detail.get("inspected_at"),
+            "skus": [{"code": sku.sku_code, "cost_price": str(sku.cost_price),
+                      "sale_price": str(sku.sale_price), "currency": sku.currency} for sku in skus],
+            "images": [{"id": image.id, "is_primary": image.is_primary,
+                        "width": image.width, "height": image.height} for image in images],
+            "detail_images": detail_images,
+            "flaw_images": flaw_images,
+            "created_at": product.created_at.isoformat() if product.created_at else None,
+            "updated_at": product.updated_at.isoformat() if product.updated_at else None,
+        })
+
+    def _taxonomy_status_filter(default: str = "enabled"):
+        status_filter = (request.args.get("status") or default).strip()
+        if status_filter not in {"all", "enabled", "disabled"}:
+            return None, fail("状态筛选无效", 42201, 422)
+        return status_filter, None
+
+    @bp.get("/brands")
+    @permission_required("menu.brands", "product.create", mode="any")
+    def list_brands():
+        query_text = (request.args.get("q") or "").strip()
+        selected_id = request.args.get("id", type=int)
+        page = request.args.get("page", type=int)
+        status_filter, status_error = _taxonomy_status_filter()
+        if status_error is not None:
+            return status_error
+
+        conditions = []
+        if status_filter != "all":
+            conditions.append(ProductBrand.status == status_filter)
+        if query_text:
+            pattern = f"%{query_text}%"
+            conditions.append(or_(ProductBrand.name.ilike(pattern), ProductBrand.normalized_name.ilike(pattern)))
+
+        stmt = select(ProductBrand).where(*conditions).order_by(ProductBrand.name)
+        page_size = None
+        if page is not None:
+            page = max(1, min(page, 100000))
+            page_size = request.args.get("page_size", type=int) or 20
+            page_size = max(1, min(page_size, 100))
+            total = db.session.scalar(select(func.count(ProductBrand.id)).where(*conditions)) or 0
+            brands = list(db.session.scalars(stmt.limit(page_size).offset((page - 1) * page_size)).all())
+            if status_filter == "enabled":
+                enabled_count, disabled_count = total, 0
+            elif status_filter == "disabled":
+                enabled_count, disabled_count = 0, total
+            else:
+                enabled_count = db.session.scalar(
+                    select(func.count(ProductBrand.id)).where(*conditions, ProductBrand.status == "enabled")
+                ) or 0
+                disabled_count = total - enabled_count
+        else:
+            limit = request.args.get("limit", type=int) or (80 if query_text else 500)
+            limit = max(1, min(limit, 500))
+            brands = list(db.session.scalars(stmt.limit(limit)).all())
+            if selected_id and selected_id not in {brand.id for brand in brands}:
+                selected = db.session.get(ProductBrand, selected_id)
+                if selected is not None and (status_filter == "all" or selected.status == status_filter):
+                    brands.insert(0, selected)
+            total = len(brands)
+            enabled_count = sum(1 for brand in brands if brand.status == "enabled")
+            disabled_count = len(brands) - enabled_count
+
+        brand_ids = [brand.id for brand in brands]
+        counts: dict[int, int] = {}
+        if brand_ids:
+            counts = dict(
+                db.session.execute(
+                    select(Product.brand_id, func.count(Product.id))
+                    .where(Product.brand_id.in_(brand_ids))
+                    .group_by(Product.brand_id)
+                ).all()
+            )
+        return ok(
+            {
+                "items": [
+                    {
+                        "id": brand.id,
+                        "name": brand.name,
+                        "normalized_name": brand.normalized_name,
+                        "status": brand.status,
+                        "product_count": counts.get(brand.id, 0),
+                    }
+                    for brand in brands
+                ],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "summary": {"enabled": enabled_count, "disabled": disabled_count},
+            }
+        )
+
+    @bp.post("/brands")
+    @permission_required("product.update")
+    def create_brand():
+        payload = request.get_json(silent=True) or {}
+        name = (payload.get("name") or "").strip()
+        if not name or len(name) > 128:
+            return fail("品牌名称无效", 42201, 422)
+        normalized = name.casefold()
+        existing = db.session.scalar(select(ProductBrand).where(ProductBrand.normalized_name == normalized))
+        if existing is not None:
+            return fail("品牌已存在", 42202, 422)
+        brand = ProductBrand(name=name, normalized_name=normalized, status="enabled")
+        db.session.add(brand)
+        db.session.commit()
+        return ok(
+            {"id": brand.id, "name": brand.name, "normalized_name": brand.normalized_name, "status": brand.status, "product_count": 0},
+            status=201,
+        )
+
+    @bp.get("/categories")
+    @permission_required("menu.categories", "product.create", mode="any")
+    def list_categories():
+        query_text = (request.args.get("q") or "").strip()
+        selected_id = request.args.get("id", type=int)
+        limit = request.args.get("limit", type=int) or (80 if query_text else 500)
+        limit = max(1, min(limit, 500))
+        status_filter, status_error = _taxonomy_status_filter()
+        if status_error is not None:
+            return status_error
+
+        stmt = select(ProductCategory)
+        if status_filter != "all":
+            stmt = stmt.where(ProductCategory.status == status_filter)
+        if query_text:
+            pattern = f"%{query_text}%"
+            stmt = stmt.where(or_(ProductCategory.name.ilike(pattern), ProductCategory.code.ilike(pattern)))
+        stmt = stmt.order_by(ProductCategory.sort_order, ProductCategory.name).limit(limit)
+        categories = list(db.session.scalars(stmt).all())
+
+        if selected_id and selected_id not in {category.id for category in categories}:
+            selected = db.session.get(ProductCategory, selected_id)
+            if selected is not None and (status_filter == "all" or selected.status == status_filter):
+                categories.insert(0, selected)
+
+        parent_ids = {category.parent_id for category in categories if category.parent_id}
+        parent_names: dict[int, str] = {}
+        if parent_ids:
+            parent_names = {
+                row.id: row.name
+                for row in db.session.scalars(select(ProductCategory).where(ProductCategory.id.in_(parent_ids))).all()
+            }
+
+        category_ids = [category.id for category in categories]
+        counts: dict[int, int] = {}
+        if category_ids:
+            counts = dict(
+                db.session.execute(
+                    select(Product.category_id, func.count(Product.id))
+                    .where(Product.category_id.in_(category_ids))
+                    .group_by(Product.category_id)
+                ).all()
+            )
+        enabled_count = sum(1 for category in categories if category.status == "enabled")
+        return ok(
+            {
+                "items": [
+                    {
+                        "id": category.id,
+                        "name": category.name,
+                        "code": category.code,
+                        "parent_id": category.parent_id,
+                        "parent_name": parent_names.get(category.parent_id) if category.parent_id else None,
+                        "sort_order": category.sort_order,
+                        "status": category.status,
+                        "product_count": counts.get(category.id, 0),
+                    }
+                    for category in categories
+                ],
+                "total": len(categories),
+                "summary": {"enabled": enabled_count, "disabled": len(categories) - enabled_count},
+            }
+        )
+
+    @bp.post("/categories")
+    @permission_required("product.update")
+    def create_category():
+        payload = request.get_json(silent=True) or {}
+        name = (payload.get("name") or "").strip()
+        code = (payload.get("code") or "").strip()
+        parent_id = payload.get("parent_id")
+        sort_order = payload.get("sort_order", 0)
+
+        if not name or len(name) > 128:
+            return fail("分类名称无效", 42201, 422)
+        if not code:
+            code = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "-", name).strip("-").lower()[:64]
+        if not code or len(code) > 64:
+            return fail("分类编码无效", 42201, 422)
+        try:
+            sort_order = int(sort_order)
+        except (TypeError, ValueError):
+            return fail("排序值无效", 42201, 422)
+        parent_row = None
+        if parent_id is not None:
+            try:
+                parent_id = int(parent_id)
+            except (TypeError, ValueError):
+                return fail("上级分类无效", 42201, 422)
+            parent_row = db.session.get(ProductCategory, parent_id)
+            if parent_row is None:
+                return fail("上级分类不存在", 42201, 422)
+        if db.session.scalar(select(ProductCategory).where(ProductCategory.code == code)):
+            return fail("分类编码已存在", 42202, 422)
+        category = ProductCategory(
+            name=name,
+            code=code,
+            parent_id=parent_id,
+            sort_order=sort_order,
+            status="enabled",
+        )
+        db.session.add(category)
+        db.session.commit()
+        parent_name = parent_row.name if parent_row else None
+        return ok(
+            {
+                "id": category.id,
+                "name": category.name,
+                "code": category.code,
+                "parent_id": category.parent_id,
+                "parent_name": parent_name,
+                "sort_order": category.sort_order,
+                "status": category.status,
+                "product_count": 0,
+            },
+            status=201,
+        )
+
+
+def _register_publishing(bp: Blueprint) -> None:
+    from sqlalchemy import func, or_, select
+
+    from app.common.auth import permission_required
+    from app.extensions import db
+    from app.models.entities import Platform, PlatformAccount, PlatformProduct, Product, ProductImage, ProductSku
+
+    @bp.get("/platforms")
+    @permission_required("menu.platforms")
+    def list_platforms():
+        platforms = db.session.scalars(select(Platform).order_by(Platform.id)).all()
+        counts = dict(db.session.execute(select(PlatformAccount.platform_id, func.count(PlatformAccount.id)).group_by(PlatformAccount.platform_id)).all())
+        return ok({"items": [{"id": platform.id, "code": platform.code, "name": platform.name,
+                              "enabled": platform.enabled, "capabilities": platform.capabilities or {},
+                              "account_count": counts.get(platform.id, 0)} for platform in platforms], "total": len(platforms)})
+
+    @bp.get("/platforms/accounts")
+    @permission_required("menu.platforms")
+    def list_platform_accounts():
+        rows = db.session.execute(select(PlatformAccount, Platform.name)
+                                  .join(Platform, Platform.id == PlatformAccount.platform_id)
+                                  .order_by(PlatformAccount.id)).all()
+        return ok({"items": [{"id": account.id, "name": account.shop_name,
+                              "platform": platform_name, "status": account.status,
+                              "health": account.health_status, "currency": account.currency,
+                              "market": account.market, "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None}
+                             for account, platform_name in rows], "total": len(rows)})
+
+    @bp.get("/publishing/overview")
+    @permission_required("menu.publishing")
+    def publishing_overview():
+        platforms = db.session.scalars(select(Platform).order_by(Platform.id)).all()
+        accounts = db.session.scalars(select(PlatformAccount).order_by(PlatformAccount.id)).all()
+        accounts_by_platform = {}
+        for account in accounts:
+            accounts_by_platform.setdefault(account.platform_id, []).append({
+                "id": account.id, "name": account.shop_name, "status": account.status,
+                "health": account.health_status, "currency": account.currency,
+                "market": account.market,
+            })
+        owned = or_(Product.source_ref.is_(None), ~Product.source_ref.like("django_luxury:%"),
+                    Product.source_ref.like("django_luxury:procurement_purchaseitem:%"))
+        available = [Product.archived_at.is_(None), Product.lifecycle_status == "available", owned]
+        image_product_ids = select(ProductImage.product_id).distinct()
+        return ok({
+            "platforms": [{"id": platform.id, "code": platform.code, "name": platform.name,
+                           "enabled": platform.enabled, "mode": (platform.capabilities or {}).get("mode", "manual"),
+                           "automation_enabled": bool((platform.capabilities or {}).get("automation_enabled")),
+                           "accounts": accounts_by_platform.get(platform.id, [])} for platform in platforms],
+            "summary": {
+                "available_owned": db.session.scalar(select(func.count(Product.id)).where(*available)) or 0,
+                "image_ready_owned": db.session.scalar(select(func.count(Product.id)).where(*available, Product.id.in_(image_product_ids))) or 0,
+                "connected_accounts": sum(account.status == "enabled" for account in accounts),
+                "draft_listings": db.session.scalar(select(func.count(PlatformProduct.id)).where(PlatformProduct.desired_status == "draft")) or 0,
+                "active_listings": db.session.scalar(select(func.count(PlatformProduct.id)).where(PlatformProduct.remote_status == "active")) or 0,
+            },
+        })
+
+    @bp.get("/platform-products")
+    @permission_required("menu.publishing.records")
+    def list_platform_products():
+        rows = db.session.execute(
+            select(PlatformProduct, Product, PlatformAccount, Platform)
+            .join(ProductSku, ProductSku.id == PlatformProduct.sku_id)
+            .join(Product, Product.id == ProductSku.product_id)
+            .join(PlatformAccount, PlatformAccount.id == PlatformProduct.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .order_by(PlatformProduct.updated_at.desc(), PlatformProduct.id.desc())
+            .limit(100)
+        ).all()
+        return ok({"items": [{"id": listing.id, "product_id": product.id,
+                              "product_title": product.title, "product_no": product.product_no,
+                              "platform": platform.name, "shop": account.shop_name,
+                              "desired_status": listing.desired_status, "remote_status": listing.remote_status,
+                              "price": str(listing.price), "currency": listing.currency,
+                              "external_listing_id": listing.external_listing_id,
+                              "updated_at": listing.updated_at.isoformat() if listing.updated_at else None}
+                             for listing, product, account, platform in rows], "total": len(rows)})
+
+
+def _register_ai(bp: Blueprint) -> None:
+    from flask import g, request, send_file
+    from sqlalchemy import select
+
+    from app.common.auth import permission_required
+    from app.common.time import utcnow
+    from app.extensions import db
+    from app.models.entities import AiRecognitionField, AiRecognitionImage, AiRecognitionResult, AiRecognitionTask
+    from app.services.recognition import (
+        MAX_IMAGES,
+        create_product_from_fields,
+        create_task_with_job,
+        recognition_media_root,
+        run_recognition_task,
+        serialize_result,
+        store_task_images,
+    )
+
+    def load_result(result_id: int) -> AiRecognitionResult | None:
+        return db.session.get(AiRecognitionResult, result_id)
+
+    @bp.post("/ai/product-recognition")
+    @permission_required("menu.ai.recognition")
+    def start_product_recognition():
+        files = request.files.getlist("images")
+        if not files:
+            return fail("请上传至少一张图片", 42201, 422)
+        if len(files) > MAX_IMAGES:
+            return fail("每组最多 20 张图片", 42201, 422)
+        user_id = getattr(g, "current_user_id", None)
+        try:
+            task = create_task_with_job(user_id)
+            images = store_task_images(task.id, files)
+            result = run_recognition_task(task, images, user_id)
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            return fail(str(exc), 42201, 422)
+        except Exception:
+            db.session.rollback()
+            return fail("创建识别任务失败", 50000, 500)
+        return ok(serialize_result(result))
+
+    @bp.get("/ai/tasks/<int:task_id>")
+    @permission_required("menu.ai.records", "menu.ai.recognition", mode="any")
+    def get_recognition_task(task_id: int):
+        task = db.session.get(AiRecognitionTask, task_id)
+        if task is None:
+            return fail("识别任务不存在", 40400, 404)
+        result = db.session.scalar(
+            select(AiRecognitionResult)
+            .where(AiRecognitionResult.task_id == task_id)
+            .order_by(AiRecognitionResult.attempt_no.desc())
+        )
+        return ok({
+            "id": task.id,
+            "status": task.status,
+            "provider": task.provider,
+            "model_version": task.model_version,
+            "image_count": task.image_count,
+            "error": task.error,
+            "latest_result": serialize_result(result) if result else None,
+        })
+
+    @bp.get("/ai/results/<int:result_id>")
+    @permission_required("menu.ai.records", "menu.ai.recognition", mode="any")
+    def get_recognition_result(result_id: int):
+        result = load_result(result_id)
+        if result is None:
+            return fail("识别结果不存在", 40400, 404)
+        return ok(serialize_result(result))
+
+    @bp.put("/ai/results/<int:result_id>")
+    @permission_required("menu.ai.recognition")
+    def update_recognition_result(result_id: int):
+        result = load_result(result_id)
+        if result is None:
+            return fail("识别结果不存在", 40400, 404)
+        payload = request.get_json(silent=True) or {}
+        fields = payload.get("fields") or {}
+        if not isinstance(fields, dict):
+            return fail("字段格式无效", 42201, 422)
+        rows = db.session.scalars(
+            select(AiRecognitionField).where(AiRecognitionField.result_id == result_id)
+        ).all()
+        row_map = {row.field_code: row for row in rows}
+        user_id = getattr(g, "current_user_id", None)
+        for code, value in fields.items():
+            row = row_map.get(code)
+            if row is None:
+                continue
+            row.confirmed_value = value
+            row.reviewer_id = user_id
+            row.confirmed_at = utcnow()
+        db.session.commit()
+        return ok(serialize_result(result))
+
+    @bp.post("/ai/results/<int:result_id>/retry")
+    @permission_required("menu.ai.recognition")
+    def retry_recognition_result(result_id: int):
+        result = load_result(result_id)
+        if result is None:
+            return fail("识别结果不存在", 40400, 404)
+        task = db.session.get(AiRecognitionTask, result.task_id)
+        if task is None:
+            return fail("识别任务不存在", 40400, 404)
+        images = db.session.scalars(
+            select(AiRecognitionImage)
+            .where(AiRecognitionImage.task_id == task.id)
+            .order_by(AiRecognitionImage.sort_order, AiRecognitionImage.id)
+        ).all()
+        if not images:
+            return fail("识别图片不存在", 40400, 404)
+        user_id = getattr(g, "current_user_id", None)
+        try:
+            fresh = run_recognition_task(task, images, user_id)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            return fail("重新识别失败", 50000, 500)
+        return ok(serialize_result(fresh))
+
+    @bp.post("/ai/results/<int:result_id>/confirm")
+    @permission_required("menu.ai.recognition")
+    def confirm_recognition_result(result_id: int):
+        result = load_result(result_id)
+        if result is None:
+            return fail("识别结果不存在", 40400, 404)
+        if result.confirmed_product_id:
+            return fail("识别结果已生成商品", 40900, 409)
+        payload = request.get_json(silent=True) or {}
+        fields = payload.get("fields") or {}
+        if not isinstance(fields, dict):
+            return fail("字段格式无效", 42201, 422)
+        submit_review = bool(payload.get("submit_review"))
+        user_id = getattr(g, "current_user_id", None)
+        try:
+            product = create_product_from_fields(
+                fields,
+                user_id=user_id,
+                submit_review=submit_review,
+                recognition_result_id=result.id,
+            )
+            result.confirmed_product_id = product.id
+            rows = db.session.scalars(
+                select(AiRecognitionField).where(AiRecognitionField.result_id == result_id)
+            ).all()
+            for row in rows:
+                if row.field_code in fields:
+                    row.confirmed_value = fields[row.field_code]
+                    row.reviewer_id = user_id
+                    row.confirmed_at = utcnow()
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            return fail(str(exc), 42201, 422)
+        except Exception:
+            db.session.rollback()
+            return fail("生成商品草稿失败", 50000, 500)
+        return ok({
+            "product_id": product.id,
+            "product_no": product.product_no,
+            "title": product.title,
+            "review_status": product.review_status,
+            "result_id": result.id,
+        })
+
+    @bp.get("/ai/recognition-images/<int:image_id>")
+    @permission_required("menu.ai.records", "menu.ai.recognition", mode="any")
+    def get_recognition_image(image_id: int):
+        image = db.session.get(AiRecognitionImage, image_id)
+        if image is None:
+            return fail("识别图片不存在", 40400, 404)
+        root = recognition_media_root()
+        file_path = (root / image.object_key).resolve()
+        if not file_path.is_relative_to(root) or not file_path.is_file():
+            return fail("识别图片文件不存在", 40400, 404)
+        response = send_file(file_path, mimetype=image.mime_type, conditional=True)
+        response.headers["Cache-Control"] = "private, max-age=300"
+        return response
+
+
+def _register_collection(bp: Blueprint) -> None:
+    from typing import Any
+
+    from flask import g, request
+    from sqlalchemy import select
+
+    from app.extensions import db
+    from app.models.entities import CollectionResult, CollectionSource, CollectionTask, Job, User
+    from app.services.collection import (
+        confirm_collection_result,
+        create_collection_crawler_job,
+        find_similar_products,
+        run_demo_crawler_job,
+        refresh_collection_job,
+        run_collection_task,
+        serialize_job_row,
+        serialize_task_detail,
+        serialize_task_row,
+    )
+    from app.services.crawler_adapters import adapter_meta
+
+    @bp.get("/collection/sources")
+    @permission_required("menu.collection", "menu.collection.records", mode="any")
+    def list_collection_sources():
+        sources = db.session.scalars(select(CollectionSource).order_by(CollectionSource.name)).all()
+        return ok(
+            {
+                "items": [
+                    {
+                        "id": source.id,
+                        "code": source.code,
+                        "name": source.name,
+                        "enabled": bool(source.enabled),
+                        "allowed_domains": source.allowed_domains or [],
+                        **adapter_meta(source),
+                    }
+                    for source in sources
+                ]
+            }
+        )
+
+    @bp.get("/collection/tasks")
+    @permission_required("menu.collection.records", "menu.collection", mode="any")
+    def list_collection_tasks():
+        from sqlalchemy import func as sa_func
+
+        page = max(request.args.get("page", 1, type=int), 1)
+        page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
+        status = (request.args.get("status") or "all").strip()
+        query_text = (request.args.get("q") or "").strip()
+        pattern = f"%{query_text}%" if query_text else None
+
+        job_id = request.args.get("job_id", type=int)
+
+        filters = []
+        if status != "all":
+            filters.append(CollectionTask.status == status)
+        if job_id:
+            filters.append(CollectionTask.job_id == job_id)
+        if pattern:
+            filters.append(CollectionTask.url.ilike(pattern))
+
+        count_stmt = select(sa_func.count(CollectionTask.id))
+        stmt = select(CollectionTask).order_by(CollectionTask.id.desc())
+        for clause in filters:
+            count_stmt = count_stmt.where(clause)
+            stmt = stmt.where(clause)
+        total = db.session.scalar(count_stmt) or 0
+
+        tasks = db.session.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all()
+        items = []
+        for task in tasks:
+            source = db.session.get(CollectionSource, task.source_id)
+            creator = db.session.get(User, task.created_by) if task.created_by else None
+            result = db.session.scalar(
+                select(CollectionResult).where(CollectionResult.task_id == task.id).order_by(CollectionResult.id.desc())
+            )
+            items.append(serialize_task_row(task, source=source, creator=creator, result=result))
+        summary_rows = db.session.execute(
+            select(CollectionTask.status, sa_func.count(CollectionTask.id)).group_by(CollectionTask.status)
+        ).all()
+        summary = {row[0]: row[1] for row in summary_rows}
+        return ok({"items": items, "total": total, "page": page, "page_size": page_size, "summary": summary})
+
+    @bp.get("/collection/jobs")
+    @permission_required("menu.collection.records", "menu.collection", mode="any")
+    def list_collection_jobs():
+        from sqlalchemy import func as sa_func
+
+        page = max(request.args.get("page", 1, type=int), 1)
+        page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
+        status = (request.args.get("status") or "all").strip()
+
+        stmt = select(Job).where(Job.job_type == "collection").order_by(Job.id.desc())
+        count_stmt = select(sa_func.count(Job.id)).where(Job.job_type == "collection")
+        if status != "all":
+            stmt = stmt.where(Job.status == status)
+            count_stmt = count_stmt.where(Job.status == status)
+        total = db.session.scalar(count_stmt) or 0
+        jobs = db.session.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all()
+        items = []
+        for job in jobs:
+            creator = db.session.get(User, job.created_by) if job.created_by else None
+            payload = job.payload if isinstance(job.payload, dict) else {}
+            source = None
+            if payload.get("source_id"):
+                source = db.session.get(CollectionSource, int(payload["source_id"]))
+            items.append(serialize_job_row(job, creator=creator, source=source))
+        return ok({"items": items, "total": total, "page": page, "page_size": page_size})
+
+    @bp.get("/collection/jobs/<int:job_id>")
+    @permission_required("menu.collection.records", "menu.collection", mode="any")
+    def get_collection_job(job_id: int):
+        job = db.session.get(Job, job_id)
+        if job is None or job.job_type != "collection":
+            return fail("爬虫 Job 不存在", 40400, 404)
+        creator = db.session.get(User, job.created_by) if job.created_by else None
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        source = db.session.get(CollectionSource, int(payload["source_id"])) if payload.get("source_id") else None
+        row = serialize_job_row(job, creator=creator, source=source)
+        tasks = db.session.scalars(
+            select(CollectionTask).where(CollectionTask.job_id == job_id).order_by(CollectionTask.id)
+        ).all()
+        task_rows = []
+        for task in tasks:
+            task_source = db.session.get(CollectionSource, task.source_id)
+            task_creator = db.session.get(User, task.created_by) if task.created_by else None
+            result = db.session.scalar(
+                select(CollectionResult).where(CollectionResult.task_id == task.id).order_by(CollectionResult.id.desc())
+            )
+            task_rows.append(serialize_task_row(task, source=task_source, creator=task_creator, result=result))
+        row["tasks"] = task_rows
+        return ok(row)
+
+    @bp.post("/collection/jobs/demo")
+    @permission_required("menu.collection")
+    def create_demo_collection_job():
+        user_id = getattr(g, "current_user_id", None)
+        try:
+            job, tasks, errors = run_demo_crawler_job(user_id=user_id)
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            return fail(str(exc), 42201, 422)
+        except Exception:
+            db.session.rollback()
+            return fail("演示 Job 执行失败", 50000, 500)
+        creator = db.session.get(User, user_id) if user_id else None
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        source = db.session.get(CollectionSource, int(payload["source_id"])) if payload.get("source_id") else None
+        return ok(
+            {
+                "job": serialize_job_row(job, creator=creator, source=source),
+                "tasks_created": len(tasks),
+                "errors": errors,
+                "message": "演示 Job 已完成同步执行，可在 Job 列表查看 progress 3/3",
+            }
+        )
+
+    @bp.post("/collection/jobs")
+    @permission_required("menu.collection")
+    def create_collection_job():
+        payload = request.get_json(silent=True) or {}
+        name = str(payload.get("name") or "").strip()
+        source_id = payload.get("source_id")
+        if source_id is None:
+            return fail("请选择爬虫来源", 42201, 422)
+        user_id = getattr(g, "current_user_id", None)
+        try:
+            job, tasks, errors = create_collection_crawler_job(
+                name=name,
+                source_id=int(source_id),
+                user_id=user_id,
+            )
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            return fail(str(exc), 42201, 422)
+        except Exception:
+            db.session.rollback()
+            return fail("创建爬虫 Job 失败", 50000, 500)
+        creator = db.session.get(User, user_id) if user_id else None
+        source = db.session.get(CollectionSource, int(source_id))
+        if not tasks and errors:
+            return fail(errors[0]["message"], 42201, 422)
+        return ok(
+            {
+                "job": serialize_job_row(job, creator=creator, source=source),
+                "errors": errors,
+                "created": len(tasks),
+                "failed": len(errors),
+            }
+        )
+
+    @bp.post("/collection/tasks")
+    @permission_required("menu.collection")
+    def create_collection_tasks():
+        return create_collection_job()
+
+    @bp.get("/collection/tasks/<int:task_id>")
+    @permission_required("menu.collection.records", "menu.collection", mode="any")
+    def get_collection_task(task_id: int):
+        task = db.session.get(CollectionTask, task_id)
+        if task is None:
+            return fail("采集任务不存在", 40400, 404)
+        data = serialize_task_detail(task)
+        normalized = data.get("normalized_data") or {}
+        data["similar_products"] = find_similar_products(normalized.get("title"))
+        return ok(data)
+
+    @bp.post("/collection/tasks/<int:task_id>/retry")
+    @permission_required("menu.collection")
+    def retry_collection_task(task_id: int):
+        task = db.session.get(CollectionTask, task_id)
+        if task is None:
+            return fail("采集任务不存在", 40400, 404)
+        if task.status not in ("failed", "cancelled"):
+            return fail("当前状态不可重试", 40900, 409)
+        task.status = "queued"
+        task.error = None
+        try:
+            run_collection_task(task)
+            if task.job_id:
+                refresh_collection_job(task.job_id)
+            db.session.commit()
+        except ValueError as exc:
+            if task.job_id:
+                refresh_collection_job(task.job_id)
+            db.session.commit()
+            return fail(str(exc), 42201, 422)
+        except Exception:
+            db.session.rollback()
+            return fail("重试爬取失败", 50000, 500)
+        return ok(serialize_task_detail(task))
+
+    @bp.post("/collection/results/<int:result_id>/confirm")
+    @permission_required("menu.collection")
+    def confirm_collection_result_route(result_id: int):
+        result = db.session.get(CollectionResult, result_id)
+        if result is None:
+            return fail("采集结果不存在", 40400, 404)
+        payload = request.get_json(silent=True) or {}
+        fields = payload.get("fields") or {}
+        if not isinstance(fields, dict):
+            return fail("字段格式无效", 42201, 422)
+        normalized = result.normalized_data if isinstance(result.normalized_data, dict) else {}
+        for key in ("title", "brand", "description", "article_no", "specification", "currency", "source_url"):
+            if key not in fields and normalized.get(key) is not None:
+                fields[key] = normalized[key]
+        submit_review = bool(payload.get("submit_review"))
+        user_id = getattr(g, "current_user_id", None)
+        try:
+            product = confirm_collection_result(result, fields, user_id=user_id, submit_review=submit_review)
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            return fail(str(exc), 42201, 422)
+        except Exception:
+            db.session.rollback()
+            return fail("生成商品失败", 50000, 500)
+        return ok(
+            {
+                "product_id": product.id,
+                "product_no": product.product_no,
+                "title": product.title,
+                "review_status": product.review_status,
+                "result_id": result.id,
+            }
+        )
+
+
+def _register_orders(bp: Blueprint) -> None:
+    from sqlalchemy import func, or_, select
+
+    from app.common.auth import permission_required
+    from app.extensions import db
+    from app.models.entities import (
+        Order,
+        OrderItem,
+        OrderRefund,
+        OrderShipment,
+        Platform,
+        PlatformAccount,
+        Product,
+        ProductSku,
+    )
+
+    def _order_view_filter(view: str):
+        if view == "unpaid":
+            return [Order.payment_status == "unpaid"]
+        if view == "pending_shipment":
+            return [
+                Order.payment_status == "paid",
+                Order.fulfillment_status.in_(("unfulfilled", "pending_shipment")),
+            ]
+        if view == "shipped":
+            return [Order.fulfillment_status == "shipped"]
+        if view == "completed":
+            return [Order.fulfillment_status == "completed"]
+        if view == "aftersales":
+            return [Order.aftersale_status != "none"]
+        if view == "conflicts":
+            return [Order.fulfillment_status == "inventory_conflict"]
+        return []
+
+    def _serialize_order_row(order: Order, platform_name: str, shop_name: str, items: list[OrderItem]) -> dict:
+        lines = []
+        for item in items:
+            snap = item.snapshot if isinstance(item.snapshot, dict) else {}
+            title = snap.get("title") or snap.get("product_title") or snap.get("sku_code") or "商品行"
+            lines.append(
+                {
+                    "title": title,
+                    "quantity": item.quantity,
+                    "unit_price": str(item.unit_price),
+                    "currency": item.currency,
+                }
+            )
+        preview = lines[0]["title"] if lines else "—"
+        if len(lines) > 1:
+            preview = f"{preview} 等 {len(lines)} 件"
+        return {
+            "id": order.id,
+            "order_no": order.order_no,
+            "external_order_id": order.external_order_id,
+            "platform": platform_name,
+            "shop": shop_name,
+            "account_id": order.account_id,
+            "buyer_name_masked": order.buyer_name_masked,
+            "buyer_contact_masked": order.buyer_contact_masked,
+            "payment_status": order.payment_status,
+            "fulfillment_status": order.fulfillment_status,
+            "aftersale_status": order.aftersale_status,
+            "amount": str(order.amount),
+            "currency": order.currency,
+            "paid_at": order.paid_at.isoformat() if order.paid_at else None,
+            "created_at": order.created_at.isoformat() if order.created_at else None,
+            "updated_at": order.updated_at.isoformat() if order.updated_at else None,
+            "item_count": len(items),
+            "preview": preview,
+            "lines": lines,
+        }
+
+    @bp.get("/orders")
+    @permission_required("menu.orders")
+    def list_orders():
+        from flask import request
+
+        try:
+            page = max(1, int(request.args.get("page", "1")))
+        except ValueError:
+            return fail("页码无效", 42201, 422)
+        from datetime import datetime, timedelta
+
+        page = min(page, 100000)
+        view = (request.args.get("view") or "all").strip()
+        if view not in {"all", "unpaid", "pending_shipment", "shipped", "completed", "aftersales", "conflicts"}:
+            return fail("订单视图无效", 42201, 422)
+        platform_id = request.args.get("platform_id", type=int)
+        order_no = (request.args.get("order_no") or request.args.get("q") or "").strip()[:100]
+        order_status = (request.args.get("order_status") or "").strip()
+        created_from = (request.args.get("created_from") or "").strip()[:10]
+        created_to = (request.args.get("created_to") or "").strip()[:10]
+
+        conditions = list(_order_view_filter(view))
+        if platform_id is not None:
+            conditions.append(Platform.id == platform_id)
+        if order_no:
+            pattern = f"%{order_no}%"
+            conditions.append(or_(Order.order_no.like(pattern), Order.external_order_id.like(pattern)))
+        if order_status:
+            kind, _, value = order_status.partition(":")
+            if kind == "payment" and value:
+                conditions.append(Order.payment_status == value)
+            elif kind == "fulfillment" and value:
+                conditions.append(Order.fulfillment_status == value)
+            elif kind == "aftersale" and value == "active":
+                conditions.append(Order.aftersale_status != "none")
+            else:
+                return fail("订单状态无效", 42201, 422)
+        if created_from:
+            try:
+                start_at = datetime.strptime(created_from, "%Y-%m-%d")
+            except ValueError:
+                return fail("开始日期无效", 42201, 422)
+            conditions.append(Order.created_at >= start_at)
+        if created_to:
+            try:
+                end_at = datetime.strptime(created_to, "%Y-%m-%d") + timedelta(days=1)
+            except ValueError:
+                return fail("结束日期无效", 42201, 422)
+            conditions.append(Order.created_at < end_at)
+
+        join_clause = (
+            select(Order, Platform.name, PlatformAccount.shop_name)
+            .join(PlatformAccount, PlatformAccount.id == Order.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+        )
+        total = db.session.scalar(select(func.count(Order.id)).select_from(Order).join(PlatformAccount).join(Platform).where(*conditions)) or 0
+        rows = db.session.execute(
+            join_clause.where(*conditions)
+            .order_by(Order.created_at.desc(), Order.id.desc())
+            .limit(20)
+            .offset((page - 1) * 20)
+        ).all()
+        order_ids = [order.id for order, _, _ in rows]
+        items_by_order: dict[int, list[OrderItem]] = {}
+        if order_ids:
+            for item in db.session.scalars(select(OrderItem).where(OrderItem.order_id.in_(order_ids)).order_by(OrderItem.id)):
+                items_by_order.setdefault(item.order_id, []).append(item)
+
+        base = select(func.count(Order.id))
+        summary = {
+            "total": db.session.scalar(base) or 0,
+            "unpaid": db.session.scalar(base.where(Order.payment_status == "unpaid")) or 0,
+            "pending_shipment": db.session.scalar(
+                base.where(
+                    Order.payment_status == "paid",
+                    Order.fulfillment_status.in_(("unfulfilled", "pending_shipment")),
+                )
+            )
+            or 0,
+            "shipped": db.session.scalar(base.where(Order.fulfillment_status == "shipped")) or 0,
+            "completed": db.session.scalar(base.where(Order.fulfillment_status == "completed")) or 0,
+            "aftersales": db.session.scalar(base.where(Order.aftersale_status != "none")) or 0,
+            "conflicts": db.session.scalar(base.where(Order.fulfillment_status == "inventory_conflict")) or 0,
+        }
+        platform_filters = [
+            {"id": platform.id, "name": platform.name}
+            for platform in db.session.scalars(select(Platform).order_by(Platform.name)).all()
+        ]
+        return ok(
+            {
+                "items": [
+                    _serialize_order_row(order, platform_name, shop_name, items_by_order.get(order.id, []))
+                    for order, platform_name, shop_name in rows
+                ],
+                "total": total,
+                "page": page,
+                "page_size": 20,
+                "summary": summary,
+                "filters": {"platforms": platform_filters},
+            }
+        )
+
+    @bp.get("/orders/<int:order_id>")
+    @permission_required("menu.orders")
+    def order_detail(order_id: int):
+        row = db.session.execute(
+            select(Order, Platform.name, PlatformAccount.shop_name)
+            .join(PlatformAccount, PlatformAccount.id == Order.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(Order.id == order_id)
+        ).first()
+        if row is None:
+            return fail("订单不存在", 40400, 404)
+        order, platform_name, shop_name = row
+        items = list(db.session.scalars(select(OrderItem).where(OrderItem.order_id == order_id).order_by(OrderItem.id)).all())
+        line_rows = []
+        for item in items:
+            snap = item.snapshot if isinstance(item.snapshot, dict) else {}
+            product_title = None
+            if item.sku_id:
+                product_row = db.session.execute(
+                    select(Product.title, ProductSku.sku_code)
+                    .join(ProductSku, ProductSku.product_id == Product.id)
+                    .where(ProductSku.id == item.sku_id)
+                ).first()
+                if product_row:
+                    product_title = product_row[0]
+            line_rows.append(
+                {
+                    "id": item.id,
+                    "external_line_id": item.external_line_id,
+                    "sku_id": item.sku_id,
+                    "title": product_title or snap.get("title") or snap.get("product_title") or snap.get("sku_code"),
+                    "quantity": item.quantity,
+                    "unit_price": str(item.unit_price),
+                    "currency": item.currency,
+                    "snapshot": snap,
+                }
+            )
+        shipments = [
+            {
+                "id": row.id,
+                "carrier": row.carrier,
+                "tracking_no": row.tracking_no,
+                "status": row.status,
+                "shipped_at": row.shipped_at.isoformat() if row.shipped_at else None,
+            }
+            for row in db.session.scalars(select(OrderShipment).where(OrderShipment.order_id == order_id).order_by(OrderShipment.id)).all()
+        ]
+        refunds = [
+            {
+                "id": row.id,
+                "amount": str(row.amount),
+                "currency": row.currency,
+                "status": row.status,
+                "reason": row.reason,
+            }
+            for row in db.session.scalars(select(OrderRefund).where(OrderRefund.order_id == order_id).order_by(OrderRefund.id)).all()
+        ]
+        payload = _serialize_order_row(order, platform_name, shop_name, items)
+        payload["items"] = line_rows
+        payload["shipments"] = shipments
+        payload["refunds"] = refunds
+        return ok(payload)
+
+
+def _guard(permission: str):
+    if permission == "*":
+        return login_required
+    if "|" in permission:
+        return permission_required(*permission.split("|"), mode="any")
+    return permission_required(permission)
+
+
+def _register_stubs(bp: Blueprint) -> None:
+    for index, (method, rule, permission) in enumerate(STUBS):
+
+        def view(_rule=rule, **_kwargs):
+            return fail(f"{_rule} 尚未实现", 50101, 501)
+
+        bp.add_url_rule(
+            rule,
+            endpoint=f"stub_{index}",
+            view_func=_guard(permission)(view),
+            methods=[method],
+        )
+
+
+def _register_webhooks(bp: Blueprint) -> None:
+    @bp.post("/webhooks/<string:platform>")
+    def webhook(platform: str):
+        if re.fullmatch(r"[a-z0-9_]{1,32}", platform) is None:
+            return fail("未知平台", 40400, 404)
+        return fail("平台回调未启用", 40100, 401)

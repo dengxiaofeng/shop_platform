@@ -1,0 +1,11 @@
+Flask>=3.0.3
+Flask-SQLAlchemy>=3.1.1
+Flask-Migrate>=4.0.7
+Flask-CORS>=5.0.0
+PyMySQL>=1.1.1
+cryptography>=43.0.3,<45
+PyYAML>=6.0.2
+celery>=5.4.0
+redis>=5.2.0
+PyJWT>=2.10.0
+gunicorn>=23.0.0
