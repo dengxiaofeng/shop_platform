@@ -20,5 +20,4 @@ backend/config.yml
 frontend/.env.local
 frontend/shadcn-init.log
 
-backend/media/
 backend/celerybeat-schedule*
