@@ -31,28 +31,16 @@ STUBS = [
     ("PUT", "/platforms/accounts/<int:account_id>/mappings", "menu.platforms.mappings"),
     ("POST", "/publishing/validate", "publishing.publish"),
     ("GET", "/publishing/tasks", "menu.publishing.records"),
-    ("POST", "/publishing/tasks", "publishing.publish"),
     ("GET", "/publishing/tasks/<int:task_id>", "menu.publishing.records"),
     ("GET", "/platform-products/<int:listing_id>", "menu.publishing.records"),
-    ("POST", "/platform-products/publish", "publishing.publish"),
-    ("POST", "/platform-products/unpublish", "publishing.unpublish"),
-    ("POST", "/platform-products/batch-publish", "publishing.publish"),
-    ("POST", "/platform-products/batch-unpublish", "publishing.unpublish"),
-    ("POST", "/platform-products/reconcile", "publishing.publish"),
-    ("POST", "/orders/sync", "menu.orders"),
-    ("POST", "/orders/<int:order_id>/ship", "order.ship"),
-    ("POST", "/orders/<int:order_id>/refund", "order.refund"),
     ("GET", "/inventory", "menu.inventory"),
     ("GET", "/inventory/logs", "menu.inventory"),
     ("POST", "/inventory/adjust", "inventory.adjust"),
     ("POST", "/inventory/sync", "menu.inventory"),
     ("POST", "/inventory/stocktake", "inventory.stocktake"),
-    ("GET", "/tasks", "menu.tasks"),
     ("GET", "/tasks/<int:task_id>", "menu.tasks"),
     ("POST", "/tasks/<int:task_id>/retry", "menu.tasks"),
     ("POST", "/tasks/<int:task_id>/cancel", "menu.tasks"),
-    ("GET", "/dashboard/summary", "menu.dashboard"),
-    ("GET", "/dashboard/trends", "menu.dashboard|menu.reports"),
     ("GET", "/notifications", "*"),
 ]
 
@@ -66,6 +54,8 @@ def register_blueprints(app: Flask) -> None:
     _register_ai(bp)
     _register_collection(bp)
     _register_orders(bp)
+    _register_dashboard(bp)
+    _register_tasks(bp)
     from app.api.system import register_system_routes
 
     register_system_routes(bp)
@@ -401,6 +391,7 @@ def _register_catalog(bp: Blueprint) -> None:
                 "origin": next((platform for platform in platforms if (product.source_ref or "").startswith(f"django_luxury:{platform}:")), "owned"),
                 "platform_status": platform_status,
                 "has_image": product.id in images,
+                "sku_id": skus[product.id].id if product.id in skus else None,
                 "cost_price": str(skus[product.id].cost_price) if product.id in skus else None,
                 "sale_price": str(skus[product.id].sale_price) if product.id in skus else None,
                 "currency": skus[product.id].currency if product.id in skus else None,
@@ -456,12 +447,32 @@ def _register_catalog(bp: Blueprint) -> None:
     @bp.post("/products/<int:product_id>/shelf-up")
     @permission_required("publishing.publish")
     def shelf_up_product(product_id: int):
+        from app.services.tracing import record_event
+
         product = db.session.get(Product, product_id)
         if product is None:
             return fail("商品不存在", 40400, 404)
+        before = {
+            "platform_status": (product.attributes or {}).get("platform_status"),
+            "lifecycle_status": product.lifecycle_status,
+        }
         error = _apply_product_shelf(product, "up")
         if error is not None:
             return error
+        record_event(
+            "product",
+            product.id,
+            "product.shelf_up",
+            entity_no=product.product_no,
+            message=f"商品上架：{product.title}",
+            detail={
+                "before": before,
+                "after": {
+                    "platform_status": (product.attributes or {}).get("platform_status"),
+                    "lifecycle_status": product.lifecycle_status,
+                },
+            },
+        )
         db.session.commit()
         platform_status = (product.attributes or {}).get("platform_status")
         can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
@@ -476,12 +487,32 @@ def _register_catalog(bp: Blueprint) -> None:
     @bp.post("/products/<int:product_id>/shelf-down")
     @permission_required("publishing.unpublish")
     def shelf_down_product(product_id: int):
+        from app.services.tracing import record_event
+
         product = db.session.get(Product, product_id)
         if product is None:
             return fail("商品不存在", 40400, 404)
+        before = {
+            "platform_status": (product.attributes or {}).get("platform_status"),
+            "lifecycle_status": product.lifecycle_status,
+        }
         error = _apply_product_shelf(product, "down")
         if error is not None:
             return error
+        record_event(
+            "product",
+            product.id,
+            "product.shelf_down",
+            entity_no=product.product_no,
+            message=f"商品下架：{product.title}",
+            detail={
+                "before": before,
+                "after": {
+                    "platform_status": (product.attributes or {}).get("platform_status"),
+                    "lifecycle_status": product.lifecycle_status,
+                },
+            },
+        )
         db.session.commit()
         platform_status = (product.attributes or {}).get("platform_status")
         can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
@@ -578,7 +609,7 @@ def _register_catalog(bp: Blueprint) -> None:
             "maintenance": source_detail.get("maintenance"),
             "inspection_details": source_detail.get("inspection_details"),
             "inspected_at": source_detail.get("inspected_at"),
-            "skus": [{"code": sku.sku_code, "cost_price": str(sku.cost_price),
+            "skus": [{"id": sku.id, "code": sku.sku_code, "cost_price": str(sku.cost_price),
                       "sale_price": str(sku.sale_price), "currency": sku.currency} for sku in skus],
             "images": [{"id": image.id, "is_primary": image.is_primary,
                         "width": image.width, "height": image.height} for image in images],
@@ -865,6 +896,26 @@ def _register_publishing(bp: Blueprint) -> None:
             },
         })
 
+    @bp.get("/platforms/miniprogram/health")
+    @permission_required("menu.platforms")
+    def miniprogram_health():
+        """小程序开放接口连通性检查：优先校验已绑定店铺的凭据。"""
+        from app.adapters import get_adapter
+
+        account = db.session.scalar(
+            select(PlatformAccount)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(Platform.code == "wechat_mp", PlatformAccount.status == "enabled")
+            .order_by(PlatformAccount.id)
+        )
+        result = get_adapter("wechat_mp").authorize(account)
+        if account is not None:
+            account.health_status = "healthy" if result.get("success") else "down"
+            db.session.commit()
+        if not result.get("success"):
+            return fail(str(result.get("message")), 50201, 502)
+        return ok(result)
+
     @bp.get("/platform-products")
     @permission_required("menu.publishing.records")
     def list_platform_products():
@@ -885,6 +936,155 @@ def _register_publishing(bp: Blueprint) -> None:
                               "external_listing_id": listing.external_listing_id,
                               "updated_at": listing.updated_at.isoformat() if listing.updated_at else None}
                              for listing, product, account, platform in rows], "total": len(rows)})
+
+    @bp.get("/platforms/fen95/health")
+    @permission_required("menu.platforms")
+    def fen95_health():
+        from app.adapters import get_adapter
+
+        account = db.session.scalar(
+            select(PlatformAccount)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(Platform.code == "fen95", PlatformAccount.status == "enabled")
+            .order_by(PlatformAccount.id)
+        )
+        result = get_adapter("fen95").authorize(account)
+        if account is not None:
+            account.health_status = "healthy" if result.get("success") else "down"
+            db.session.commit()
+        if not result.get("success"):
+            return fail(str(result.get("message")), 50201, 502)
+        return ok(result)
+
+    def _publish_body():
+        from flask import request
+
+        return request.get_json(silent=True) or {}
+
+    @bp.post("/platform-products/publish")
+    @permission_required("publishing.publish")
+    def publish_platform_product_route():
+        from app.services.publishing import PublishingError, publish_platform_product
+
+        body = _publish_body()
+        try:
+            account_id = int(body.get("account_id"))
+            sku_id = int(body.get("sku_id"))
+        except (TypeError, ValueError):
+            return fail("account_id 与 sku_id 必填", 42201, 422)
+        price = body.get("price")
+        platform_payload = body.get("platform_payload") if isinstance(body.get("platform_payload"), dict) else body
+        try:
+            listing = publish_platform_product(
+                account_id,
+                sku_id,
+                price=price or "0",
+                platform_payload=platform_payload,
+            )
+        except PublishingError as exc:
+            return fail(str(exc), 42202, 422)
+        return ok({"listing_id": listing.id, "external_listing_id": listing.external_listing_id, "remote_status": listing.remote_status})
+
+    @bp.post("/platform-products/unpublish")
+    @permission_required("publishing.unpublish")
+    def unpublish_platform_product_route():
+        from app.services.publishing import PublishingError, unpublish_platform_product
+
+        body = _publish_body()
+        listing_id = body.get("listing_id")
+        if listing_id is None:
+            return fail("listing_id 必填", 42201, 422)
+        try:
+            listing = unpublish_platform_product(int(listing_id))
+        except (PublishingError, ValueError, TypeError) as exc:
+            return fail(str(exc), 42202, 422)
+        return ok({"listing_id": listing.id, "remote_status": listing.remote_status})
+
+    @bp.post("/platform-products/batch-publish")
+    @permission_required("publishing.publish")
+    def batch_publish_platform_products():
+        from app.services.publishing import PublishingError, publish_platform_product
+
+        body = _publish_body()
+        items = body.get("items")
+        if not isinstance(items, list) or not items:
+            return fail("items 需为非空数组", 42201, 422)
+        results = []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                results.append({"index": index, "ok": False, "error": "无效条目"})
+                continue
+            try:
+                listing = publish_platform_product(
+                    int(item["account_id"]),
+                    int(item["sku_id"]),
+                    price=item.get("price") or "0",
+                    platform_payload=item,
+                )
+                results.append({"index": index, "ok": True, "listing_id": listing.id, "external_listing_id": listing.external_listing_id})
+            except (PublishingError, ValueError, TypeError, KeyError) as exc:
+                results.append({"index": index, "ok": False, "error": str(exc)})
+        succeeded = sum(1 for row in results if row.get("ok"))
+        return ok({"results": results, "succeeded": succeeded, "failed": len(results) - succeeded})
+
+    @bp.post("/platform-products/batch-unpublish")
+    @permission_required("publishing.unpublish")
+    def batch_unpublish_platform_products():
+        from app.services.publishing import PublishingError, unpublish_platform_product
+
+        body = _publish_body()
+        listing_ids = body.get("listing_ids")
+        if not isinstance(listing_ids, list) or not listing_ids:
+            return fail("listing_ids 需为非空数组", 42201, 422)
+        results = []
+        for listing_id in listing_ids:
+            try:
+                listing = unpublish_platform_product(int(listing_id))
+                results.append({"listing_id": listing.id, "ok": True})
+            except (PublishingError, ValueError, TypeError) as exc:
+                results.append({"listing_id": listing_id, "ok": False, "error": str(exc)})
+        return ok({"results": results})
+
+    @bp.post("/platform-products/reconcile")
+    @permission_required("publishing.publish")
+    def reconcile_platform_product_route():
+        from app.services.publishing import PublishingError, reconcile_platform_product
+
+        body = _publish_body()
+        listing_id = body.get("listing_id")
+        if listing_id is None:
+            return fail("listing_id 必填", 42201, 422)
+        try:
+            listing = reconcile_platform_product(int(listing_id))
+        except (PublishingError, ValueError, TypeError) as exc:
+            return fail(str(exc), 42202, 422)
+        return ok({"listing_id": listing.id, "remote_status": listing.remote_status})
+
+    @bp.post("/publishing/tasks")
+    @permission_required("publishing.publish")
+    def create_publishing_task():
+        """创建上架任务：与 batch-publish 相同，接受 items 数组。"""
+        from flask import request
+
+        from app.services.publishing import PublishingError, publish_platform_product
+
+        body = request.get_json(silent=True) or {}
+        items = body.get("items")
+        if not isinstance(items, list) or not items:
+            return fail("items 需为非空数组（含 account_id、sku_id、price，95分需 fen95 字段）", 42201, 422)
+        results = []
+        for index, item in enumerate(items):
+            try:
+                listing = publish_platform_product(
+                    int(item["account_id"]),
+                    int(item["sku_id"]),
+                    price=item.get("price") or "0",
+                    platform_payload=item,
+                )
+                results.append({"index": index, "ok": True, "listing_id": listing.id})
+            except (PublishingError, ValueError, TypeError, KeyError) as exc:
+                results.append({"index": index, "ok": False, "error": str(exc)})
+        return ok({"results": results}, message="上架任务已处理")
 
 
 def _register_ai(bp: Blueprint) -> None:
@@ -1514,6 +1714,54 @@ def _register_orders(bp: Blueprint) -> None:
             }
         )
 
+    @bp.post("/orders/sync")
+    @permission_required("menu.orders")
+    def orders_sync():
+        """同步平台订单：优先投递 Celery，队列不可用时同步执行。"""
+        from flask import request
+
+        from app.services.order_sync import (
+            create_order_sync_job,
+            get_fen95_account,
+            get_platform_account,
+            get_wechat_mp_account,
+            sync_account_orders,
+        )
+
+        body = request.get_json(silent=True) or {}
+        raw_account = body.get("account_id")
+        platform_code = str(body.get("platform_code") or "wechat_mp").strip()
+        try:
+            account_id = int(raw_account) if raw_account not in (None, "") else None
+        except (TypeError, ValueError):
+            return fail("account_id 无效", 42201, 422)
+        since = str(body.get("since") or "").strip() or None
+        if account_id:
+            account = get_platform_account(platform_code, account_id)
+        elif platform_code == "fen95":
+            account = get_fen95_account()
+        else:
+            account = get_wechat_mp_account(account_id)
+        if account is None:
+            return fail(f"未找到已启用的 {platform_code} 店铺，请先绑定凭据", 40901, 409)
+        job = create_order_sync_job(account, since=since, trigger="manual")
+        celery_task = "app.tasks.sync_fen95_orders" if platform_code == "fen95" else "app.tasks.sync_miniprogram_orders"
+        try:
+            from app.celery_app import celery
+
+            async_result = celery.send_task(celery_task, args=[job.id, account.id, since])
+            return ok(
+                {"job_id": job.id, "task_id": getattr(async_result, "id", None), "mode": "async", "platform": platform_code},
+                message="已提交订单同步任务",
+                status=202,
+            )
+        except Exception:  # noqa: BLE001 - broker 不可用时降级为同步执行
+            try:
+                stats = sync_account_orders(account, since=since, job=job)
+            except Exception as exc:  # noqa: BLE001
+                return fail(f"订单同步失败：{exc}", 50202, 502)
+            return ok({"job_id": job.id, "mode": "inline", "stats": stats, "platform": platform_code})
+
     @bp.get("/orders/<int:order_id>")
     @permission_required("menu.orders")
     def order_detail(order_id: int):
@@ -1575,7 +1823,476 @@ def _register_orders(bp: Blueprint) -> None:
         payload["items"] = line_rows
         payload["shipments"] = shipments
         payload["refunds"] = refunds
+        from app.models.entities import BusinessEvent
+        from app.services.tracing import serialize_event
+
+        events = db.session.scalars(
+            select(BusinessEvent)
+            .where(BusinessEvent.entity_type == "order", BusinessEvent.entity_id == order_id)
+            .order_by(BusinessEvent.id.desc())
+            .limit(20)
+        ).all()
+        payload["events"] = [serialize_event(event) for event in events]
         return ok(payload)
+
+    @bp.post("/orders/<int:order_id>/ship")
+    @permission_required("order.ship")
+    def ship_order(order_id: int):
+        from flask import request
+
+        from app.common.time import utcnow
+        from app.services.tracing import record_event
+
+        order = db.session.get(Order, order_id)
+        if order is None:
+            return fail("订单不存在", 40400, 404)
+        if order.payment_status != "paid":
+            return fail("订单未付款，不能发货", 42201, 422)
+        if order.fulfillment_status not in {"unfulfilled", "pending_shipment"}:
+            return fail("订单当前状态不能发货", 42201, 422)
+        body = request.get_json(silent=True) or {}
+        carrier = str(body.get("carrier") or "").strip()[:64]
+        tracking_no = str(body.get("tracking_no") or "").strip()[:128]
+        if not carrier or not tracking_no:
+            return fail("请填写承运商与运单号", 42201, 422)
+        shipment = OrderShipment(
+            order_id=order.id,
+            carrier=carrier,
+            tracking_no=tracking_no,
+            status="shipped",
+            shipped_at=utcnow(),
+        )
+        db.session.add(shipment)
+        order.fulfillment_status = "shipped"
+        record_event(
+            "order",
+            order.id,
+            "order.shipped",
+            entity_no=order.order_no,
+            message=f"订单发货：{carrier} {tracking_no}",
+            detail={"carrier": carrier, "tracking_no": tracking_no, "fulfillment_status": "shipped"},
+        )
+        db.session.commit()
+        return ok(
+            {
+                "order_id": order.id,
+                "fulfillment_status": order.fulfillment_status,
+                "shipment": {
+                    "id": shipment.id,
+                    "carrier": shipment.carrier,
+                    "tracking_no": shipment.tracking_no,
+                    "status": shipment.status,
+                    "shipped_at": shipment.shipped_at.isoformat() if shipment.shipped_at else None,
+                },
+            }
+        )
+
+    @bp.post("/orders/<int:order_id>/refund")
+    @permission_required("order.refund")
+    def refund_order(order_id: int):
+        from decimal import Decimal, InvalidOperation
+
+        from flask import request
+
+        from app.services.tracing import record_event
+
+        order = db.session.get(Order, order_id)
+        if order is None:
+            return fail("订单不存在", 40400, 404)
+        if order.payment_status != "paid":
+            return fail("订单未付款，不能发起售后", 42201, 422)
+        if order.aftersale_status not in {"none", "closed", "rejected"}:
+            return fail("订单已有处理中的售后", 42201, 422)
+        body = request.get_json(silent=True) or {}
+        raw_amount = body.get("amount")
+        try:
+            amount = Decimal(str(raw_amount)) if raw_amount not in (None, "") else Decimal(order.amount)
+        except (InvalidOperation, TypeError):
+            return fail("售后金额无效", 42201, 422)
+        if amount <= 0 or amount > Decimal(order.amount):
+            return fail("售后金额需大于 0 且不超过订单金额", 42201, 422)
+        reason = str(body.get("reason") or "").strip()[:500] or None
+        refund = OrderRefund(
+            order_id=order.id,
+            amount=amount,
+            currency=order.currency,
+            status="requested",
+            reason=reason,
+        )
+        db.session.add(refund)
+        order.aftersale_status = "refunding"
+        record_event(
+            "order",
+            order.id,
+            "order.refund_requested",
+            entity_no=order.order_no,
+            message=f"售后申请：{amount} {order.currency}",
+            detail={"amount": str(amount), "currency": order.currency, "reason": reason},
+        )
+        db.session.commit()
+        return ok(
+            {
+                "order_id": order.id,
+                "aftersale_status": order.aftersale_status,
+                "refund": {
+                    "id": refund.id,
+                    "amount": str(refund.amount),
+                    "currency": refund.currency,
+                    "status": refund.status,
+                    "reason": refund.reason,
+                },
+            }
+        )
+
+
+def _register_dashboard(bp: Blueprint) -> None:
+    """工作台数据概览：经营指标、近 N 天趋势与最近业务动态。"""
+    from datetime import datetime, timedelta
+    from decimal import Decimal
+
+    from flask import request
+    from sqlalchemy import case, func, select
+
+    from app.common.time import utcnow
+    from app.extensions import db
+    from app.models.entities import BusinessEvent, Job, Order, PlatformProduct, Product
+    from app.services.tracing import serialize_event
+
+    def _day_start(offset_days: int = 0) -> datetime:
+        now = utcnow()
+        return datetime(now.year, now.month, now.day) - timedelta(days=offset_days)
+
+    def _money(value) -> str:
+        return f"{Decimal(value or 0):.2f}"
+
+    def _daily_series(days: int) -> list[dict]:
+        start = _day_start(days - 1)
+        order_day = func.date(Order.created_at)
+        sales_day = func.date(Order.paid_at)
+        event_day = func.date(BusinessEvent.created_at)
+        order_rows = {
+            str(day): (count, _money(amount))
+            for day, count, amount in db.session.execute(
+                select(
+                    order_day,
+                    func.count(Order.id),
+                    func.coalesce(func.sum(case((Order.payment_status == "paid", Order.amount), else_=0)), 0),
+                )
+                .where(Order.created_at >= start)
+                .group_by(order_day)
+            ).all()
+        }
+        sales_rows = {
+            str(day): _money(amount)
+            for day, amount in db.session.execute(
+                select(sales_day, func.coalesce(func.sum(Order.amount), 0))
+                .where(Order.payment_status == "paid", Order.paid_at >= start)
+                .group_by(sales_day)
+            ).all()
+        }
+        event_rows = {
+            (str(day), action): count
+            for day, action, count in db.session.execute(
+                select(event_day, BusinessEvent.action, func.count(BusinessEvent.id))
+                .where(
+                    BusinessEvent.created_at >= start,
+                    BusinessEvent.action.in_(("product.shelf_up", "product.shelf_down", "order.sync")),
+                )
+                .group_by(event_day, BusinessEvent.action)
+            ).all()
+        }
+        series = []
+        for index in range(days):
+            day = (start + timedelta(days=index)).strftime("%Y-%m-%d")
+            count, paid_amount = order_rows.get(day, (0, "0.00"))
+            series.append(
+                {
+                    "date": day,
+                    "orders": int(count),
+                    "sales": sales_rows.get(day) or paid_amount,
+                    "shelf_up": int(event_rows.get((day, "product.shelf_up"), 0)),
+                    "shelf_down": int(event_rows.get((day, "product.shelf_down"), 0)),
+                    "syncs": int(event_rows.get((day, "order.sync"), 0)),
+                }
+            )
+        return series
+
+    @bp.get("/dashboard/summary")
+    @permission_required("menu.dashboard")
+    def dashboard_summary():
+        today = _day_start()
+        order_count = select(func.count(Order.id))
+        metrics = {
+            "products_total": db.session.scalar(select(func.count(Product.id))) or 0,
+            "products_available": db.session.scalar(
+                select(func.count(Product.id)).where(Product.lifecycle_status == "available")
+            )
+            or 0,
+            "listings_total": db.session.scalar(select(func.count(PlatformProduct.id))) or 0,
+            "orders_total": db.session.scalar(order_count) or 0,
+            "orders_today": db.session.scalar(order_count.where(Order.created_at >= today)) or 0,
+            "sales_today": _money(
+                db.session.scalar(
+                    select(func.coalesce(func.sum(Order.amount), 0)).where(
+                        Order.payment_status == "paid", Order.paid_at >= today
+                    )
+                )
+            ),
+            "currency": "CNY",
+            "pending_shipment": db.session.scalar(
+                order_count.where(
+                    Order.payment_status == "paid",
+                    Order.fulfillment_status.in_(("unfulfilled", "pending_shipment")),
+                )
+            )
+            or 0,
+            "aftersales": db.session.scalar(order_count.where(Order.aftersale_status != "none")) or 0,
+            "failed_tasks": db.session.scalar(select(func.count(Job.id)).where(Job.status == "failed")) or 0,
+            "running_tasks": db.session.scalar(
+                select(func.count(Job.id)).where(Job.status.in_(("queued", "running", "retrying")))
+            )
+            or 0,
+            "shelf_events_today": db.session.scalar(
+                select(func.count(BusinessEvent.id)).where(
+                    BusinessEvent.created_at >= today,
+                    BusinessEvent.action.in_(("product.shelf_up", "product.shelf_down")),
+                )
+            )
+            or 0,
+        }
+        recent = db.session.scalars(select(BusinessEvent).order_by(BusinessEvent.id.desc()).limit(8)).all()
+        return ok(
+            {
+                "metrics": metrics,
+                "sparkline": _daily_series(7),
+                "recent_events": [serialize_event(event) for event in recent],
+                "generated_at": utcnow().isoformat(),
+            }
+        )
+
+    @bp.get("/dashboard/trends")
+    @permission_required("menu.dashboard")
+    def dashboard_trends():
+        days = request.args.get("days", 14, type=int)
+        days = min(max(days or 14, 7), 30)
+        return ok({"days": days, "series": _daily_series(days)})
+
+
+def _register_tasks(bp: Blueprint) -> None:
+    """定时任务调度，参考 mars-admin 的 sys_job / sys_job_log。"""
+    from flask import g, request
+    from sqlalchemy import func, or_, select
+
+    from app.extensions import db
+    from app.models.entities import ScheduledJob, ScheduledJobLog
+    from app.services.scheduler import (
+        JOB_STATUSES,
+        LOG_STATUSES,
+        MISFIRE_POLICIES,
+        cron_presets,
+        job_summary,
+        next_fire_or_none,
+        normalize_job_payload,
+        serialize_job,
+        serialize_log,
+        task_definitions,
+        trigger_job,
+    )
+
+    @bp.get("/tasks/meta")
+    @permission_required("menu.tasks")
+    def tasks_meta():
+        return ok(
+            {
+                "tasks": task_definitions(),
+                "groups": sorted({item["group"] for item in task_definitions()}),
+                "misfire_policies": list(MISFIRE_POLICIES),
+                "cron_presets": cron_presets(),
+                "summary": job_summary(),
+            }
+        )
+
+    @bp.get("/tasks/scheduled")
+    @permission_required("menu.tasks")
+    def list_scheduled_jobs():
+        page = max(request.args.get("page", 1, type=int), 1)
+        page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
+        status = (request.args.get("status") or "").strip()
+        group = (request.args.get("group") or "").strip()[:32]
+        keyword = (request.args.get("q") or "").strip()[:100]
+
+        conditions = []
+        if status:
+            if status not in JOB_STATUSES:
+                return fail("任务状态无效", 42201, 422)
+            conditions.append(ScheduledJob.status == status)
+        if group:
+            conditions.append(ScheduledJob.job_group == group)
+        if keyword:
+            pattern = f"%{keyword}%"
+            conditions.append(
+                or_(
+                    ScheduledJob.name.like(pattern),
+                    ScheduledJob.task_key.like(pattern),
+                    ScheduledJob.remark.like(pattern),
+                )
+            )
+
+        total = db.session.scalar(select(func.count(ScheduledJob.id)).where(*conditions)) or 0
+        rows = db.session.scalars(
+            select(ScheduledJob)
+            .where(*conditions)
+            .order_by(ScheduledJob.id.desc())
+            .limit(page_size)
+            .offset((page - 1) * page_size)
+        ).all()
+        return ok(
+            {
+                "items": [serialize_job(row) for row in rows],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+            }
+        )
+
+    @bp.post("/tasks/scheduled")
+    @permission_required("task.manage")
+    def create_scheduled_job():
+        payload = request.get_json(silent=True) or {}
+        try:
+            fields = normalize_job_payload(payload)
+        except ValueError as exc:
+            return fail(str(exc), 42201, 422)
+        duplicated = db.session.scalar(
+            select(ScheduledJob.id).where(ScheduledJob.name == fields["name"])
+        )
+        if duplicated is not None:
+            return fail("任务名称已存在", 40901, 409)
+        job = ScheduledJob(**fields, created_by=getattr(g, "current_user_id", None))
+        if job.status == "running":
+            job.next_run_at = next_fire_or_none(job.cron_expression)
+        db.session.add(job)
+        db.session.commit()
+        return ok(serialize_job(job), message="任务已创建", status=201)
+
+    @bp.put("/tasks/scheduled/<int:job_id>")
+    @permission_required("task.manage")
+    def update_scheduled_job(job_id: int):
+        job = db.session.get(ScheduledJob, job_id)
+        if job is None:
+            return fail("任务不存在", 40400, 404)
+        payload = request.get_json(silent=True) or {}
+        try:
+            fields = normalize_job_payload(payload, current=job)
+        except ValueError as exc:
+            return fail(str(exc), 42201, 422)
+        duplicated = db.session.scalar(
+            select(ScheduledJob.id).where(
+                ScheduledJob.name == fields["name"], ScheduledJob.id != job.id
+            )
+        )
+        if duplicated is not None:
+            return fail("任务名称已存在", 40901, 409)
+        for key, value in fields.items():
+            setattr(job, key, value)
+        job.next_run_at = (
+            next_fire_or_none(job.cron_expression) if job.status == "running" else None
+        )
+        db.session.commit()
+        return ok(serialize_job(job), message="任务已保存")
+
+    @bp.delete("/tasks/scheduled/<int:job_id>")
+    @permission_required("task.manage")
+    def delete_scheduled_job(job_id: int):
+        job = db.session.get(ScheduledJob, job_id)
+        if job is None:
+            return fail("任务不存在", 40400, 404)
+        db.session.delete(job)
+        db.session.commit()
+        return ok({"id": job_id}, message="任务已删除")
+
+    @bp.post("/tasks/scheduled/<int:job_id>/status")
+    @permission_required("task.manage")
+    def change_scheduled_job_status(job_id: int):
+        job = db.session.get(ScheduledJob, job_id)
+        if job is None:
+            return fail("任务不存在", 40400, 404)
+        status = str((request.get_json(silent=True) or {}).get("status") or "").strip()
+        if status not in JOB_STATUSES:
+            return fail("任务状态无效", 42201, 422)
+        job.status = status
+        job.next_run_at = (
+            next_fire_or_none(job.cron_expression) if status == "running" else None
+        )
+        db.session.commit()
+        return ok(
+            serialize_job(job), message="已恢复调度" if status == "running" else "已暂停调度"
+        )
+
+    @bp.post("/tasks/scheduled/<int:job_id>/run")
+    @permission_required("task.manage")
+    def run_scheduled_job_now(job_id: int):
+        job = db.session.get(ScheduledJob, job_id)
+        if job is None:
+            return fail("任务不存在", 40400, 404)
+        try:
+            log = trigger_job(job, trigger_type="manual")
+        except RuntimeError as exc:
+            return fail(str(exc), 40901, 409)
+        except Exception as exc:  # noqa: BLE001 - broker 与同步兜底都失败时反馈给前端
+            return fail(f"触发失败：{exc}", 50001, 500)
+        completed = log.status != "running"
+        db.session.refresh(job)
+        return ok(
+            {"job": serialize_job(job), "log": serialize_log(log)},
+            message="执行完成" if completed else "已提交执行",
+            status=200 if completed else 202,
+        )
+
+    @bp.get("/tasks/logs")
+    @permission_required("menu.tasks")
+    def list_scheduled_job_logs():
+        page = max(request.args.get("page", 1, type=int), 1)
+        page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
+        job_id = request.args.get("job_id", type=int)
+        status = (request.args.get("status") or "").strip()
+        keyword = (request.args.get("q") or "").strip()[:100]
+
+        conditions = []
+        if job_id is not None:
+            conditions.append(ScheduledJobLog.scheduled_job_id == job_id)
+        if status:
+            if status not in LOG_STATUSES:
+                return fail("执行状态无效", 42201, 422)
+            conditions.append(ScheduledJobLog.status == status)
+        if keyword:
+            pattern = f"%{keyword}%"
+            conditions.append(
+                or_(
+                    ScheduledJobLog.job_name.like(pattern),
+                    ScheduledJobLog.task_key.like(pattern),
+                    ScheduledJobLog.message.like(pattern),
+                )
+            )
+
+        total = (
+            db.session.scalar(select(func.count(ScheduledJobLog.id)).where(*conditions)) or 0
+        )
+        rows = db.session.scalars(
+            select(ScheduledJobLog)
+            .where(*conditions)
+            .order_by(ScheduledJobLog.id.desc())
+            .limit(page_size)
+            .offset((page - 1) * page_size)
+        ).all()
+        return ok(
+            {
+                "items": [serialize_log(row) for row in rows],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+            }
+        )
 
 
 def _guard(permission: str):
@@ -1605,4 +2322,16 @@ def _register_webhooks(bp: Blueprint) -> None:
     def webhook(platform: str):
         if re.fullmatch(r"[a-z0-9_]{1,32}", platform) is None:
             return fail("未知平台", 40400, 404)
-        return fail("平台回调未启用", 40100, 401)
+        if platform != "fen95":
+            return fail("平台回调未启用", 40100, 401)
+        from flask import request
+
+        from app.services.fen95_webhook import handle_fen95_webhook
+
+        body = request.get_json(silent=True) or {}
+        response, status = handle_fen95_webhook(
+            headers={k: v for k, v in request.headers.items()},
+            query=request.args.to_dict(flat=True),
+            body=body if isinstance(body, dict) else {},
+        )
+        return response, status

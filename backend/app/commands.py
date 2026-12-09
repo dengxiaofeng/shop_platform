@@ -1,17 +1,33 @@
 import click
+from datetime import datetime
+
 from flask import current_app
 from flask.cli import with_appcontext
 from sqlalchemy import select
 from werkzeug.security import generate_password_hash
 
 from app.extensions import db
-from app.models.entities import Role, User, UserRole
+from app.models.entities import Platform, PlatformAccount, Role, User, UserRole
+
+
+def _wechat_mp_account() -> PlatformAccount | None:
+    """取已启用的微信小程序店铺账号（按 ID 取第一个）。"""
+    from app.services.order_sync import get_wechat_mp_account
+
+    return get_wechat_mp_account()
 
 
 def register_commands(app) -> None:
     app.cli.add_command(seed_admin)
     app.cli.add_command(demo_crawler_job)
     app.cli.add_command(seed_demo_orders_cmd)
+    app.cli.add_command(miniprogram_check)
+    app.cli.add_command(miniprogram_orders)
+    app.cli.add_command(miniprogram_sync_orders)
+    app.cli.add_command(miniprogram_bind_shop)
+    app.cli.add_command(fen95_check)
+    app.cli.add_command(fen95_sync_orders)
+    app.cli.add_command(fen95_bind_shop)
 
 
 @click.command("seed-admin")
@@ -93,3 +109,270 @@ def seed_demo_orders_cmd():
         click.echo(f"已创建 {created} 条演示订单")
     else:
         click.echo("订单表已有数据，跳过演示写入")
+
+
+@click.command("miniprogram-check")
+@with_appcontext
+def miniprogram_check():
+    """校验小程序开放接口连通性、令牌权限与元数据（优先使用店铺凭据）。"""
+    from app.adapters import get_adapter
+    from app.adapters.miniprogram import MiniProgramOpenError
+
+    account = _wechat_mp_account()
+    adapter = get_adapter("wechat_mp")
+    result = adapter.authorize(account)
+    if not result.get("success"):
+        raise click.ClickException(str(result.get("message")))
+    profile = result.get("data") or {}
+    source = f"店铺 #{account.id} {account.shop_name}" if account else "全局配置令牌"
+    click.echo(f"连接正常：{profile.get('name') or '小程序商城'}（凭据来源：{source}）")
+    click.echo(f"令牌权限：{result.get('message')}")
+    try:
+        meta = adapter.client_for(account).catalog_meta()
+    except MiniProgramOpenError as exc:
+        raise click.ClickException(f"元数据读取失败：{exc.message}")
+    click.echo(
+        f"品牌 {len(meta.get('brands') or [])} 个，分类 {len(meta.get('categories') or [])} 个"
+    )
+
+
+@click.command("miniprogram-orders")
+@click.option("--since", default="", help="增量游标：ISO8601 或秒/毫秒时间戳，留空拉全量")
+@click.option("--limit", default=20, type=int, help="展示条数（最大 200）")
+@with_appcontext
+def miniprogram_orders(since, limit):
+    """拉取小程序订单预览（只读，不写入本地订单表）。"""
+    from app.adapters import get_adapter
+
+    adapter = get_adapter("wechat_mp")
+    params = {"page": 1, "pageSize": max(1, min(limit, 200))}
+    if since:
+        params["updatedSince"] = since
+    result = adapter.get_orders(_wechat_mp_account(), **params)
+    if not result.get("success"):
+        raise click.ClickException(str(result.get("message")))
+    data = result.get("data") or {}
+    rows = data.get("list") or []
+    click.echo(f"订单 {len(rows)} / {data.get('total', 0)}，serverTime={data.get('serverTime') or '-'}")
+    for order in rows:
+        items = order.get("items") or []
+        click.echo(
+            f"  {order.get('no')}  {order.get('status')}  {order.get('total')}分  {len(items)} 行  "
+            f"买家={order.get('buyer') or '-'}"
+        )
+
+
+@click.command("miniprogram-sync-orders")
+@click.option("--since", default="", help="起始游标（ISO8601 或时间戳），留空从上次成功同步的 serverTime 续拉")
+@click.option("--max-pages", default=20, type=int, help="最多翻页数（每页 200 条）")
+@click.option("--account-id", default=0, type=int, help="店铺 ID，默认第一个已启用的微信小程序店铺")
+@with_appcontext
+def miniprogram_sync_orders(since, max_pages, account_id):
+    """同步小程序订单到本地 orders / order_items（幂等，记录任务与同步日志）。"""
+    from app.services.order_sync import (
+        create_order_sync_job,
+        get_wechat_mp_account,
+        sync_account_orders,
+    )
+
+    account = get_wechat_mp_account(account_id or None)
+    if account is None:
+        raise click.ClickException("未找到已启用的微信小程序店铺，请先绑定令牌")
+    job = create_order_sync_job(account, since=since or None, trigger="cli")
+    try:
+        stats = sync_account_orders(
+            account, since=since or None, max_pages=max(1, max_pages), job=job
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"订单同步失败（任务 #{job.id}）：{exc}")
+    click.echo(
+        f"任务 #{job.id} {stats['status']}：拉取 {stats['fetched']} 单，"
+        f"新建 {stats['created']}，更新 {stats['updated']}，失败 {stats['failed']}，"
+        f"游标 {stats['cursor'] or '-'}"
+    )
+
+
+@click.command("miniprogram-bind-shop")
+@click.option(
+    "--token",
+    default="",
+    envvar="MINIPROGRAM_TOKEN",
+    help="小程序开放接口 PAT（pat_ 开头）；留空读取环境变量 MINIPROGRAM_TOKEN",
+)
+@click.option("--shop-name", default="甄选商城小程序", help="店铺名称")
+@click.option("--external-shop-id", default="main", help="店铺唯一编码（同一平台下唯一）")
+@click.option("--base-url", default="", help="该店铺的接口根地址，留空读取 config.yml miniprogram.base_url")
+@click.option("--verify/--no-verify", default=True, help="绑定后立即校验令牌并更新健康状态")
+@with_appcontext
+def miniprogram_bind_shop(token, shop_name, external_shop_id, base_url, verify):
+    """把小程序开放接口令牌绑定到 wechat_mp 店铺账号（加密存储，列表仅显示掩码）。"""
+    from app.adapters import get_adapter
+    from app.common.credentials import encrypt_credentials, mask_secret
+
+    token = (token or "").strip()
+    if not token.startswith("pat_"):
+        raise click.ClickException("令牌格式无效：应以 pat_ 开头")
+    platform = db.session.scalar(select(Platform).where(Platform.code == "wechat_mp"))
+    if platform is None:
+        raise click.ClickException("未找到 wechat_mp 平台，请先导入 sql/init.sql")
+
+    external_shop_id = (external_shop_id or "").strip() or "main"
+    account = db.session.scalar(
+        select(PlatformAccount).where(
+            PlatformAccount.platform_id == platform.id,
+            PlatformAccount.external_shop_id == external_shop_id,
+        )
+    )
+    created = account is None
+    if created:
+        account = PlatformAccount(
+            platform_id=platform.id,
+            external_shop_id=external_shop_id,
+            shop_name=shop_name,
+            status="enabled",
+            currency="CNY",
+            health_status="unknown",
+        )
+        db.session.add(account)
+    account.shop_name = shop_name
+    account.status = "enabled"
+    config = dict(account.config or {})
+    if base_url.strip():
+        config["base_url"] = base_url.strip()
+    account.config = config or None
+    account.credentials_ciphertext = encrypt_credentials({"token": token})
+    account.credentials_hint = mask_secret(token)
+    db.session.flush()
+
+    click.echo(f"{'已创建' if created else '已更新'}店铺 #{account.id}「{account.shop_name}」")
+    if verify:
+        result = get_adapter("wechat_mp").authorize(account)
+        account.health_status = "healthy" if result.get("success") else "down"
+        if result.get("success"):
+            account.last_synced_at = datetime.now()
+        click.echo(f"令牌校验：{result.get('message')}")
+        db.session.commit()
+        if not result.get("success"):
+            raise click.ClickException("令牌校验失败：店铺已保存，健康状态标记为 down")
+    else:
+        db.session.commit()
+    click.echo(f"凭据掩码：{account.credentials_hint}  健康状态：{account.health_status}")
+
+
+@click.command("fen95-check")
+@with_appcontext
+def fen95_check():
+    """校验 95 分开放平台连通性（tokenCheck）。"""
+    from app.adapters import get_adapter
+    from app.services.order_sync import get_fen95_account
+
+    account = get_fen95_account()
+    result = get_adapter("fen95").authorize(account)
+    if not result.get("success"):
+        raise click.ClickException(str(result.get("message")))
+    source = f"店铺 #{account.id} {account.shop_name}" if account else "全局/店铺配置"
+    click.echo(f"95分连接正常（凭据来源：{source}）")
+
+
+@click.command("fen95-sync-orders")
+@click.option("--account-id", default=0, type=int, help="店铺 ID，默认第一个已启用的 95 分店铺")
+@with_appcontext
+def fen95_sync_orders(account_id):
+    """同步 95 分挂售订单（按已上架 goods_sn 批量查询）。"""
+    from app.services.order_sync import create_order_sync_job, get_fen95_account, sync_account_orders
+
+    account = get_fen95_account(account_id or None)
+    if account is None:
+        raise click.ClickException("未找到已启用的 95 分店铺")
+    job = create_order_sync_job(account, trigger="cli")
+    try:
+        stats = sync_account_orders(account, job=job)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"订单同步失败：{exc}")
+    click.echo(
+        f"任务 #{job.id} {stats['status']}：拉取 {stats['fetched']} 单，"
+        f"新增 {stats['created']}，更新 {stats['updated']}，失败 {stats['failed']}"
+    )
+
+
+@click.command("fen95-bind-shop")
+@click.option("--erp-secret", default="", envvar="FEN95_ERP_SECRET")
+@click.option("--merchant-secret", default="", envvar="FEN95_MERCHANT_SECRET")
+@click.option("--erp-header-name", default="", envvar="FEN95_ERP_HEADER_NAME")
+@click.option("--merchant-header-name", default="", envvar="FEN95_MERCHANT_HEADER_NAME")
+@click.option("--shop-name", default="95分店铺")
+@click.option("--external-shop-id", default="main")
+@click.option("--base-url", default="", help="留空则使用 config.yml fen95.base_url")
+@click.option("--verify/--no-verify", default=True)
+@with_appcontext
+def fen95_bind_shop(
+    erp_secret,
+    merchant_secret,
+    erp_header_name,
+    merchant_header_name,
+    shop_name,
+    external_shop_id,
+    base_url,
+    verify,
+):
+    """绑定 95 分商家挂售凭据到 fen95 店铺账号。"""
+    from app.adapters import get_adapter
+    from app.common.credentials import encrypt_credentials, mask_secret
+
+    erp_secret = (erp_secret or "").strip()
+    merchant_secret = (merchant_secret or "").strip()
+    erp_header_name = (erp_header_name or "").strip()
+    merchant_header_name = (merchant_header_name or "").strip()
+    if not erp_secret or not merchant_secret or not erp_header_name or not merchant_header_name:
+        raise click.ClickException("需提供 erp/商家密钥及对应 header_name（可用环境变量 FEN95_*）")
+
+    platform = db.session.scalar(select(Platform).where(Platform.code == "fen95"))
+    if platform is None:
+        raise click.ClickException("未找到 fen95 平台")
+
+    external_shop_id = (external_shop_id or "main").strip()
+    account = db.session.scalar(
+        select(PlatformAccount).where(
+            PlatformAccount.platform_id == platform.id,
+            PlatformAccount.external_shop_id == external_shop_id,
+        )
+    )
+    created = account is None
+    if created:
+        account = PlatformAccount(
+            platform_id=platform.id,
+            external_shop_id=external_shop_id,
+            shop_name=shop_name,
+            status="enabled",
+            currency="CNY",
+            health_status="unknown",
+        )
+        db.session.add(account)
+    account.shop_name = shop_name
+    account.status = "enabled"
+    config = dict(account.config or {})
+    if base_url.strip():
+        config["base_url"] = base_url.strip()
+    config["erp_header_name"] = erp_header_name
+    config["merchant_header_name"] = merchant_header_name
+    account.config = config
+    account.credentials_ciphertext = encrypt_credentials(
+        {
+            "erp_secret": erp_secret,
+            "merchant_secret": merchant_secret,
+            "erp_header_name": erp_header_name,
+            "merchant_header_name": merchant_header_name,
+        }
+    )
+    account.credentials_hint = mask_secret(merchant_header_name)
+    db.session.flush()
+    click.echo(f"{'已创建' if created else '已更新'}店铺 #{account.id}「{account.shop_name}」")
+    if verify:
+        result = get_adapter("fen95").authorize(account)
+        account.health_status = "healthy" if result.get("success") else "down"
+        click.echo(f"连通性：{result.get('message')}")
+        db.session.commit()
+        if not result.get("success"):
+            raise click.ClickException("校验失败")
+    else:
+        db.session.commit()

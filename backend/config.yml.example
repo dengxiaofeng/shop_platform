@@ -37,3 +37,20 @@ cors:
 admin:
   username: admin
   initial_password: Admin@123456
+
+# 小程序商城开放接口（调用方 PAT）
+# base_url 指向小程序后端 API 根路径；token 在小程序后台「系统管理 → 开放接口」签发
+# 权限点需要 product.read、product.status、order.read
+miniprogram:
+  base_url: http://127.0.0.1:5010/api/v1
+  token: pat_replace_me
+  timeout: 10
+
+# 95分商家挂售开放平台（测试: http://t1.95fenapp.com  生产: https://www.95fenapp.com）
+fen95:
+  base_url: http://t1.95fenapp.com
+  erp_secret: replace_with_erp_secret
+  erp_header_name: replace_with_erp_header_name
+  timeout: 15
+  webhook_verify: true
+  webhook_timestamp_skew: 600

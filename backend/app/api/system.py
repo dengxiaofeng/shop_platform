@@ -11,10 +11,24 @@ from werkzeug.security import generate_password_hash
 
 from app.common.auth import permission_required
 from app.common.response import fail, ok
+from app.common.time import utcnow
 from app.extensions import db
-from app.models.entities import OperationLog, Permission, Role, RolePermission, SystemConfig, User, UserRole
+from app.models.entities import (
+    ApiTrace,
+    BusinessEvent,
+    OperationLog,
+    Permission,
+    Role,
+    RolePermission,
+    SystemConfig,
+    User,
+    UserRole,
+)
+from app.services.tracing import serialize_event
 
 PERM_TYPE_LABEL = {"menu": "菜单", "button": "按钮", "api": "接口", "data": "数据"}
+PERM_TYPES = set(PERM_TYPE_LABEL)
+PERM_STATUSES = {"active", "disabled"}
 
 
 def _actor_id() -> int | None:
@@ -27,7 +41,7 @@ def _write_log(action: str, object_type: str, object_id: str | int | None, chang
             actor_id=_actor_id(),
             action=action,
             object_type=object_type,
-            object_id=None if object_id is None else str(object_id),
+            object_id=None if object_id is None else str(object_id)[:64],
             changes=changes,
             ip=(request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:64] or None,
             request_id=getattr(g, "request_id", None),
@@ -49,6 +63,123 @@ def _user_roles(user_ids: list[int]) -> dict[int, list[dict]]:
     for user_id, role_id, code, name in rows:
         grouped.setdefault(user_id, []).append({"id": role_id, "code": code, "name": name})
     return grouped
+
+
+def _other_active_super_admin(exclude_user_id: int) -> bool:
+    row = db.session.execute(
+        select(User.id)
+        .join(UserRole, UserRole.user_id == User.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(
+            Role.code == "super_admin",
+            User.id != exclude_user_id,
+            User.status == "active",
+            User.deleted_at.is_(None),
+        )
+        .limit(1)
+    ).first()
+    return row is not None
+
+
+def _serialize_permission(row: Permission) -> dict:
+    return {
+        "id": row.id,
+        "code": row.code,
+        "name": row.name,
+        "perm_type": row.perm_type,
+        "type_label": PERM_TYPE_LABEL.get(row.perm_type, row.perm_type),
+        "parent_id": row.parent_id,
+        "sort_order": row.sort_order,
+        "status": row.status,
+        "visible": bool(row.visible),
+        "path": row.path,
+        "icon": row.icon,
+    }
+
+
+def _permission_tree(rows: list[Permission]) -> list[dict]:
+    nodes = {row.id: {**_serialize_permission(row), "children": []} for row in rows}
+    roots: list[dict] = []
+    for row in rows:
+        node = nodes[row.id]
+        parent = nodes.get(row.parent_id) if row.parent_id else None
+        if parent is None:
+            roots.append(node)
+        else:
+            parent["children"].append(node)
+
+    def sort_nodes(items: list[dict]) -> None:
+        items.sort(key=lambda item: (item["sort_order"], item["id"]))
+        for item in items:
+            sort_nodes(item["children"])
+
+    sort_nodes(roots)
+    return roots
+
+
+def _permission_payload(payload: dict) -> tuple[dict | None, str | None]:
+    name = str(payload.get("name") or "").strip()
+    if not name or len(name) > 128:
+        return None, "菜单名称无效"
+    code = str(payload.get("code") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{2,128}", code):
+        return None, "权限标识需为 2-128 位字母、数字或 ._-:"
+    perm_type = str(payload.get("perm_type") or "menu").strip()
+    if perm_type not in PERM_TYPES:
+        return None, "菜单类型无效"
+    raw_parent = payload.get("parent_id")
+    parent_id = None
+    if raw_parent not in (None, "", 0, "0"):
+        try:
+            parent_id = int(raw_parent)
+        except (TypeError, ValueError):
+            return None, "上级菜单无效"
+    try:
+        sort_order = int(payload.get("sort_order") or 0)
+    except (TypeError, ValueError):
+        return None, "排序值无效"
+    if not -9999 <= sort_order <= 9999:
+        return None, "排序值需在 -9999 到 9999 之间"
+    status = str(payload.get("status") or "active").strip()
+    if status not in PERM_STATUSES:
+        return None, "状态无效"
+    path = str(payload.get("path") or "").strip()[:255] or None
+    icon = str(payload.get("icon") or "").strip()[:64] or None
+    visible = bool(payload.get("visible", True))
+    if perm_type != "menu":
+        path = None
+    return (
+        {
+            "name": name,
+            "code": code,
+            "perm_type": perm_type,
+            "parent_id": parent_id,
+            "sort_order": sort_order,
+            "status": status,
+            "visible": visible,
+            "path": path,
+            "icon": icon,
+        },
+        None,
+    )
+
+
+def _parent_error(parent_id: int | None, permission_id: int | None, rows_by_id: dict[int, Permission]) -> str | None:
+    if parent_id is None:
+        return None
+    if permission_id is not None and parent_id == permission_id:
+        return "上级菜单不能是自己"
+    parent = rows_by_id.get(parent_id)
+    if parent is None:
+        return "上级菜单不存在"
+    if parent.perm_type != "menu":
+        return "只有目录或菜单可以作为上级"
+    cursor: Permission | None = parent
+    while cursor is not None:
+        if permission_id is not None and cursor.id == permission_id:
+            return "上级菜单不能是自己的下级"
+        cursor = rows_by_id.get(cursor.parent_id) if cursor.parent_id else None
+    return None
 
 
 def register_system_routes(bp: Blueprint) -> None:
@@ -178,10 +309,61 @@ def register_system_routes(bp: Blueprint) -> None:
         db.session.commit()
         return ok({"id": user.id})
 
+    @bp.post("/users/<int:user_id>/status")
+    @permission_required("user.manage")
+    def update_user_status(user_id: int):
+        user = db.session.get(User, user_id)
+        if user is None or user.deleted_at is not None:
+            return fail("账号不存在", 40400, 404)
+        payload = request.get_json(silent=True) or {}
+        status = str(payload.get("status") or "").strip()
+        if status not in {"active", "disabled"}:
+            return fail("账号状态无效", 42201, 422)
+        if status == "disabled" and user.id == _actor_id():
+            return fail("不能停用当前登录账号", 42201, 422)
+        role_codes = set(
+            db.session.scalars(
+                select(Role.code).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user.id)
+            ).all()
+        )
+        if status == "disabled" and "super_admin" in role_codes and not _other_active_super_admin(user.id):
+            return fail("至少保留一个启用的超级管理员账号", 42201, 422)
+        user.status = status
+        _write_log("user.status", "user", user.id, {"username": user.username, "status": status})
+        db.session.commit()
+        return ok({"id": user.id, "status": user.status})
+
+    @bp.delete("/users/<int:user_id>")
+    @permission_required("user.manage")
+    def delete_user(user_id: int):
+        user = db.session.get(User, user_id)
+        if user is None or user.deleted_at is not None:
+            return fail("账号不存在", 40400, 404)
+        if user.id == _actor_id():
+            return fail("不能删除当前登录账号", 42201, 422)
+        role_codes = set(
+            db.session.scalars(
+                select(Role.code).join(UserRole, UserRole.role_id == Role.id).where(UserRole.user_id == user.id)
+            ).all()
+        )
+        if "super_admin" in role_codes and not _other_active_super_admin(user.id):
+            return fail("至少保留一个超级管理员账号", 42201, 422)
+        user.status = "disabled"
+        user.deleted_at = utcnow()
+        db.session.execute(UserRole.__table__.delete().where(UserRole.user_id == user.id))
+        _write_log("user.delete", "user", user.id, {"username": user.username, "status": "deleted"})
+        db.session.commit()
+        return ok({"id": user.id})
+
     @bp.get("/roles")
     @permission_required("menu.system.roles", "menu.system.users", "menu.system.permissions", mode="any")
     def list_roles():
-        roles = list(db.session.scalars(select(Role).order_by(Role.id)).all())
+        query = (request.args.get("q") or "").strip()[:100]
+        statement = select(Role).order_by(Role.id)
+        if query:
+            pattern = f"%{query}%"
+            statement = statement.where(or_(Role.code.like(pattern), Role.name.like(pattern)))
+        roles = list(db.session.scalars(statement).all())
         user_counts = dict(db.session.execute(select(UserRole.role_id, func.count(UserRole.user_id)).group_by(UserRole.role_id)).all())
         perm_counts = dict(
             db.session.execute(select(RolePermission.role_id, func.count(RolePermission.permission_id)).group_by(RolePermission.role_id)).all()
@@ -224,6 +406,62 @@ def register_system_routes(bp: Blueprint) -> None:
             }
         )
 
+    @bp.post("/roles")
+    @permission_required("role.manage")
+    def create_role():
+        payload = request.get_json(silent=True) or {}
+        code = str(payload.get("code") or "").strip()
+        name = str(payload.get("name") or "").strip()
+        description = str(payload.get("description") or "").strip()[:255] or None
+        if not re.fullmatch(r"[a-z][a-z0-9_]{1,63}", code):
+            return fail("角色编码需为 2-64 位小写字母、数字或下划线", 42201, 422)
+        if not name or len(name) > 128:
+            return fail("角色名称无效", 42201, 422)
+        if db.session.scalar(select(Role).where(Role.code == code)):
+            return fail("角色编码已存在", 42202, 409)
+        role = Role(code=code, name=name, description=description, is_system=False)
+        db.session.add(role)
+        db.session.flush()
+        _write_log("role.create", "role", role.id, {"code": role.code, "name": role.name})
+        db.session.commit()
+        return ok({"id": role.id, "code": role.code}, status=201)
+
+    @bp.put("/roles/<int:role_id>")
+    @permission_required("role.manage")
+    def update_role(role_id: int):
+        role = db.session.get(Role, role_id)
+        if role is None:
+            return fail("角色不存在", 40400, 404)
+        payload = request.get_json(silent=True) or {}
+        code = str(payload.get("code") or role.code).strip()
+        if code != role.code:
+            return fail("角色编码不可修改", 42201, 422)
+        name = str(payload.get("name") or "").strip()
+        if not name or len(name) > 128:
+            return fail("角色名称无效", 42201, 422)
+        role.name = name
+        role.description = str(payload.get("description") or "").strip()[:255] or None
+        _write_log("role.update", "role", role.id, {"code": role.code, "name": role.name})
+        db.session.commit()
+        return ok({"id": role.id})
+
+    @bp.delete("/roles/<int:role_id>")
+    @permission_required("role.manage")
+    def delete_role(role_id: int):
+        role = db.session.get(Role, role_id)
+        if role is None:
+            return fail("角色不存在", 40400, 404)
+        if role.is_system:
+            return fail("系统内置角色不可删除", 42201, 422)
+        user_count = db.session.scalar(select(func.count(UserRole.user_id)).where(UserRole.role_id == role.id)) or 0
+        if user_count:
+            return fail("该角色仍有账号在使用，请先调整账号角色", 42201, 422)
+        db.session.execute(RolePermission.__table__.delete().where(RolePermission.role_id == role.id))
+        _write_log("role.delete", "role", role.id, {"code": role.code, "name": role.name})
+        db.session.delete(role)
+        db.session.commit()
+        return ok({"id": role_id})
+
     @bp.put("/roles/<int:role_id>/permissions")
     @permission_required("role.manage")
     def update_role_permissions(role_id: int):
@@ -252,23 +490,102 @@ def register_system_routes(bp: Blueprint) -> None:
     @bp.get("/permissions")
     @permission_required("menu.system.permissions", "menu.system.roles", mode="any")
     def list_permissions():
-        rows = list(db.session.scalars(select(Permission).order_by(Permission.perm_type, Permission.code)).all())
-        return ok(
-            {
-                "items": [
-                    {
-                        "id": row.id,
-                        "code": row.code,
-                        "name": row.name,
-                        "perm_type": row.perm_type,
-                        "type_label": PERM_TYPE_LABEL.get(row.perm_type, row.perm_type),
-                        "parent_id": row.parent_id,
-                    }
-                    for row in rows
-                ],
-                "total": len(rows),
+        query = (request.args.get("q") or "").strip()[:100]
+        statement = select(Permission).order_by(Permission.perm_type, Permission.code)
+        if query:
+            pattern = f"%{query}%"
+            statement = statement.where(or_(Permission.code.like(pattern), Permission.name.like(pattern)))
+        rows = list(db.session.scalars(statement).all())
+        return ok({"items": [_serialize_permission(row) for row in rows], "total": len(rows)})
+
+    @bp.get("/permissions/tree")
+    @permission_required("menu.system.permissions", "menu.system.roles", "menu.system.menus", mode="any")
+    def permission_tree():
+        query = (request.args.get("q") or "").strip()[:100]
+        status = (request.args.get("status") or "all").strip()
+        if status not in {"all", "active", "disabled"}:
+            return fail("状态无效", 42201, 422)
+        rows = list(db.session.scalars(select(Permission).order_by(Permission.sort_order, Permission.id)).all())
+        if status != "all":
+            rows = [row for row in rows if row.status == status]
+        if query:
+            pattern = query.lower()
+            by_id = {row.id: row for row in rows}
+            keep = {
+                row.id
+                for row in rows
+                if pattern in row.name.lower() or pattern in row.code.lower() or pattern in (row.path or "").lower()
             }
+            cursor_ids = list(keep)
+            for row_id in cursor_ids:
+                cursor = by_id.get(row_id)
+                while cursor is not None and cursor.parent_id:
+                    keep.add(cursor.parent_id)
+                    cursor = by_id.get(cursor.parent_id)
+            rows = [row for row in rows if row.id in keep]
+        return ok({"items": _permission_tree(rows), "total": len(rows)})
+
+    @bp.post("/permissions")
+    @permission_required("menu.manage")
+    def create_permission():
+        data, error = _permission_payload(request.get_json(silent=True) or {})
+        if error:
+            return fail(error, 42201, 422)
+        rows = list(db.session.scalars(select(Permission)).all())
+        rows_by_id = {row.id: row for row in rows}
+        parent_error = _parent_error(data["parent_id"], None, rows_by_id)
+        if parent_error:
+            return fail(parent_error, 42201, 422)
+        if db.session.scalar(select(Permission).where(Permission.code == data["code"])):
+            return fail("权限标识已存在", 42202, 409)
+        row = Permission(**data)
+        db.session.add(row)
+        db.session.flush()
+        _write_log("permission.create", "permission", row.id, {"code": row.code, "name": row.name})
+        db.session.commit()
+        return ok({"id": row.id, "code": row.code}, status=201)
+
+    @bp.put("/permissions/<int:permission_id>")
+    @permission_required("menu.manage")
+    def update_permission(permission_id: int):
+        row = db.session.get(Permission, permission_id)
+        if row is None:
+            return fail("菜单不存在", 40400, 404)
+        data, error = _permission_payload(request.get_json(silent=True) or {})
+        if error:
+            return fail(error, 42201, 422)
+        rows = list(db.session.scalars(select(Permission)).all())
+        rows_by_id = {item.id: item for item in rows}
+        parent_error = _parent_error(data["parent_id"], permission_id, rows_by_id)
+        if parent_error:
+            return fail(parent_error, 42201, 422)
+        if data["perm_type"] != "menu" and any(item.parent_id == permission_id for item in rows):
+            return fail("该节点存在下级，不能改为按钮、接口或数据权限", 42201, 422)
+        duplicate = db.session.scalar(
+            select(Permission).where(Permission.code == data["code"], Permission.id != permission_id)
         )
+        if duplicate:
+            return fail("权限标识已存在", 42202, 409)
+        for field, value in data.items():
+            setattr(row, field, value)
+        _write_log("permission.update", "permission", row.id, {"code": row.code, "name": row.name})
+        db.session.commit()
+        return ok({"id": row.id})
+
+    @bp.delete("/permissions/<int:permission_id>")
+    @permission_required("menu.manage")
+    def delete_permission(permission_id: int):
+        row = db.session.get(Permission, permission_id)
+        if row is None:
+            return fail("菜单不存在", 40400, 404)
+        child_count = db.session.scalar(select(func.count(Permission.id)).where(Permission.parent_id == permission_id)) or 0
+        if child_count:
+            return fail("请先删除下级菜单或按钮", 42201, 422)
+        db.session.execute(RolePermission.__table__.delete().where(RolePermission.permission_id == permission_id))
+        _write_log("permission.delete", "permission", row.id, {"code": row.code, "name": row.name})
+        db.session.delete(row)
+        db.session.commit()
+        return ok({"id": permission_id})
 
     @bp.get("/operation-logs")
     @permission_required("menu.system.logs")
@@ -332,10 +649,150 @@ def register_system_routes(bp: Blueprint) -> None:
             }
         )
 
+    @bp.get("/system/traces")
+    @permission_required("menu.system.traces")
+    def list_api_traces():
+        range_key = (request.args.get("range") or "24h").strip()
+        windows = {"1h": 1, "24h": 24, "7d": 24 * 7, "30d": 24 * 30}
+        if range_key not in windows:
+            return fail("时间范围无效", 42201, 422)
+        start = utcnow() - timedelta(hours=windows[range_key])
+        method = (request.args.get("method") or "").strip().upper()[:10]
+        status = (request.args.get("status") or "all").strip()
+        path_keyword = (request.args.get("path") or "").strip()[:100]
+        page = max(request.args.get("page", 1, type=int), 1)
+        page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
+
+        conditions = [ApiTrace.created_at >= start]
+        if method:
+            if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                return fail("请求方法无效", 42201, 422)
+            conditions.append(ApiTrace.method == method)
+        if status == "error":
+            conditions.append(ApiTrace.status_code >= 400)
+        elif status == "slow":
+            conditions.append(ApiTrace.duration_ms >= 500)
+        elif status not in {"all", ""}:
+            return fail("状态筛选无效", 42201, 422)
+        if path_keyword:
+            conditions.append(ApiTrace.path.like(f"%{path_keyword}%"))
+
+        total = db.session.scalar(select(func.count(ApiTrace.id)).where(*conditions)) or 0
+        rows = db.session.scalars(
+            select(ApiTrace)
+            .where(*conditions)
+            .order_by(ApiTrace.id.desc())
+            .limit(page_size)
+            .offset((page - 1) * page_size)
+        ).all()
+        request_ids = [row.request_id for row in rows]
+        event_counts: dict[str, int] = {}
+        if request_ids:
+            event_counts = {
+                trace_id: count
+                for trace_id, count in db.session.execute(
+                    select(BusinessEvent.trace_id, func.count(BusinessEvent.id))
+                    .where(BusinessEvent.trace_id.in_(request_ids))
+                    .group_by(BusinessEvent.trace_id)
+                ).all()
+            }
+
+        window = ApiTrace.created_at >= start
+        requests_total = db.session.scalar(select(func.count(ApiTrace.id)).where(window)) or 0
+        errors_total = db.session.scalar(
+            select(func.count(ApiTrace.id)).where(window, ApiTrace.status_code >= 400)
+        ) or 0
+        slow_total = db.session.scalar(
+            select(func.count(ApiTrace.id)).where(window, ApiTrace.duration_ms >= 500)
+        ) or 0
+        avg_duration = db.session.scalar(select(func.avg(ApiTrace.duration_ms)).where(window)) or 0
+        p95_offset = max(int(requests_total * 0.05) - 1, 0)
+        p95 = db.session.scalar(
+            select(ApiTrace.duration_ms)
+            .where(window)
+            .order_by(ApiTrace.duration_ms.desc())
+            .offset(p95_offset)
+            .limit(1)
+        ) or 0
+        slow_paths = [
+            {"path": path, "calls": int(calls), "avg_ms": int(avg or 0)}
+            for path, calls, avg in db.session.execute(
+                select(ApiTrace.path, func.count(ApiTrace.id), func.avg(ApiTrace.duration_ms))
+                .where(window)
+                .group_by(ApiTrace.path)
+                .order_by(func.avg(ApiTrace.duration_ms).desc())
+                .limit(5)
+            ).all()
+        ]
+        return ok(
+            {
+                "items": [
+                    {
+                        "id": row.id,
+                        "request_id": row.request_id,
+                        "method": row.method,
+                        "path": row.path,
+                        "status_code": row.status_code,
+                        "duration_ms": row.duration_ms,
+                        "user_id": row.user_id,
+                        "username": row.username,
+                        "client_ip": row.client_ip,
+                        "event_count": int(event_counts.get(row.request_id, 0)),
+                        "created_at": row.created_at.isoformat() if row.created_at else None,
+                    }
+                    for row in rows
+                ],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "range": range_key,
+                "summary": {
+                    "requests": requests_total,
+                    "errors": errors_total,
+                    "error_rate": round(errors_total / requests_total * 100, 2) if requests_total else 0.0,
+                    "slow": slow_total,
+                    "avg_ms": int(avg_duration or 0),
+                    "p95_ms": int(p95 or 0),
+                    "slow_paths": slow_paths,
+                },
+            }
+        )
+
+    @bp.get("/system/traces/<int:trace_id>")
+    @permission_required("menu.system.traces")
+    def api_trace_detail(trace_id: int):
+        trace = db.session.get(ApiTrace, trace_id)
+        if trace is None:
+            return fail("追踪记录不存在", 40400, 404)
+        events = db.session.scalars(
+            select(BusinessEvent).where(BusinessEvent.trace_id == trace.request_id).order_by(BusinessEvent.id)
+        ).all()
+        return ok(
+            {
+                "id": trace.id,
+                "request_id": trace.request_id,
+                "method": trace.method,
+                "path": trace.path,
+                "status_code": trace.status_code,
+                "duration_ms": trace.duration_ms,
+                "username": trace.username,
+                "client_ip": trace.client_ip,
+                "request_query": trace.request_query,
+                "request_body": trace.request_body,
+                "response_body": trace.response_body,
+                "created_at": trace.created_at.isoformat() if trace.created_at else None,
+                "items": [serialize_event(event) for event in events],
+            }
+        )
+
     @bp.get("/settings")
     @permission_required("menu.system.settings")
     def list_settings():
-        rows = list(db.session.scalars(select(SystemConfig).order_by(SystemConfig.config_key)).all())
+        rows = db.session.execute(
+            select(SystemConfig, User.display_name)
+            .outerjoin(User, SystemConfig.updated_by == User.id)
+            .order_by(SystemConfig.config_key)
+        ).all()
         return ok(
             {
                 "items": [
@@ -344,9 +801,11 @@ def register_system_routes(bp: Blueprint) -> None:
                         "value": row.config_value,
                         "description": row.description,
                         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                        "updated_by": display_name,
                         "readonly": row.config_key == "schema.version",
+                        "secret": row.config_key.endswith("api_key"),
                     }
-                    for row in rows
+                    for row, display_name in rows
                 ],
                 "total": len(rows),
             }
@@ -374,7 +833,7 @@ def register_system_routes(bp: Blueprint) -> None:
             row.config_value = item["value"]
             row.updated_by = _actor_id()
             updated.append(key)
-        _write_log("settings.update", "system_config", ",".join(updated), {"keys": updated})
+        _write_log("settings.update", "system_config", None, {"keys": updated})
         db.session.commit()
         return ok({"updated": updated})
 

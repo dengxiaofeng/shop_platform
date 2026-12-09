@@ -48,11 +48,17 @@ CREATE TABLE IF NOT EXISTS permissions (
   name VARCHAR(128) NOT NULL,
   perm_type VARCHAR(32) NOT NULL,
   parent_id BIGINT UNSIGNED NULL,
+  sort_order INT NOT NULL DEFAULT 0,
+  status VARCHAR(16) NOT NULL DEFAULT 'active',
+  visible TINYINT(1) NOT NULL DEFAULT 1,
+  path VARCHAR(255) NULL,
+  icon VARCHAR(64) NULL,
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_permissions_code (code),
   CONSTRAINT fk_permissions_parent FOREIGN KEY (parent_id) REFERENCES permissions (id),
-  CONSTRAINT chk_permissions_type CHECK (perm_type IN ('menu', 'button', 'api', 'data'))
+  CONSTRAINT chk_permissions_type CHECK (perm_type IN ('menu', 'button', 'api', 'data')),
+  CONSTRAINT chk_permissions_status CHECK (status IN ('active', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS user_roles (
@@ -299,6 +305,51 @@ CREATE TABLE IF NOT EXISTS jobs (
     'queued', 'running', 'retrying', 'succeeded', 'partially_succeeded',
     'failed', 'cancelled', 'needs_review'
   ))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(64) NOT NULL,
+  job_group VARCHAR(32) NOT NULL DEFAULT 'default',
+  task_key VARCHAR(64) NOT NULL,
+  parameters JSON NULL,
+  cron_expression VARCHAR(64) NOT NULL,
+  misfire_policy VARCHAR(16) NOT NULL DEFAULT 'immediate',
+  concurrent TINYINT(1) NOT NULL DEFAULT 0,
+  status VARCHAR(16) NOT NULL DEFAULT 'paused',
+  last_run_at DATETIME(6) NULL,
+  next_run_at DATETIME(6) NULL,
+  last_status VARCHAR(16) NULL,
+  remark VARCHAR(255) NULL,
+  created_by BIGINT UNSIGNED NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_scheduled_jobs_name (name),
+  KEY idx_scheduled_jobs_status (status, next_run_at),
+  CONSTRAINT fk_scheduled_jobs_created_by FOREIGN KEY (created_by) REFERENCES users (id),
+  CONSTRAINT chk_scheduled_jobs_status CHECK (status IN ('running', 'paused')),
+  CONSTRAINT chk_scheduled_jobs_misfire CHECK (misfire_policy IN ('immediate', 'skip'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS scheduled_job_logs (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  scheduled_job_id BIGINT UNSIGNED NULL,
+  job_name VARCHAR(64) NOT NULL,
+  job_group VARCHAR(32) NOT NULL DEFAULT 'default',
+  task_key VARCHAR(64) NOT NULL,
+  trigger_type VARCHAR(16) NOT NULL DEFAULT 'cron',
+  status VARCHAR(16) NOT NULL DEFAULT 'running',
+  message VARCHAR(2000) NULL,
+  error VARCHAR(1000) NULL,
+  started_at DATETIME(6) NULL,
+  finished_at DATETIME(6) NULL,
+  duration_ms INT NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  KEY idx_scheduled_job_logs_job (scheduled_job_id, id),
+  KEY idx_scheduled_job_logs_status (status, created_at),
+  CONSTRAINT fk_scheduled_job_logs_job FOREIGN KEY (scheduled_job_id) REFERENCES scheduled_jobs (id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS ai_recognition_tasks (
@@ -787,6 +838,44 @@ CREATE TABLE IF NOT EXISTS operation_logs (
   CONSTRAINT fk_operation_logs_actor FOREIGN KEY (actor_id) REFERENCES users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS api_traces (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  request_id VARCHAR(64) NOT NULL,
+  method VARCHAR(10) NOT NULL,
+  path VARCHAR(255) NOT NULL,
+  status_code INT NOT NULL,
+  duration_ms INT NOT NULL DEFAULT 0,
+  user_id BIGINT UNSIGNED NULL,
+  username VARCHAR(64) NULL,
+  client_ip VARCHAR(64) NULL,
+  request_query TEXT NULL,
+  request_body TEXT NULL,
+  response_body TEXT NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  KEY idx_api_traces_created (created_at),
+  KEY idx_api_traces_request (request_id),
+  KEY idx_api_traces_path (path, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS business_events (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  trace_id VARCHAR(64) NULL,
+  entity_type VARCHAR(32) NOT NULL,
+  entity_id BIGINT UNSIGNED NULL,
+  entity_no VARCHAR(64) NULL,
+  action VARCHAR(64) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'succeeded',
+  message VARCHAR(255) NULL,
+  detail JSON NULL,
+  actor_id BIGINT UNSIGNED NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  KEY idx_business_events_entity (entity_type, entity_id, created_at),
+  KEY idx_business_events_trace (trace_id),
+  KEY idx_business_events_action (action, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS system_configs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   config_key VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -838,7 +927,6 @@ INSERT IGNORE INTO roles (code, name, description, is_system) VALUES
 
 INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.dashboard', '数据概览', 'menu'),
-  ('menu.reports', '经营报表', 'menu'),
   ('menu.products', '全部商品', 'menu'),
   ('menu.products.create', '新增商品', 'menu'),
   ('menu.categories', '商品分类', 'menu'),
@@ -865,12 +953,15 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.orders', '订单中心', 'menu'),
   ('menu.inventory', '库存管理', 'menu'),
   ('menu.tasks', '任务中心', 'menu'),
+  ('task.manage', '管理定时任务', 'button'),
   ('menu.system.users', '员工', 'menu'),
   ('menu.system.roles', '角色', 'menu'),
   ('menu.system.permissions', '权限', 'menu'),
+  ('menu.system.menus', '菜单管理', 'menu'),
   ('menu.system.logs', '操作日志', 'menu'),
   ('menu.system.settings', '系统设置', 'menu'),
   ('menu.system.notifications', '通知管理', 'menu'),
+  ('menu.system.traces', '接口追踪', 'menu'),
   ('product.create', '新建商品', 'button'),
   ('product.update', '编辑商品', 'button'),
   ('product.archive', '归档商品', 'button'),
@@ -891,7 +982,56 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('data.export', '导出报表', 'data'),
   ('user.manage', '管理员工', 'button'),
   ('role.manage', '管理角色', 'button'),
+  ('menu.manage', '管理菜单', 'button'),
   ('settings.manage', '修改系统配置', 'button');
+
+-- 菜单目录节点（只用于组织菜单/按钮树，不参与前端路由）
+INSERT IGNORE INTO permissions (code, name, perm_type, sort_order) VALUES
+  ('group.workspace', '工作台', 'menu', 10),
+  ('group.products', '商品中心', 'menu', 20),
+  ('group.ai', 'AI 与采集', 'menu', 30),
+  ('group.publishing', '发布中心', 'menu', 40),
+  ('group.platforms', '平台管理', 'menu', 50),
+  ('group.orders', '订单中心', 'menu', 60),
+  ('group.inventory', '库存管理', 'menu', 70),
+  ('group.tasks', '任务中心', 'menu', 80),
+  ('group.system', '系统管理', 'menu', 90);
+
+-- 菜单节点挂到目录下
+UPDATE permissions child
+JOIN permissions parent ON parent.code = CASE
+  WHEN child.code = 'menu.dashboard' THEN 'group.workspace'
+  WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import') THEN 'group.products'
+  WHEN child.code LIKE 'menu.ai.%' OR child.code LIKE 'menu.collection%' THEN 'group.ai'
+  WHEN child.code LIKE 'menu.publishing%' THEN 'group.publishing'
+  WHEN child.code LIKE 'menu.platforms%' THEN 'group.platforms'
+  WHEN child.code = 'menu.orders' THEN 'group.orders'
+  WHEN child.code = 'menu.inventory' THEN 'group.inventory'
+  WHEN child.code = 'menu.tasks' THEN 'group.tasks'
+  WHEN child.code LIKE 'menu.system%' THEN 'group.system'
+  ELSE NULL
+END
+SET child.parent_id = parent.id
+WHERE child.parent_id IS NULL;
+
+-- 按钮节点挂到对应菜单下
+UPDATE permissions child
+JOIN permissions parent ON parent.code = CASE
+  WHEN child.code LIKE 'product.%' THEN 'menu.products'
+  WHEN child.code LIKE 'publishing.%' THEN 'menu.publishing'
+  WHEN child.code LIKE 'order.%' THEN 'menu.orders'
+  WHEN child.code LIKE 'inventory.%' THEN 'menu.inventory'
+  WHEN child.code = 'account.authorize' THEN 'menu.platforms.auth'
+  WHEN child.code = 'data.export' THEN 'menu.dashboard'
+  WHEN child.code = 'user.manage' THEN 'menu.system.users'
+  WHEN child.code = 'role.manage' THEN 'menu.system.roles'
+  WHEN child.code = 'menu.manage' THEN 'menu.system.menus'
+  WHEN child.code = 'settings.manage' THEN 'menu.system.settings'
+  WHEN child.code = 'task.manage' THEN 'menu.tasks'
+  ELSE NULL
+END
+SET child.parent_id = parent.id
+WHERE child.parent_id IS NULL AND child.code NOT LIKE 'menu.%' AND child.code NOT LIKE 'group.%';
 
 INSERT IGNORE INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id
@@ -949,7 +1089,7 @@ WHERE r.code = 'warehouse_clerk';
 INSERT IGNORE INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id
 FROM roles r
-JOIN permissions p ON p.code IN ('menu.dashboard', 'menu.reports', 'data.export')
+JOIN permissions p ON p.code IN ('menu.dashboard', 'data.export')
 WHERE r.code = 'analyst';
 
 INSERT IGNORE INTO platforms (code, name, capabilities, enabled) VALUES
@@ -987,4 +1127,23 @@ INSERT IGNORE INTO system_configs (config_key, `value`, description) VALUES
   ('page.default_size', CAST(20 AS JSON), '默认分页大小'),
   ('page.max_size', CAST(100 AS JSON), '最大分页大小'),
   ('fx.quote_currency', JSON_QUOTE('CNY'), '汇总销售额的报价币种，汇率写入 exchange_rates'),
-  ('ai.recognition_timeout_seconds', CAST(60 AS JSON), '单次识别超时秒数');
+  ('ai.recognition_timeout_seconds', CAST(60 AS JSON), '单次识别超时秒数'),
+  ('site.name', JSON_QUOTE('商城运营'), '站点名称，显示在管理端品牌与登录页'),
+  ('site.description', JSON_QUOTE('跨境商品采购、刊登与订单运营中枢'), '站点一句话描述'),
+  ('site.copyright', JSON_QUOTE('© 2026 商城运营'), '页面底部版权信息'),
+  ('site.icp', JSON_QUOTE(''), 'ICP 备案号，留空则不展示'),
+  ('ai.model.enabled', CAST(0 AS JSON), '启用模型识别（关闭时识别任务回退演示模式）'),
+  ('ai.model.provider', JSON_QUOTE('openai'), '模型服务商：openai / azure / dashscope / deepseek / ollama / custom'),
+  ('ai.model.name', JSON_QUOTE('gpt-4o'), '模型名称，如 gpt-4o、qwen-vl-max'),
+  ('ai.model.base_url', JSON_QUOTE('https://api.openai.com/v1'), 'API Base URL，OpenAI 兼容接口'),
+  ('ai.model.api_key', JSON_QUOTE(''), 'API 密钥，仅保存在服务端'),
+  ('ai.model.vision', CAST(1 AS JSON), '启用图片视觉输入，关闭时仅文本识别'),
+  ('ai.model.temperature', CAST(0.2 AS JSON), '生成温度 0–2，越高越随机'),
+  ('ai.model.max_tokens', CAST(2048 AS JSON), '单次生成的最大输出 tokens');
+
+-- 默认定时任务：由 Celery beat 的调度扫描器（每 30 秒）按 cron 触发
+INSERT IGNORE INTO scheduled_jobs
+  (name, job_group, task_key, parameters, cron_expression, misfire_policy, concurrent, status, remark)
+VALUES
+  ('小程序订单同步', '订单同步', 'orders.sync_miniprogram', NULL, '*/5 * * * *', 'immediate', 1, 'running',
+   '每 5 分钟拉取微信小程序订单增量，游标由同步日志维护');

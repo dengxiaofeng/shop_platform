@@ -10,7 +10,6 @@ export const menuSections: MenuSection[] = [
     title: "工作台", icon: LayoutDashboard,
     entries: [
       { title: "数据概览", href: "/dashboard" },
-      { title: "经营报表", href: "/reports" },
     ],
   },
   {
@@ -20,7 +19,6 @@ export const menuSections: MenuSection[] = [
       { title: "商品库", href: "/products", matches: ["/products/archived"] },
       { title: "商品分类", href: "/products/categories" },
       { title: "品牌", href: "/products/brands" },
-      { title: "Job 爬虫", href: "/collection", matches: ["/collection/records"] },
     ],
   },
   {
@@ -48,10 +46,12 @@ export const menuSections: MenuSection[] = [
   {
     title: "系统设置", icon: Settings2,
     entries: [
-      { title: "员工", href: "/system/users" },
+      { title: "账号管理", href: "/system/users" },
       { title: "角色与权限", href: "/system/roles", matches: ["/system/permissions"] },
+      { title: "菜单管理", href: "/system/menus" },
       { title: "操作日志", href: "/system/logs" },
-      { title: "系统参数", href: "/system/settings" },
+      { title: "系统设置", href: "/system/settings" },
+      { title: "接口追踪", href: "/system/traces" },
     ],
   },
 ]

@@ -56,8 +56,14 @@ class PlatformAdapter:
         return self._unsupported("ship_order")
 
 
-_ADAPTERS: dict[str, PlatformAdapter] = {}
+_ADAPTERS: dict[str, type[PlatformAdapter]] = {}
+
+
+def register_adapter(platform_code: str, adapter_cls: type[PlatformAdapter]) -> None:
+    """登记平台适配器实现；未登记的平台回落到人工模式。"""
+    _ADAPTERS[platform_code] = adapter_cls
 
 
 def get_adapter(platform_code: str) -> PlatformAdapter:
-    return _ADAPTERS.get(platform_code) or PlatformAdapter(platform_code)
+    adapter_cls = _ADAPTERS.get(platform_code)
+    return adapter_cls() if adapter_cls else PlatformAdapter(platform_code)

@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertTriangle, Loader2, Package, RefreshCw, ShoppingBag, Truck } from "lucide-react"
+import { AlertTriangle, History, Loader2, Package, RefreshCw, ShoppingBag, Truck } from "lucide-react"
 import { toast } from "sonner"
 
 import { OrderSubNav, orderViewByPath } from "@/components/layout/order-sub-nav"
@@ -56,10 +56,22 @@ type OrderList = {
   filters?: { platforms: PlatformOption[] }
 }
 
+type OrderEvent = {
+  id: number
+  action: string
+  action_label: string
+  status: string
+  status_label: string
+  message: string | null
+  entity_no: string | null
+  created_at: string | null
+}
+
 type OrderDetail = OrderRow & {
   items: { id: number; title: string | null; quantity: number; unit_price: string; currency: string }[]
   shipments: { id: number; carrier: string | null; tracking_no: string | null; status: string; shipped_at: string | null }[]
   refunds: { id: number; amount: string; currency: string; status: string; reason: string | null }[]
+  events: OrderEvent[]
 }
 
 const orderStatusOptions: { value: string; label: string }[] = [
@@ -154,6 +166,10 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const [detail, setDetail] = useState<OrderDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [actionPanel, setActionPanel] = useState<"ship" | "refund" | null>(null)
+  const [shipForm, setShipForm] = useState({ carrier: "", tracking_no: "" })
+  const [refundForm, setRefundForm] = useState({ amount: "", reason: "" })
+  const [submitting, setSubmitting] = useState(false)
 
   const canShip = permissions.includes("order.ship")
   const canRefund = permissions.includes("order.refund")
@@ -194,13 +210,9 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
     }
   }, [load, orderNo])
 
-  useEffect(() => {
-    if (detailId == null) {
-      setDetail(null)
-      return
-    }
+  const loadDetail = useCallback((id: number) => {
     setDetailLoading(true)
-    api<OrderDetail>(`/orders/${detailId}`)
+    return api<OrderDetail>(`/orders/${id}`)
       .then((result) => {
         if (result.code !== 0) {
           toast.error(result.message)
@@ -210,7 +222,13 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
       })
       .catch(() => toast.error("无法加载订单详情"))
       .finally(() => setDetailLoading(false))
-  }, [detailId])
+  }, [])
+
+  useEffect(() => {
+    if (detailId == null) return
+    const timer = window.setTimeout(() => void loadDetail(detailId), 0)
+    return () => window.clearTimeout(timer)
+  }, [detailId, loadDetail])
 
   const summary = data?.summary
   const statCards = useMemo(
@@ -228,9 +246,17 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   async function handleSync() {
     setSyncing(true)
     try {
-      const result = await api("/orders/sync", { method: "POST", body: "{}" })
-      if (result.code !== 0) {
-        toast.message(result.message || "平台同步尚未接入")
+      const platforms = ["wechat_mp", "fen95"]
+      let anyOk = false
+      for (const platform_code of platforms) {
+        const result = await api("/orders/sync", {
+          method: "POST",
+          body: JSON.stringify({ platform_code }),
+        })
+        if (result.code === 0) anyOk = true
+      }
+      if (!anyOk) {
+        toast.message("未找到可同步的已连接店铺")
         return
       }
       toast.success("已触发订单同步")
@@ -239,6 +265,53 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
       toast.error("同步请求失败")
     } finally {
       setSyncing(false)
+    }
+  }
+
+  async function handleShip(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (detailId == null) return
+    setSubmitting(true)
+    try {
+      const result = await api(`/orders/${detailId}/ship`, { method: "POST", body: JSON.stringify(shipForm) })
+      if (result.code !== 0) {
+        toast.error(result.message)
+        return
+      }
+      toast.success("已登记发货")
+      setActionPanel(null)
+      setShipForm({ carrier: "", tracking_no: "" })
+      await loadDetail(detailId)
+      await load()
+    } catch {
+      toast.error("发货请求失败")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleRefund(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (detailId == null) return
+    setSubmitting(true)
+    try {
+      const result = await api(`/orders/${detailId}/refund`, {
+        method: "POST",
+        body: JSON.stringify({ amount: refundForm.amount || undefined, reason: refundForm.reason || undefined }),
+      })
+      if (result.code !== 0) {
+        toast.error(result.message)
+        return
+      }
+      toast.success("已提交售后申请")
+      setActionPanel(null)
+      setRefundForm({ amount: "", reason: "" })
+      await loadDetail(detailId)
+      await load()
+    } catch {
+      toast.error("售后请求失败")
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -464,7 +537,15 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
         )}
       </section>
 
-      <Sheet open={detailId != null} onOpenChange={(open) => !open && setDetailId(null)}>
+      <Sheet open={detailId != null} onOpenChange={(open) => {
+        if (!open) {
+          setDetailId(null)
+          setDetail(null)
+          setActionPanel(null)
+          setShipForm({ carrier: "", tracking_no: "" })
+          setRefundForm({ amount: "", reason: "" })
+        }
+      }}>
         <SheetContent side="right" className="flex w-full flex-col gap-0 sm:max-w-lg">
           <SheetHeader className="border-b pb-4">
             <SheetTitle>订单详情</SheetTitle>
@@ -521,6 +602,29 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                 </div>
               ) : null}
 
+              <div className="space-y-3">
+                <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground uppercase">
+                  <History className="size-3.5" />
+                  处理轨迹
+                </p>
+                {detail.events?.length ? (
+                  <ol className="space-y-3 border-l pl-4">
+                    {detail.events.map((event) => (
+                      <li key={event.id} className="relative text-sm">
+                        <span className={cn("absolute -left-[21px] top-1.5 size-2 rounded-full", event.status === "failed" ? "bg-destructive" : "bg-foreground/50")} aria-hidden />
+                        <p className="font-medium">{event.action_label}</p>
+                        {event.message ? <p className="mt-0.5 text-xs text-muted-foreground">{event.message}</p> : null}
+                        <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                          {event.created_at?.slice(5, 16).replace("T", " ") || "—"}
+                        </p>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="text-xs text-muted-foreground">暂无处理记录，订单同步、发货和售后会记录在这里。</p>
+                )}
+              </div>
+
               {detail.fulfillment_status === "inventory_conflict" ? (
                 <div className="flex gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
@@ -528,22 +632,90 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                 </div>
               ) : null}
 
-              <div className="mt-auto flex gap-2 border-t pt-4">
-                {canShip ? (
-                  <Button
-                    type="button"
-                    className="flex-1"
-                    disabled={detail.fulfillment_status !== "pending_shipment" && detail.fulfillment_status !== "unfulfilled"}
-                    onClick={() => toast.message("发货接口尚未接入，请在平台侧回传物流后同步。")}
-                  >
-                    发货
-                  </Button>
-                ) : null}
-                {canRefund ? (
-                  <Button type="button" variant="outline" className="flex-1" disabled={detail.aftersale_status === "none"} onClick={() => toast.message("退款接口尚未接入")}>
-                    处理售后
-                  </Button>
-                ) : null}
+              <div className="mt-auto space-y-3 border-t pt-4">
+                {actionPanel === "ship" ? (
+                  <form onSubmit={handleShip} className="space-y-2 rounded-lg border p-3">
+                    <p className="text-xs font-medium text-muted-foreground">登记发货信息</p>
+                    <input
+                      aria-label="承运商"
+                      value={shipForm.carrier}
+                      onChange={(event) => setShipForm({ ...shipForm, carrier: event.target.value })}
+                      placeholder="承运商，如 顺丰速运"
+                      required
+                      className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                    />
+                    <input
+                      aria-label="运单号"
+                      value={shipForm.tracking_no}
+                      onChange={(event) => setShipForm({ ...shipForm, tracking_no: event.target.value })}
+                      placeholder="运单号"
+                      required
+                      className="h-9 w-full rounded-md border bg-background px-3 font-mono text-sm"
+                    />
+                    <div className="flex gap-2">
+                      <Button type="submit" size="sm" className="flex-1" disabled={submitting}>
+                        {submitting ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                        确认发货
+                      </Button>
+                      <Button type="button" size="sm" variant="ghost" disabled={submitting} onClick={() => setActionPanel(null)}>
+                        取消
+                      </Button>
+                    </div>
+                  </form>
+                ) : actionPanel === "refund" ? (
+                  <form onSubmit={handleRefund} className="space-y-2 rounded-lg border p-3">
+                    <p className="text-xs font-medium text-muted-foreground">登记售后申请</p>
+                    <input
+                      aria-label="退款金额"
+                      value={refundForm.amount}
+                      onChange={(event) => setRefundForm({ ...refundForm, amount: event.target.value })}
+                      placeholder={`退款金额，默认 ${formatMoney(detail.currency, detail.amount)}`}
+                      inputMode="decimal"
+                      className="h-9 w-full rounded-md border bg-background px-3 font-mono text-sm"
+                    />
+                    <textarea
+                      aria-label="售后原因"
+                      value={refundForm.reason}
+                      onChange={(event) => setRefundForm({ ...refundForm, reason: event.target.value })}
+                      placeholder="售后原因（可选）"
+                      rows={2}
+                      className="w-full rounded-md border bg-background px-3 py-2 text-sm"
+                    />
+                    <div className="flex gap-2">
+                      <Button type="submit" size="sm" className="flex-1" disabled={submitting}>
+                        {submitting ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                        提交售后
+                      </Button>
+                      <Button type="button" size="sm" variant="ghost" disabled={submitting} onClick={() => setActionPanel(null)}>
+                        取消
+                      </Button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="flex gap-2">
+                    {canShip ? (
+                      <Button
+                        type="button"
+                        className="flex-1"
+                        disabled={detail.fulfillment_status !== "pending_shipment" && detail.fulfillment_status !== "unfulfilled"}
+                        onClick={() => setActionPanel("ship")}
+                      >
+                        发货
+                      </Button>
+                    ) : null}
+                    {canRefund ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="flex-1"
+                        disabled={!["none", "closed", "rejected"].includes(detail.aftersale_status)}
+                        onClick={() => setActionPanel("refund")}
+                      >
+                        处理售后
+                      </Button>
+                    ) : null}
+                  </div>
+                )}
               </div>
             </div>
           ) : null}

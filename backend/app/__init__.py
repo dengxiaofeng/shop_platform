@@ -41,15 +41,19 @@ def create_app(config_class=Config):
 
 
 def _register_hooks(app: Flask) -> None:
+    from app.services.tracing import persist_api_trace, start_request_trace
+
     @app.before_request
     def begin_request():
         incoming = request.headers.get("X-Request-Id", "")
         g.request_id = incoming.strip() or uuid.uuid4().hex
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             g.idempotency_key = request.headers.get("Idempotency-Key")
+        start_request_trace()
 
     @app.after_request
     def stamp_request_id(response):
+        persist_api_trace(response)
         response.headers["X-Request-Id"] = getattr(g, "request_id", "")
         return response
 

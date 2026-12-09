@@ -25,6 +25,7 @@ from app.models.entities import (
     ProductBrand,
     ProductCategory,
     ProductSku,
+    SystemConfig,
     Warehouse,
 )
 
@@ -240,6 +241,21 @@ def create_product_from_fields(
     return product
 
 
+def model_runtime() -> tuple[str, str]:
+    """读取系统设置中的模型配置；未启用时回退演示模式。"""
+    rows = {
+        row.config_key: row.config_value
+        for row in db.session.scalars(
+            select(SystemConfig).where(SystemConfig.config_key.like("ai.model.%"))
+        ).all()
+    }
+    if rows.get("ai.model.enabled") is True:
+        provider = str(rows.get("ai.model.provider") or "").strip() or "custom"
+        model_name = str(rows.get("ai.model.name") or "").strip() or "recognition-v0"
+        return provider, model_name
+    return "mock", "recognition-v0"
+
+
 def run_recognition_task(task: AiRecognitionTask, images: list[AiRecognitionImage], user_id: int | None) -> AiRecognitionResult:
     task.status = "running"
     db.session.flush()
@@ -276,9 +292,10 @@ def run_recognition_task(task: AiRecognitionTask, images: list[AiRecognitionImag
     db.session.flush()
     create_recognition_fields(result.id, normalized)
 
+    provider, model_name = model_runtime()
     task.status = "succeeded"
-    task.provider = "mock"
-    task.model_version = "recognition-v0"
+    task.provider = provider
+    task.model_version = model_name
     task.prompt_version = "prd-v1"
     task.image_count = len(images)
     task.input_hash = hashlib.sha256(

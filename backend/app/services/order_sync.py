@@ -1,0 +1,403 @@
+"""多平台订单同步：增量拉取、幂等落库、游标与同步日志。
+
+- 小程序：`GET /open/orders`，`updatedSince` 游标
+- 95分挂售：`POST /api_tob/getOrderList/v1.0`，按已上架 goods_sn 批量查询（≤20）
+- 落库：`orders` 按 `(account_id, external_order_id)` 唯一；`order_items` 按行号幂等更新
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from app.adapters import get_adapter
+from app.common.time import utcnow
+from app.extensions import db
+from app.models.entities import (
+    Job,
+    Order,
+    OrderItem,
+    OrderSyncLog,
+    Platform,
+    PlatformAccount,
+    PlatformProduct,
+    ProductSku,
+)
+
+PAGE_SIZE = 200
+MAX_PAGES = 20
+
+# 远端状态 -> (payment_status, fulfillment_status)
+REMOTE_STATUS_MAP = {
+    "pay": ("unpaid", "unfulfilled"),
+    "ship": ("paid", "pending_shipment"),
+    "recv": ("paid", "shipped"),
+    "done": ("paid", "completed"),
+    "cancel": ("cancelled", "cancelled"),
+}
+
+REMOTE_REFUND_MAP = {
+    "requested": "requested",
+    "approved": "refunding",
+    "rejected": "rejected",
+}
+
+
+def get_wechat_mp_account(account_id: int | None = None) -> PlatformAccount | None:
+    return get_platform_account("wechat_mp", account_id)
+
+
+def get_fen95_account(account_id: int | None = None) -> PlatformAccount | None:
+    return get_platform_account("fen95", account_id)
+
+
+def get_platform_account(platform_code: str, account_id: int | None = None) -> PlatformAccount | None:
+    """取已启用的指定平台店铺。"""
+    stmt = (
+        select(PlatformAccount)
+        .join(Platform, Platform.id == PlatformAccount.platform_id)
+        .where(Platform.code == platform_code, PlatformAccount.status == "enabled")
+    )
+    if account_id:
+        stmt = stmt.where(PlatformAccount.id == account_id)
+    return db.session.scalar(stmt.order_by(PlatformAccount.id))
+
+
+def create_order_sync_job(
+    account: PlatformAccount,
+    *,
+    created_by: int | None = None,
+    since: str | None = None,
+    trigger: str = "manual",
+) -> Job:
+    """创建一条订单同步任务记录（queued），由调用方决定异步或同步执行。"""
+    platform_code = db.session.scalar(select(Platform.code).where(Platform.id == account.platform_id)) or "unknown"
+    job = Job(
+        job_type="order_sync",
+        status="queued",
+        idempotency_key=f"order-sync:{account.id}:{uuid4().hex}",
+        created_by=created_by,
+        payload={
+            "account_id": account.id,
+            "platform": platform_code,
+            "since": since or "",
+            "trigger": trigger,
+        },
+    )
+    db.session.add(job)
+    db.session.commit()
+    return job
+
+
+def _money(cents) -> Decimal:
+    try:
+        value = Decimal(int(cents)) / Decimal(100)
+    except (TypeError, ValueError):
+        return Decimal("0")
+    return value.quantize(Decimal("0.0001"))
+
+
+def _parse_dt(value) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=None)
+
+
+def _mask_name(value) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    return f"{text[:1]}**"
+
+
+def _mask_phone(value) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if len(text) < 8:
+        return f"{text[:1]}***"
+    return f"{text[:3]}****{text[-4:]}"
+
+
+def _last_cursor(account_id: int) -> str | None:
+    return db.session.scalar(
+        select(OrderSyncLog.sync_cursor)
+        .where(
+            OrderSyncLog.account_id == account_id,
+            OrderSyncLog.sync_cursor.is_not(None),
+            OrderSyncLog.status.in_(("succeeded", "partially_succeeded")),
+        )
+        .order_by(OrderSyncLog.id.desc())
+    )
+
+
+def _sku_id_by_code(code: str | None, cache: dict[str, int | None]) -> int | None:
+    if not code:
+        return None
+    if code in cache:
+        return cache[code]
+    sku_id = db.session.scalar(select(ProductSku.id).where(ProductSku.sku_code == code))
+    cache[code] = sku_id
+    return sku_id
+
+
+def _upsert_order(account: PlatformAccount, remote: dict, sku_cache: dict[str, int | None]) -> str:
+    """写入或更新单条订单及明细，返回 created / updated。"""
+    external_id = str(remote.get("id") or "").strip()
+    order_no = str(remote.get("no") or "").strip()
+    if not external_id or not order_no:
+        raise ValueError("远端订单缺少 id 或 no")
+
+    order = db.session.scalar(
+        select(Order).where(Order.account_id == account.id, Order.external_order_id == external_id)
+    )
+    created = order is None
+    if order is None:
+        order = db.session.scalar(select(Order).where(Order.order_no == order_no))
+        if order is not None and order.account_id != account.id:
+            raise ValueError(f"订单号 {order_no} 已被其他店铺占用")
+    if order is None:
+        order = Order(account_id=account.id, external_order_id=external_id, order_no=order_no)
+        order.created_at = _parse_dt(remote.get("createdAt")) or utcnow()
+        db.session.add(order)
+    else:
+        order.external_order_id = external_id
+        order.order_no = order_no
+
+    if remote.get("payment_status") and remote.get("fulfillment_status"):
+        payment = str(remote.get("payment_status"))
+        fulfillment = str(remote.get("fulfillment_status"))
+    else:
+        remote_status = str(remote.get("status") or "pay")
+        payment, fulfillment = REMOTE_STATUS_MAP.get(remote_status, ("unpaid", "unfulfilled"))
+    order.payment_status = payment
+    order.fulfillment_status = fulfillment
+    order.aftersale_status = REMOTE_REFUND_MAP.get(str(remote.get("refundStatus") or ""), "none")
+    order.amount = _money(remote.get("total"))
+    order.currency = "CNY"
+    order.buyer_name_masked = _mask_name(remote.get("buyer"))
+    order.buyer_contact_masked = _mask_phone(remote.get("phone"))
+    paid_at = _parse_dt(remote.get("paidAt"))
+    if paid_at is not None:
+        order.paid_at = paid_at
+    elif payment == "unpaid":
+        order.paid_at = None
+
+    db.session.flush()
+
+    existing = {
+        item.external_line_id: item
+        for item in db.session.scalars(select(OrderItem).where(OrderItem.order_id == order.id))
+    }
+    for index, line in enumerate(remote.get("items") or []):
+        code = str(line.get("skuCode") or "").strip()
+        line_id = f"{code or line.get('productId') or 'line'}-{index + 1}"
+        item = existing.get(line_id)
+        if item is None:
+            item = OrderItem(order_id=order.id, external_line_id=line_id, snapshot={})
+            db.session.add(item)
+        item.quantity = max(1, int(line.get("quantity") or 1))
+        item.unit_price = _money(line.get("price"))
+        item.currency = "CNY"
+        item.sku_id = _sku_id_by_code(code or None, sku_cache)
+        item.snapshot = {
+            "title": str(line.get("title") or "").strip() or code or "商品行",
+            "sku_code": code,
+            "cover": line.get("cover") or "",
+            "product_id": line.get("productId") or "",
+            "remote_price": line.get("price"),
+            "order_remark": str(remote.get("remark") or ""),
+        }
+
+    if created:
+        from app.services.tracing import record_event
+
+        record_event(
+            "order",
+            order.id,
+            "order.synced",
+            entity_no=order.order_no,
+            message=f"订单同步入库：{order.order_no}",
+            detail={
+                "account_id": account.id,
+                "external_order_id": external_id,
+                "amount": str(order.amount),
+                "payment_status": order.payment_status,
+            },
+        )
+    return "created" if created else "updated"
+
+
+def sync_fen95_orders_for_goods_sn(account: PlatformAccount, goods_sn: str) -> dict:
+    """按单个 goods_sn 拉取并落库订单（用于 95 分事件回调）。"""
+    goods_sn = str(goods_sn or "").strip()
+    if not goods_sn:
+        return {"fetched": 0, "created": 0, "updated": 0, "failed": 0}
+
+    adapter = get_adapter("fen95")
+    stats = {"fetched": 0, "created": 0, "updated": 0, "failed": 0}
+    sku_cache: dict[str, int | None] = {}
+    result = adapter.get_orders(account, goods_sn_list=[goods_sn])
+    if not result.get("success"):
+        raise RuntimeError(str(result.get("message") or "订单拉取失败"))
+    rows = (result.get("data") or {}).get("list") or []
+    for remote in rows:
+        try:
+            with db.session.begin_nested():
+                outcome = _upsert_order(account, remote, sku_cache)
+            stats[outcome] += 1
+        except Exception:  # noqa: BLE001
+            stats["failed"] += 1
+    db.session.commit()
+    stats["fetched"] = len(rows)
+    return stats
+
+
+def sync_account_orders(
+    account: PlatformAccount,
+    *,
+    since: str | None = None,
+    page_size: int = PAGE_SIZE,
+    max_pages: int = MAX_PAGES,
+    job: Job | None = None,
+) -> dict:
+    """同步指定店铺的订单，返回统计；异常时写失败日志并抛出。"""
+    started = utcnow()
+    cursor = (since or "").strip() or _last_cursor(account.id)
+    log = OrderSyncLog(
+        account_id=account.id,
+        job_id=job.id if job else None,
+        sync_cursor=cursor,
+        status="running",
+        started_at=started,
+    )
+    db.session.add(log)
+    db.session.commit()
+    log_id = log.id
+
+    if job is not None:
+        job.status = "running"
+        job.started_at = started
+        job.error = None
+        db.session.commit()
+
+    platform_code = db.session.scalar(select(Platform.code).where(Platform.id == account.platform_id)) or ""
+    adapter = get_adapter(platform_code)
+    stats = {"fetched": 0, "created": 0, "updated": 0, "failed": 0, "pages": 0}
+    server_time = cursor
+    sku_cache: dict[str, int | None] = {}
+    try:
+        if platform_code == "fen95":
+            goods_sn_list = [
+                str(row[0])
+                for row in db.session.execute(
+                    select(PlatformProduct.external_listing_id).where(
+                        PlatformProduct.account_id == account.id,
+                        PlatformProduct.external_listing_id.is_not(None),
+                    )
+                )
+                if row[0]
+            ]
+            stats["pages"] = 1
+            if goods_sn_list:
+                result = adapter.get_orders(account, goods_sn_list=goods_sn_list)
+                if not result.get("success"):
+                    raise RuntimeError(str(result.get("message") or "订单拉取失败"))
+                data = result.get("data") or {}
+                rows = data.get("list") or []
+                server_time = str(data.get("serverTime") or server_time or "")
+                for remote in rows:
+                    try:
+                        with db.session.begin_nested():
+                            outcome = _upsert_order(account, remote, sku_cache)
+                        stats[outcome] += 1
+                    except Exception:  # noqa: BLE001
+                        stats["failed"] += 1
+                db.session.commit()
+                stats["fetched"] += len(rows)
+        else:
+            page = 1
+            while page <= max(1, max_pages):
+                params = {"page": page, "pageSize": page_size}
+                if cursor:
+                    params["updatedSince"] = cursor
+                result = adapter.get_orders(account, **params)
+                if not result.get("success"):
+                    raise RuntimeError(str(result.get("message") or "订单拉取失败"))
+                data = result.get("data") or {}
+                rows = data.get("list") or []
+                server_time = str(data.get("serverTime") or server_time or "")
+                for remote in rows:
+                    try:
+                        with db.session.begin_nested():
+                            outcome = _upsert_order(account, remote, sku_cache)
+                        stats[outcome] += 1
+                    except Exception:  # noqa: BLE001 - 单条失败不影响整批
+                        stats["failed"] += 1
+                db.session.commit()
+                stats["fetched"] += len(rows)
+                stats["pages"] += 1
+                if not data.get("hasMore"):
+                    break
+                page += 1
+
+        final_status = "succeeded" if stats["failed"] == 0 else "partially_succeeded"
+        log = db.session.get(OrderSyncLog, log_id)
+        log.status = final_status
+        log.sync_cursor = server_time
+        log.finished_at = utcnow()
+        account.last_synced_at = utcnow()
+        account.health_status = "healthy"
+        if job is not None:
+            job = db.session.get(Job, job.id)
+            job.status = final_status
+            job.progress = stats
+            job.finished_at = utcnow()
+        from app.services.tracing import record_event
+
+        record_event(
+            "order_sync",
+            log.id,
+            "order.sync",
+            entity_no=account.shop_name,
+            status=final_status,
+            message=f"同步 {stats['fetched']} 条，新增 {stats['created']}，更新 {stats['updated']}",
+            detail={**stats, "cursor": server_time, "account_id": account.id},
+        )
+        db.session.commit()
+        return {**stats, "cursor": server_time, "status": final_status}
+    except Exception as exc:  # noqa: BLE001 - 统一回写失败状态
+        db.session.rollback()
+        message = str(exc)[:1000]
+        log = db.session.get(OrderSyncLog, log_id)
+        if log is not None:
+            log.status = "failed"
+            log.error = message
+            log.finished_at = utcnow()
+        account.health_status = "down"
+        if job is not None:
+            job = db.session.get(Job, job.id)
+            job.status = "failed"
+            job.error = message
+            job.finished_at = utcnow()
+        from app.services.tracing import record_event
+
+        record_event(
+            "order_sync",
+            log_id,
+            "order.sync",
+            entity_no=account.shop_name,
+            status="failed",
+            message=f"订单同步失败：{message}",
+            detail={"account_id": account.id, "error": message},
+        )
+        db.session.commit()
+        raise

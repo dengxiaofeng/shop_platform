@@ -25,5 +25,34 @@
 ## 当前实现状态
 
 - 多平台上架工作台、店铺状态页和发布记录页已读取真实数据库。
-- 当前自有可售商品 2 件，其中有主图 0 件；已连接店铺 0 个；发布记录 0 条。
+- 当前自有可售商品 2 件，其中有主图 0 件；已连接店铺 1 个（微信小程序「甄选商城小程序」）；发布记录 0 条。
 - `POST /publishing/tasks` 与平台发布接口仍是占位实现。本阶段不创建远端刊登。
+
+## 微信小程序开放接口（wechat_mp）
+
+小程序商城（甄选商城后端）以 PAT 提供 `/api/v1/open/*` 接口，本系统作为调用方接入。
+
+- 适配器：`backend/app/adapters/miniprogram.py`，平台编码 `wechat_mp`，由 `app.adapters.get_adapter` 按编码取用
+- 凭据优先级：店铺账号（`platform_accounts`，令牌加密存储，列表只显示掩码 `credentials_hint`）优先；未绑定店铺时回落到 `config.yml` 的全局 `miniprogram.token`
+- 令牌权限点：`product.read`、`product.status`、`order.read`，只存服务端，不下发前端
+- 绑定店铺：`flask --app wsgi miniprogram-bind-shop --token <pat_...>`，可选 `--shop-name`、`--external-shop-id`（默认 `main`）、`--base-url`（缺省读配置）、`--no-verify`；令牌也可通过环境变量 `MINIPROGRAM_TOKEN` 传入，避免留在 shell 历史
+- 凭据加密：`app/common/credentials.py` 使用由 `SECRET_KEY` 派生的 Fernet 密钥；更换 `SECRET_KEY` 后旧凭据无法解密，需重新绑定
+- 命令：`flask --app wsgi miniprogram-check`（连通性与权限自检，优先用店铺凭据）、`flask --app wsgi miniprogram-orders --since <游标> --limit 20`（订单只读预览）
+- 路由：`GET /api/v1/platforms/miniprogram/health`（需 `menu.platforms` 权限，同步刷新店铺健康状态）
+- 方法映射：`publish_product` → `POST /open/products/sync`（externalId 幂等，新建默认上架）；`unpublish_product` → `POST /open/products/delisting`；`update_stock` / `update_price` 复用 sync；`get_orders` → `GET /open/orders`，响应 `serverTime` 作为下一轮 `updatedSince` 游标
+- 订单同步：[order_sync.py](file:///Users/dengxiaofeng/FullDevelopment/AI/shop_platform/backend/app/services/order_sync.py) 按 `updatedSince` 增量拉取，按 `(account_id, external_order_id)` 幂等写入 `orders` / `order_items`；每次执行记录 `jobs(type=order_sync)` 与 `order_sync_logs`，单条失败不阻塞整批
+- 同步触发：`POST /api/v1/orders/sync`（需 `menu.orders`，优先投递 Celery，队列 不可用时降级同步执行）；`flask --app wsgi miniprogram-sync-orders [--since] [--max-pages] [--account-id]`；默认定时任务「小程序订单同步」按 cron `*/5 * * * *` 触发（`celery -A app.worker beat` 与 `celery -A app.worker worker` 同时运行），可在「任务中心 → 定时任务」暂停、恢复或立即执行
+- 订单映射：`pay→unpaid/unfulfilled`、`ship→paid/pending_shipment`、`recv→paid/shipped`、`done→paid/completed`、`cancel→cancelled/cancelled`；金额由分转元，买家昵称与手机号脱敏；退款申请同步为 `aftersale_status`
+- **95分（fen95）**：`backend/app/adapters/fen95.py`（签名、`/api_tob/*`）；绑定 `flask --app wsgi fen95-bind-shop`；健康检查 `GET /api/v1/platforms/fen95/health`；上架 `POST /publishing/tasks`（商品 `attributes.fen95_publish` 或请求 `fen95` 字段）；订单按已上架 `goods_sn` 调 `getOrderList`；`POST /api/v1/orders/sync` 传 `platform_code: fen95`
+- **95分事件回调**：在 95 分开放平台配置回调 URL 为 `POST {公网}/api/v1/webhooks/fen95`（与开放 API 相同：URL 带 `token`/`timestamp`，Header `fen95-external-third-erp-name`、`fen95-external-third`，Body 为事件 JSON）。处理逻辑见 `backend/app/services/fen95_webhook.py`：验签；支持 `{event,data,timestamp}` 信封与平铺 JSON；**事件 17 `list[]` 按行拆分**，每行独立 `webhook_events`（`e17:order+goods_sn+状态+时间` 稳定哈希，或行内 `_requestId`）；19–21 使用 `e19`/`e20`/`e21` 前缀键；已成功/已忽略的重复推送跳过，**失败可重试**；售后推送写入 `orders.aftersale_status` 与 `order_refunds`（按 `order_number` upsert）。回调响应为 `{"status":0,"msg":"","data":{units,results}}`。
+- 小程序 `platform_products` 同步落库仍待完善
+
+## 定时任务调度（参考 mars-admin）
+
+- 表结构：`scheduled_jobs`（任务定义）与 `scheduled_job_logs`（执行日志），对应 mars-admin 的 `sys_job` / `sys_job_log`
+- 调度机制：Celery beat 每 30 秒执行 `app.tasks.dispatch_scheduled_jobs`，扫描 `status=running` 且 `next_run_at <= now` 的任务，原子推进 `next_run_at` 后投递 `app.tasks.run_scheduled_job`
+- 任务能力：cron 表达式（5 段，或 6 段秒在前，按 Asia/Shanghai 计算）、暂停/恢复、立即执行（不改变 cron 计划）、错过后补执行或跳过、禁止并发（上次未结束时记一条 `skipped` 日志）
+- 调用目标注册在 [scheduler.py](file:///Users/dengxiaofeng/FullDevelopment/AI/shop_platform/backend/app/services/scheduler.py) 的 `TASK_REGISTRY`，当前包含 `orders.sync_miniprogram`（同步小程序订单）与 `system.ping`（系统心跳）
+- 页面与接口：`/tasks` 定时任务、`/tasks/logs` 调度日志；`GET /api/v1/tasks/meta`、`/tasks/scheduled`、`POST /tasks/scheduled`、`PUT|DELETE /tasks/scheduled/<id>`、`POST /tasks/scheduled/<id>/status|run`、`GET /tasks/logs`
+- 权限：查看需 `menu.tasks`；新增、编辑、删除、暂停恢复与立即执行需 `task.manage`（默认仅管理员角色拥有）
+- 删除任务不删除历史日志，`scheduled_job_logs.scheduled_job_id` 置空并保留任务名快照

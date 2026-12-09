@@ -47,6 +47,11 @@ class Permission(CreatedAtMixin, db.Model):
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     perm_type: Mapped[str] = mapped_column(String(32), nullable=False)
     parent_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("permissions.id"))
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="active")
+    visible: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="1")
+    path: Mapped[str | None] = mapped_column(String(255))
+    icon: Mapped[str | None] = mapped_column(String(64))
 
 
 class UserRole(CreatedAtMixin, db.Model):
@@ -546,6 +551,48 @@ class TaskExecutionLog(CreatedAtMixin, db.Model):
     payload: Mapped[Any | None] = mapped_column(JSON)
 
 
+class ScheduledJob(TimestampMixin, db.Model):
+    """定时任务定义，参考 mars-admin 的 sys_job。"""
+
+    __tablename__ = "scheduled_jobs"
+
+    id: Mapped[int] = _pk()
+    name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    job_group: Mapped[str] = mapped_column(String(32), nullable=False, server_default="default")
+    task_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    parameters: Mapped[Any | None] = mapped_column(JSON)
+    cron_expression: Mapped[str] = mapped_column(String(64), nullable=False)
+    misfire_policy: Mapped[str] = mapped_column(String(16), nullable=False, server_default="immediate")
+    concurrent: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="paused")
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_status: Mapped[str | None] = mapped_column(String(16))
+    remark: Mapped[str | None] = mapped_column(String(255))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+
+
+class ScheduledJobLog(CreatedAtMixin, db.Model):
+    """定时任务执行日志，参考 mars-admin 的 sys_job_log。"""
+
+    __tablename__ = "scheduled_job_logs"
+
+    id: Mapped[int] = _pk()
+    scheduled_job_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("scheduled_jobs.id", ondelete="SET NULL")
+    )
+    job_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_group: Mapped[str] = mapped_column(String(32), nullable=False, server_default="default")
+    task_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    trigger_type: Mapped[str] = mapped_column(String(16), nullable=False, server_default="cron")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="running")
+    message: Mapped[str | None] = mapped_column(String(2000))
+    error: Mapped[str | None] = mapped_column(String(1000))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+
+
 class WebhookEvent(CreatedAtMixin, db.Model):
     __tablename__ = "webhook_events"
 
@@ -621,3 +668,38 @@ class ExchangeRate(CreatedAtMixin, db.Model):
     rate: Mapped[Any] = mapped_column(Numeric(18, 8), nullable=False)
     source: Mapped[str] = mapped_column(String(64), nullable=False)
     effective_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class ApiTrace(db.Model):
+    __tablename__ = "api_traces"
+
+    id: Mapped[int] = _pk()
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    method: Mapped[str] = mapped_column(String(10), nullable=False)
+    path: Mapped[str] = mapped_column(String(255), nullable=False)
+    status_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    user_id: Mapped[int | None] = mapped_column(BigInteger)
+    username: Mapped[str | None] = mapped_column(String(64))
+    client_ip: Mapped[str | None] = mapped_column(String(64))
+    request_query: Mapped[str | None] = mapped_column(Text)
+    request_body: Mapped[str | None] = mapped_column(Text)
+    response_body: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP(6)")
+    )
+
+
+class BusinessEvent(CreatedAtMixin, db.Model):
+    __tablename__ = "business_events"
+
+    id: Mapped[int] = _pk()
+    trace_id: Mapped[str | None] = mapped_column(String(64))
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[int | None] = mapped_column(BigInteger)
+    entity_no: Mapped[str | None] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="succeeded")
+    message: Mapped[str | None] = mapped_column(String(255))
+    detail: Mapped[Any | None] = mapped_column(JSON)
+    actor_id: Mapped[int | None] = mapped_column(BigInteger)

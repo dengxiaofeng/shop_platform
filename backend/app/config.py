@@ -11,6 +11,8 @@ _CELERY = _SETTINGS.get("celery") or {}
 _S3 = _SETTINGS.get("s3") or {}
 _CORS = _SETTINGS.get("cors") or {}
 _ADMIN = _SETTINGS.get("admin") or {}
+_MINIPROGRAM = _SETTINGS.get("miniprogram") or {}
+_FEN95 = _SETTINGS.get("fen95") or {}
 
 _REDIS_URL = str(_REDIS.get("url", "redis://127.0.0.1:6379/0"))
 
@@ -49,3 +51,14 @@ class Config:
     ]
     ADMIN_USERNAME = str(_ADMIN.get("username", "admin"))
     ADMIN_INITIAL_PASSWORD = str(_ADMIN.get("initial_password", "Admin@123456"))
+    # 小程序商城开放接口（PAT 鉴权，调用方为本系统）
+    MINIPROGRAM_BASE_URL = str(_MINIPROGRAM.get("base_url", "")).strip()
+    MINIPROGRAM_TOKEN = str(_MINIPROGRAM.get("token", "")).strip()
+    MINIPROGRAM_TIMEOUT = float(_MINIPROGRAM.get("timeout", 10))
+    # 95分商家挂售开放平台（ERP 签名鉴权）
+    FEN95_BASE_URL = str(_FEN95.get("base_url", "")).strip()
+    FEN95_ERP_SECRET = str(_FEN95.get("erp_secret", "")).strip()
+    FEN95_ERP_HEADER_NAME = str(_FEN95.get("erp_header_name", "")).strip()
+    FEN95_TIMEOUT = float(_FEN95.get("timeout", 15))
+    FEN95_WEBHOOK_VERIFY = bool(_FEN95.get("webhook_verify", True))
+    FEN95_WEBHOOK_TIMESTAMP_SKEW = int(_FEN95.get("webhook_timestamp_skew", 600))
