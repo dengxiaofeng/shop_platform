@@ -25,6 +25,7 @@ def register_commands(app) -> None:
     app.cli.add_command(miniprogram_orders)
     app.cli.add_command(miniprogram_sync_orders)
     app.cli.add_command(miniprogram_bind_shop)
+    app.cli.add_command(miniprogram_bind_webhook)
     app.cli.add_command(fen95_check)
     app.cli.add_command(fen95_sync_orders)
     app.cli.add_command(fen95_bind_shop)
@@ -202,12 +203,23 @@ def miniprogram_sync_orders(since, max_pages, account_id):
 @click.option("--shop-name", default="甄选商城小程序", help="店铺名称")
 @click.option("--external-shop-id", default="main", help="店铺唯一编码（同一平台下唯一）")
 @click.option("--base-url", default="", help="该店铺的接口根地址，留空读取 config.yml miniprogram.base_url")
+@click.option(
+    "--webhook-secret",
+    default="",
+    envvar="MINIPROGRAM_WEBHOOK_SECRET",
+    help="回调签名密钥（whsec_ 开头）；留空保留已保存的密钥",
+)
 @click.option("--verify/--no-verify", default=True, help="绑定后立即校验令牌并更新健康状态")
 @with_appcontext
-def miniprogram_bind_shop(token, shop_name, external_shop_id, base_url, verify):
+def miniprogram_bind_shop(token, shop_name, external_shop_id, base_url, webhook_secret, verify):
     """把小程序开放接口令牌绑定到 wechat_mp 店铺账号（加密存储，列表仅显示掩码）。"""
     from app.adapters import get_adapter
-    from app.common.credentials import encrypt_credentials, mask_secret
+    from app.common.credentials import (
+        CredentialError,
+        decrypt_credentials,
+        encrypt_credentials,
+        mask_secret,
+    )
 
     token = (token or "").strip()
     if not token.startswith("pat_"):
@@ -240,11 +252,23 @@ def miniprogram_bind_shop(token, shop_name, external_shop_id, base_url, verify):
     if base_url.strip():
         config["base_url"] = base_url.strip()
     account.config = config or None
-    account.credentials_ciphertext = encrypt_credentials({"token": token})
+    # 保留已保存的回调密钥，避免仅轮换令牌时丢失回调验签配置
+    creds: dict = {}
+    if account.credentials_ciphertext:
+        try:
+            creds = decrypt_credentials(account.credentials_ciphertext) or {}
+        except CredentialError:
+            creds = {}
+    creds["token"] = token
+    webhook_secret = (webhook_secret or "").strip()
+    if webhook_secret:
+        creds["webhook_secret"] = webhook_secret
+    account.credentials_ciphertext = encrypt_credentials(creds)
     account.credentials_hint = mask_secret(token)
     db.session.flush()
 
     click.echo(f"{'已创建' if created else '已更新'}店铺 #{account.id}「{account.shop_name}」")
+    click.echo("事件回调地址：POST {本系统公网}/api/v1/webhooks/wechat_mp（密钥可执行 miniprogram-bind-webhook 保存）")
     if verify:
         result = get_adapter("wechat_mp").authorize(account)
         account.health_status = "healthy" if result.get("success") else "down"
@@ -257,6 +281,49 @@ def miniprogram_bind_shop(token, shop_name, external_shop_id, base_url, verify):
     else:
         db.session.commit()
     click.echo(f"凭据掩码：{account.credentials_hint}  健康状态：{account.health_status}")
+
+
+@click.command("miniprogram-bind-webhook")
+@click.option(
+    "--secret",
+    required=True,
+    envvar="MINIPROGRAM_WEBHOOK_SECRET",
+    help="回调签名密钥（whsec_ 开头），在小程序后台配置回调时生成",
+)
+@click.option("--account-id", default=0, type=int, help="店铺 ID，默认第一个已启用的微信小程序店铺")
+@with_appcontext
+def miniprogram_bind_webhook(secret, account_id):
+    """保存小程序开放接口回调签名密钥（加密存储到店铺凭据，用于回调验签）。"""
+    from app.common.credentials import (
+        CredentialError,
+        decrypt_credentials,
+        encrypt_credentials,
+        mask_secret,
+    )
+    from app.services.order_sync import get_wechat_mp_account
+
+    secret = (secret or "").strip()
+    if not secret:
+        raise click.ClickException("请提供回调签名密钥（--secret 或环境变量 MINIPROGRAM_WEBHOOK_SECRET）")
+    if not secret.startswith("whsec_"):
+        click.echo("提示：小程序后台生成的密钥通常以 whsec_ 开头，请确认未复制错误")
+    account = get_wechat_mp_account(account_id or None)
+    if account is None:
+        raise click.ClickException("未找到已启用的微信小程序店铺，请先执行 miniprogram-bind-shop")
+
+    creds: dict = {}
+    if account.credentials_ciphertext:
+        try:
+            creds = decrypt_credentials(account.credentials_ciphertext) or {}
+        except CredentialError as exc:
+            raise click.ClickException(str(exc))
+    creds["webhook_secret"] = secret
+    account.credentials_ciphertext = encrypt_credentials(creds)
+    if not account.credentials_hint and creds.get("token"):
+        account.credentials_hint = mask_secret(str(creds["token"]))
+    db.session.commit()
+    click.echo(f"店铺 #{account.id}「{account.shop_name}」已保存回调密钥：{mask_secret(secret)}")
+    click.echo("请在小程序后台「系统管理 → 开放接口」配置回调地址：POST {本系统公网}/api/v1/webhooks/wechat_mp")
 
 
 @click.command("fen95-check")

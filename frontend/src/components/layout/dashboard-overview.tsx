@@ -185,7 +185,7 @@ export function DashboardOverview() {
           <p className="mt-1 text-sm text-muted-foreground">常用运营流程</p>
           <div className="mt-5 divide-y">
             {[
-              { title: "新增商品", detail: "录入、识别或导入商品资料", icon: PackagePlus, href: "/products/new" },
+              { title: "采购建档", detail: "在采购管理中上传商品图并新建商品", icon: PackagePlus, href: "/products/procurement" },
               { title: "订单发货", detail: "处理已付款的待发货订单", icon: ShoppingBag, href: "/orders/pending-shipment" },
               { title: "发布商品", detail: "选择店铺并校验发布内容", icon: Send, href: "/publishing" },
             ].map((item) => {

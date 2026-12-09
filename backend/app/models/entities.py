@@ -524,6 +524,44 @@ class InventoryLog(CreatedAtMixin, db.Model):
     remark: Mapped[str | None] = mapped_column(String(500))
 
 
+class Supplier(TimestampMixin, db.Model):
+    """供应商档案：采购单选择时快照名称并带出联系人。"""
+
+    __tablename__ = "suppliers"
+
+    id: Mapped[int] = _pk()
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    contact: Mapped[str | None] = mapped_column(String(64))
+    phone: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="active")
+    remark: Mapped[str | None] = mapped_column(String(500))
+
+
+class ProcurementOrder(TimestampMixin, db.Model):
+    """采购单：登记商品采购、跟踪到货并入库。"""
+
+    __tablename__ = "procurement_orders"
+
+    id: Mapped[int] = _pk()
+    procurement_no: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("products.id"), nullable=False)
+    sku_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("product_skus.id"))
+    supplier_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("suppliers.id"))
+    supplier_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    supplier_contact: Mapped[str | None] = mapped_column(String(128))
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    unit_cost: Mapped[Any] = mapped_column(Numeric(18, 4), nullable=False, server_default="0")
+    total_cost: Mapped[Any] = mapped_column(Numeric(18, 4), nullable=False, server_default="0")
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="CNY")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
+    warehouse_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("warehouses.id"))
+    expected_at: Mapped[datetime | None] = mapped_column(DateTime)
+    received_at: Mapped[datetime | None] = mapped_column(DateTime)
+    remark: Mapped[str | None] = mapped_column(String(1000))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+
+
 class JobItem(TimestampMixin, db.Model):
     __tablename__ = "job_items"
 

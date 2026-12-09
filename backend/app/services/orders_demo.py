@@ -79,6 +79,8 @@ def seed_demo_orders() -> int:
                 snapshot={
                     "title": ["Chanel 经典方胖子", "LV Speedy 25", "Hermès 丝巾", "Gucci 马衔扣包"][idx % 4],
                     "sku_code": f"SKU-DEMO-{idx}",
+                    "order_remark": "请工作日送达" if idx % 2 == 0 else "",
+                    "shipping_address": f"上海市浦东新区世纪大道 {100 + idx} 号",
                 },
             )
         )

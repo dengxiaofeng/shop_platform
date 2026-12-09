@@ -45,6 +45,43 @@ REMOTE_REFUND_MAP = {
     "rejected": "rejected",
 }
 
+# 状态推进等级：数值越大越“新”。乱序事件（如 order.created 晚于 order.paid 到达）
+# 不得把订单状态回退到更早阶段；同级事件允许覆盖（例如取消与退款都发生在已支付后）。
+PAYMENT_RANK = {
+    "unpaid": 0,
+    "paid": 1,
+    "cancelled": 2,
+    "partially_refunded": 2,
+    "refunded": 3,
+}
+FULFILLMENT_RANK = {
+    "unfulfilled": 0,
+    "inventory_conflict": 0,
+    "pending_shipment": 1,
+    "shipped": 2,
+    "cancelled": 2,
+    "completed": 3,
+}
+AFTERSALE_RANK = {
+    "none": 0,
+    "requested": 1,
+    "returning": 2,
+    "refunding": 3,
+    "rejected": 4,
+    "completed": 5,
+}
+
+
+def advance_status(current: str | None, incoming: str, ranks: dict[str, int]) -> str:
+    """按等级推进状态；未知取值保持原状态，避免脏数据覆盖。"""
+    current = str(current or "").strip()
+    incoming = str(incoming or "").strip()
+    if incoming not in ranks:
+        return current or incoming
+    if current in ranks and ranks[incoming] < ranks[current]:
+        return current
+    return incoming
+
 
 def get_wechat_mp_account(account_id: int | None = None) -> PlatformAccount | None:
     return get_platform_account("wechat_mp", account_id)
@@ -149,8 +186,17 @@ def _sku_id_by_code(code: str | None, cache: dict[str, int | None]) -> int | Non
     return sku_id
 
 
-def _upsert_order(account: PlatformAccount, remote: dict, sku_cache: dict[str, int | None]) -> str:
-    """写入或更新单条订单及明细，返回 created / updated。"""
+def _upsert_order(
+    account: PlatformAccount,
+    remote: dict,
+    sku_cache: dict[str, int | None],
+    *,
+    monotonic: bool = False,
+) -> str:
+    """写入或更新单条订单及明细，返回 created / updated。
+
+    ``monotonic=True`` 时按状态等级推进，乱序回调不会把订单回退到更早阶段。
+    """
     external_id = str(remote.get("id") or "").strip()
     order_no = str(remote.get("no") or "").strip()
     if not external_id or not order_no:
@@ -178,9 +224,14 @@ def _upsert_order(account: PlatformAccount, remote: dict, sku_cache: dict[str, i
     else:
         remote_status = str(remote.get("status") or "pay")
         payment, fulfillment = REMOTE_STATUS_MAP.get(remote_status, ("unpaid", "unfulfilled"))
+    aftersale = REMOTE_REFUND_MAP.get(str(remote.get("refundStatus") or ""), "none")
+    if monotonic:
+        payment = advance_status(order.payment_status, payment, PAYMENT_RANK)
+        fulfillment = advance_status(order.fulfillment_status, fulfillment, FULFILLMENT_RANK)
+        aftersale = advance_status(order.aftersale_status, aftersale, AFTERSALE_RANK)
     order.payment_status = payment
     order.fulfillment_status = fulfillment
-    order.aftersale_status = REMOTE_REFUND_MAP.get(str(remote.get("refundStatus") or ""), "none")
+    order.aftersale_status = aftersale
     order.amount = _money(remote.get("total"))
     order.currency = "CNY"
     order.buyer_name_masked = _mask_name(remote.get("buyer"))
@@ -208,6 +259,7 @@ def _upsert_order(account: PlatformAccount, remote: dict, sku_cache: dict[str, i
         item.unit_price = _money(line.get("price"))
         item.currency = "CNY"
         item.sku_id = _sku_id_by_code(code or None, sku_cache)
+        ship_addr = str(remote.get("shipping_address") or "").strip()
         item.snapshot = {
             "title": str(line.get("title") or "").strip() or code or "商品行",
             "sku_code": code,
@@ -215,6 +267,7 @@ def _upsert_order(account: PlatformAccount, remote: dict, sku_cache: dict[str, i
             "product_id": line.get("productId") or "",
             "remote_price": line.get("price"),
             "order_remark": str(remote.get("remark") or ""),
+            "shipping_address": ship_addr,
         }
 
     if created:

@@ -1,8 +1,8 @@
 "use client"
 
-import Link from "next/link"
+import Image from "next/image"
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertTriangle, History, Loader2, Package, RefreshCw, ShoppingBag, Truck } from "lucide-react"
+import { AlertTriangle, History, Loader2, Package, RefreshCw, RotateCcw, Search, Truck } from "lucide-react"
 import { toast } from "sonner"
 
 import { OrderSubNav, orderViewByPath } from "@/components/layout/order-sub-nav"
@@ -21,9 +21,17 @@ type OrderSummary = {
   completed: number
   aftersales: number
   conflicts: number
+  cancelled: number
 }
 
-type OrderLine = { title?: string; quantity: number; unit_price: string; currency: string }
+type OrderLine = {
+  title?: string
+  sku_code?: string | null
+  cover?: string | null
+  quantity: number
+  unit_price: string
+  currency: string
+}
 
 type OrderRow = {
   id: number
@@ -33,6 +41,9 @@ type OrderRow = {
   shop: string
   account_id: number
   buyer_name_masked: string | null
+  buyer_contact_masked: string | null
+  buyer_remark: string | null
+  shipping_address: string | null
   payment_status: string
   fulfillment_status: string
   aftersale_status: string
@@ -41,6 +52,7 @@ type OrderRow = {
   paid_at: string | null
   created_at: string | null
   item_count: number
+  sku_count: number
   preview: string
   lines?: OrderLine[]
 }
@@ -52,8 +64,16 @@ type OrderList = {
   total: number
   page: number
   page_size: number
+  amount_total: string
   summary: OrderSummary
   filters?: { platforms: PlatformOption[] }
+}
+
+type OrderFilters = {
+  keyword: string
+  createdFrom: string
+  createdTo: string
+  buyerRemark: string
 }
 
 type OrderEvent = {
@@ -73,18 +93,6 @@ type OrderDetail = OrderRow & {
   refunds: { id: number; amount: string; currency: string; status: string; reason: string | null }[]
   events: OrderEvent[]
 }
-
-const orderStatusOptions: { value: string; label: string }[] = [
-  { value: "", label: "全部状态" },
-  { value: "payment:unpaid", label: "待付款" },
-  { value: "payment:paid", label: "已付款" },
-  { value: "payment:cancelled", label: "已取消" },
-  { value: "fulfillment:pending_shipment", label: "待发货" },
-  { value: "fulfillment:shipped", label: "已发货" },
-  { value: "fulfillment:completed", label: "已完成" },
-  { value: "fulfillment:inventory_conflict", label: "库存冲突" },
-  { value: "aftersale:active", label: "售后中" },
-]
 
 const paymentLabel: Record<string, string> = {
   unpaid: "待付款",
@@ -146,19 +154,81 @@ function formatMoney(currency: string, amount: string) {
   return `${currency} ${Number(amount).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
+function formatCny(amount: string) {
+  const value = Number(amount)
+  if (!Number.isFinite(value)) return "—"
+  return `¥${value.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}`
+}
+
+function formatOrderTime(value: string | null) {
+  if (!value) return "—"
+  const normalized = value.replace("T", " ").slice(0, 16)
+  return normalized.replace(/-/g, ".").replace(" ", " ")
+}
+
+function orderDisplayStatus(order: OrderRow): { label: string; tone: "neutral" | "warn" | "ok" | "danger" } {
+  if (order.payment_status === "cancelled" || order.fulfillment_status === "cancelled") {
+    return { label: "已取消", tone: "danger" }
+  }
+  if (order.aftersale_status !== "none") {
+    return { label: aftersaleLabel[order.aftersale_status] ?? "售后中", tone: "warn" }
+  }
+  if (order.payment_status === "unpaid") return { label: "待付款", tone: "neutral" }
+  if (order.fulfillment_status === "pending_shipment" || order.fulfillment_status === "unfulfilled") {
+    return { label: "待发货", tone: "warn" }
+  }
+  if (order.fulfillment_status === "shipped") return { label: "待收货", tone: "warn" }
+  if (order.fulfillment_status === "completed") return { label: "已完成", tone: "ok" }
+  if (order.fulfillment_status === "inventory_conflict") return { label: "库存冲突", tone: "danger" }
+  return { label: paymentLabel[order.payment_status] ?? order.payment_status, tone: "neutral" }
+}
+
+function paymentInfoText(order: OrderRow) {
+  if (order.payment_status === "unpaid") return "未支付"
+  if (order.payment_status === "paid") return "已支付"
+  if (order.payment_status === "cancelled") return "已取消"
+  if (order.payment_status === "refunded") return "已退款"
+  if (order.payment_status === "partially_refunded") return "部分退款"
+  return paymentLabel[order.payment_status] ?? order.payment_status
+}
+
+function LineCover({ src, title }: { src: string | null | undefined; title: string }) {
+  if (src && (src.startsWith("https://") || src.startsWith("http://"))) {
+    return <Image src={src} alt={title} width={72} height={72} unoptimized className="size-full object-cover" />
+  }
+  return <Package className="size-7 text-muted-foreground" />
+}
+
+function emptyFilters(): OrderFilters {
+  return { keyword: "", createdFrom: "", createdTo: "", buyerRemark: "all" }
+}
+
+function datePresetRange(preset: "today" | "7d" | "30d" | "month"): Pick<OrderFilters, "createdFrom" | "createdTo"> {
+  const end = new Date()
+  const start = new Date(end)
+  if (preset === "today") {
+    // same day
+  } else if (preset === "7d") {
+    start.setDate(end.getDate() - 6)
+  } else if (preset === "30d") {
+    start.setDate(end.getDate() - 29)
+  } else {
+    start.setDate(1)
+  }
+  const toIso = (date: Date) => date.toISOString().slice(0, 10)
+  return { createdFrom: toIso(start), createdTo: toIso(end) }
+}
+
 export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const permissions = usePermissions()
   const pageMeta = findPage(pathname)
   const view = orderViewByPath[pathname] ?? "all"
   const title = pageMeta?.item.title ?? "订单"
 
-  const [platformId, setPlatformId] = useState("all")
-  const [orderNo, setOrderNo] = useState("")
-  const [orderStatus, setOrderStatus] = useState("")
-  const [createdFrom, setCreatedFrom] = useState("")
-  const [createdTo, setCreatedTo] = useState("")
-  const [platforms, setPlatforms] = useState<PlatformOption[]>([])
+  const [filters, setFilters] = useState<OrderFilters>(emptyFilters)
+  const [applied, setApplied] = useState<OrderFilters>(emptyFilters)
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [data, setData] = useState<OrderList | null>(null)
@@ -176,39 +246,45 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
 
   const load = useCallback(() => {
     setLoading(true)
-    const params = new URLSearchParams({ page: String(page), view })
-    if (orderNo.trim()) params.set("order_no", orderNo.trim())
-    if (platformId !== "all") params.set("platform_id", platformId)
-    if (orderStatus) params.set("order_status", orderStatus)
-    if (createdFrom) params.set("created_from", createdFrom)
-    if (createdTo) params.set("created_to", createdTo)
+    const params = new URLSearchParams({ page: String(page), view, page_size: String(pageSize) })
+    if (applied.keyword.trim()) params.set("q", applied.keyword.trim())
+    if (applied.createdFrom) params.set("created_from", applied.createdFrom)
+    if (applied.createdTo) params.set("created_to", applied.createdTo)
+    if (applied.buyerRemark !== "all") params.set("buyer_remark", applied.buyerRemark)
     return api<OrderList>(`/orders?${params}`)
       .then((result) => {
         if (result.code !== 0) {
           setError(result.message)
           return
         }
-        const payload = result.data as OrderList
-        setData(payload)
-        if (payload.filters?.platforms?.length) setPlatforms(payload.filters.platforms)
+        setData(result.data as OrderList)
         setError("")
       })
       .catch(() => setError("无法加载订单，请检查服务连接。"))
       .finally(() => setLoading(false))
-  }, [createdFrom, createdTo, orderNo, orderStatus, page, platformId, view])
+  }, [applied, page, pageSize, view])
 
   useEffect(() => {
-    let cancelled = false
-    const timer = window.setTimeout(() => {
-      load().then(() => {
-        if (cancelled) return
-      })
-    }, orderNo ? 300 : 0)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
-  }, [load, orderNo])
+    void load()
+  }, [load])
+
+  useEffect(() => {
+    if (!data) return
+    const pages = Math.max(1, Math.ceil(data.total / (data.page_size || pageSize)))
+    if (page > pages) setPage(pages)
+  }, [data, page, pageSize])
+
+  function applyFilters() {
+    setApplied({ ...filters })
+    setPage(1)
+  }
+
+  function resetFilters() {
+    const next = emptyFilters()
+    setFilters(next)
+    setApplied(next)
+    setPage(1)
+  }
 
   const loadDetail = useCallback((id: number) => {
     setDetailLoading(true)
@@ -236,12 +312,17 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
       { label: "订单总数", value: summary?.total, href: "/orders" },
       { label: "待付款", value: summary?.unpaid, href: "/orders/unpaid" },
       { label: "待发货", value: summary?.pending_shipment, href: "/orders/pending-shipment" },
-      { label: "已发货", value: summary?.shipped, href: "/orders/shipped" },
+      { label: "待收货", value: summary?.shipped, href: "/orders/shipped" },
       { label: "已完成", value: summary?.completed, href: "/orders/completed" },
       { label: "售后中", value: summary?.aftersales, href: "/orders/aftersales" },
     ],
     [summary],
   )
+  const listTotalPages = useMemo(() => {
+    const total = data?.total ?? 0
+    const size = data?.page_size ?? pageSize
+    return total > 0 ? Math.max(1, Math.ceil(total / size)) : 1
+  }, [data, pageSize])
 
   async function handleSync() {
     setSyncing(true)
@@ -316,27 +397,9 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   }
 
   return (
-  <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-        {statCards.map((card) => (
-          <Link
-            key={card.href}
-            href={card.href}
-            className={cn(
-              "rounded-lg border bg-card p-4 shadow-xs transition-colors hover:bg-muted/30",
-              pathname === card.href && "border-foreground/25 ring-1 ring-foreground/10",
-            )}
-          >
-            <p className="text-xs text-muted-foreground">{card.label}</p>
-            <p className="mt-3 text-2xl font-semibold tabular-nums">
-              {loading && data == null ? "—" : (card.value ?? 0)}
-            </p>
-          </Link>
-        ))}
-      </div>
-
-      <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b p-5">
+    <div className="min-w-0 space-y-4">
+      <section className="min-w-0 overflow-hidden rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
           <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
           <Button type="button" variant="outline" className="gap-2" disabled={syncing} onClick={handleSync}>
             {syncing ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
@@ -344,166 +407,185 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
           </Button>
         </div>
 
-        <OrderSubNav pathname={pathname} />
+        <OrderSubNav pathname={pathname} summary={summary} />
 
-        <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-          <label className="space-y-1.5 text-xs text-muted-foreground">
-            平台
-            <select
-              aria-label="平台"
-              value={platformId}
-              onChange={(event) => {
-                setPlatformId(event.target.value)
-                setPage(1)
-              }}
-              className="h-9 w-full rounded-md border bg-background px-3 text-sm text-foreground"
-            >
-              <option value="all">全部平台</option>
-              {platforms.map((platform) => (
-                <option key={platform.id} value={platform.id}>
-                  {platform.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1.5 text-xs text-muted-foreground sm:col-span-2 lg:col-span-1">
-            订单号
-            <input
-              aria-label="订单号"
-              value={orderNo}
-              onChange={(event) => {
-                setOrderNo(event.target.value)
-                setPage(1)
-              }}
-              placeholder="内部单号或平台单号"
-              className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-          </label>
-          <label className="space-y-1.5 text-xs text-muted-foreground">
-            订单状态
-            <select
-              aria-label="订单状态"
-              value={orderStatus}
-              onChange={(event) => {
-                setOrderStatus(event.target.value)
-                setPage(1)
-              }}
-              className="h-9 w-full rounded-md border bg-background px-3 text-sm text-foreground"
-            >
-              {orderStatusOptions.map((option) => (
-                <option key={option.value || "all"} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1.5 text-xs text-muted-foreground">
-            开始日期
-            <input
-              type="date"
-              aria-label="开始日期"
-              value={createdFrom}
-              onChange={(event) => {
-                setCreatedFrom(event.target.value)
-                setPage(1)
-              }}
-              className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-            />
-          </label>
-          <label className="space-y-1.5 text-xs text-muted-foreground">
-            结束日期
-            <input
-              type="date"
-              aria-label="结束日期"
-              value={createdTo}
-              onChange={(event) => {
-                setCreatedTo(event.target.value)
-                setPage(1)
-              }}
-              className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-            />
-          </label>
-          <div className="flex items-end">
-            <Button
-              type="button"
-              variant="ghost"
-              className="h-9 w-full text-sm"
-              onClick={() => {
-                setPlatformId("all")
-                setOrderNo("")
-                setOrderStatus("")
-                setCreatedFrom("")
-                setCreatedTo("")
-                setPage(1)
-              }}
-            >
-              重置条件
-            </Button>
+        <div className="space-y-3 border-b bg-muted/15 px-5 py-4">
+          <div className="grid gap-3 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_minmax(0,0.8fr)_auto] lg:items-end">
+            <label className="space-y-1.5 text-sm">
+              <span className="text-muted-foreground">关键词</span>
+              <input
+                aria-label="关键词"
+                value={filters.keyword}
+                onChange={(event) => setFilters((current) => ({ ...current, keyword: event.target.value }))}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyFilters()
+                }}
+                placeholder="订单号 / 买家 / 手机 / SKU"
+                className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            </label>
+            <div className="space-y-1.5 text-sm">
+              <span className="text-muted-foreground">下单时间</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="date"
+                  aria-label="开始日期"
+                  value={filters.createdFrom}
+                  onChange={(event) => setFilters((current) => ({ ...current, createdFrom: event.target.value }))}
+                  className="h-9 min-w-36 flex-1 rounded-md border bg-background px-3 text-sm"
+                />
+                <span className="text-muted-foreground">至</span>
+                <input
+                  type="date"
+                  aria-label="结束日期"
+                  value={filters.createdTo}
+                  onChange={(event) => setFilters((current) => ({ ...current, createdTo: event.target.value }))}
+                  className="h-9 min-w-36 flex-1 rounded-md border bg-background px-3 text-sm"
+                />
+              </div>
+            </div>
+            <label className="space-y-1.5 text-sm">
+              <span className="text-muted-foreground">买家备注</span>
+              <select
+                aria-label="买家备注"
+                value={filters.buyerRemark}
+                onChange={(event) => setFilters((current) => ({ ...current, buyerRemark: event.target.value }))}
+                className="h-9 w-full rounded-md border bg-background px-3 text-sm text-foreground"
+              >
+                <option value="all">全部</option>
+                <option value="has">有备注</option>
+                <option value="none">无备注</option>
+              </select>
+            </label>
+            <div className="flex gap-2">
+              <Button type="button" className="gap-1.5" onClick={applyFilters}>
+                <Search className="size-4" />
+                搜索
+              </Button>
+              <Button type="button" variant="outline" className="gap-1.5" onClick={resetFilters}>
+                <RotateCcw className="size-4" />
+                重置
+              </Button>
+            </div>
           </div>
+          <div className="flex flex-wrap gap-2 text-xs">
+            {([
+              ["today", "今日"],
+              ["7d", "近7天"],
+              ["30d", "近30天"],
+              ["month", "本月"],
+            ] as const).map(([preset, label]) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setFilters((current) => ({ ...current, ...datePresetRange(preset) }))}
+                className="rounded-md border bg-background px-2.5 py-1 text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3 text-sm">
+          <p className="text-muted-foreground">
+            当前筛选 <span className="font-medium text-foreground tabular-nums">{data?.total ?? 0}</span> 笔，合计{" "}
+            <span className="font-semibold text-foreground tabular-nums">{formatCny(data?.amount_total ?? "0")}</span>
+          </p>
         </div>
 
         {error ? (
           <p className="p-8 text-center text-sm text-destructive">{error}</p>
-        ) : loading ? (
+        ) : loading && !data ? (
           <p className="flex items-center justify-center gap-2 p-12 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />
             正在加载…
           </p>
         ) : (
           <>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[980px] text-left text-sm">
-                <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
-                  <tr>
-                    <th className="px-5 py-3 font-medium">订单</th>
-                    <th className="px-5 py-3 font-medium">平台 / 店铺</th>
-                    <th className="px-5 py-3 font-medium">买家</th>
-                    <th className="px-5 py-3 font-medium">支付</th>
-                    <th className="px-5 py-3 font-medium">履约</th>
-                    <th className="px-5 py-3 font-medium">售后</th>
-                    <th className="px-5 py-3 text-right font-medium">金额</th>
-                    <th className="px-5 py-3 font-medium">下单时间</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {data?.items.map((order) => (
-                    <tr key={order.id} className="cursor-pointer hover:bg-muted/25" onClick={() => setDetailId(order.id)}>
-                      <td className="px-5 py-3">
-                        <span className="flex items-start gap-2">
-                          <ShoppingBag className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                          <span className="min-w-0">
-                            <span className="block font-mono text-xs text-muted-foreground">{order.order_no}</span>
-                            <span className="mt-1 block font-medium">{order.preview}</span>
-                          </span>
+            <div className="space-y-4 p-5">
+              {data?.items.map((order) => {
+                const status = orderDisplayStatus(order)
+                const lines = order.lines?.length ? order.lines : [{ title: order.preview, quantity: order.item_count || 1, unit_price: order.amount, currency: order.currency }]
+                const buyerLine = [order.buyer_name_masked, order.buyer_contact_masked].filter(Boolean).join(" / ")
+                return (
+                  <article key={order.id} className="overflow-hidden rounded-lg border bg-background">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/30 px-4 py-2.5 text-sm">
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+                        <span className="font-mono text-xs text-foreground">{order.order_no}</span>
+                        <span>{formatOrderTime(order.created_at)}</span>
+                        <span>
+                          {order.item_count} 件商品 · {order.sku_count} 个 SKU
                         </span>
-                      </td>
-                      <td className="px-5 py-3">
-                        <span className="block">{order.platform}</span>
-                        <span className="mt-0.5 block text-xs text-muted-foreground">{order.shop}</span>
-                      </td>
-                      <td className="px-5 py-3 text-muted-foreground">{order.buyer_name_masked || "—"}</td>
-                      <td className="px-5 py-3">
-                        <StatusPill tone={paymentTone(order.payment_status)}>{paymentLabel[order.payment_status] ?? order.payment_status}</StatusPill>
-                      </td>
-                      <td className="px-5 py-3">
-                        <StatusPill tone={fulfillmentTone(order.fulfillment_status)}>{fulfillmentLabel[order.fulfillment_status] ?? order.fulfillment_status}</StatusPill>
-                      </td>
-                      <td className="px-5 py-3">
-                        {order.aftersale_status === "none" ? (
-                          <span className="text-muted-foreground">—</span>
-                        ) : (
-                          <StatusPill tone="warn">{aftersaleLabel[order.aftersale_status] ?? order.aftersale_status}</StatusPill>
-                        )}
-                      </td>
-                      <td className="px-5 py-3 text-right font-medium tabular-nums">{formatMoney(order.currency, order.amount)}</td>
-                      <td className="px-5 py-3 text-muted-foreground">{order.created_at?.slice(0, 16).replace("T", " ") || "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="text-base font-semibold tabular-nums text-foreground">{formatCny(order.amount)}</span>
+                        <StatusPill tone={status.tone}>{status.label}</StatusPill>
+                      </div>
+                    </div>
+                    <div className="grid gap-4 p-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,0.9fr)_minmax(0,0.7fr)]">
+                      <div className="space-y-3">
+                        {lines.map((line, index) => (
+                          <div key={`${order.id}-${index}`} className="flex gap-3">
+                            <span className="flex size-[4.5rem] shrink-0 items-center justify-center overflow-hidden rounded-md border bg-white">
+                              <LineCover src={line.cover} title={line.title || order.preview} />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <p className="line-clamp-2 text-sm font-medium leading-5">{line.title || "—"}</p>
+                              {line.sku_code ? <p className="mt-1 font-mono text-xs text-muted-foreground">@{line.sku_code}</p> : null}
+                              <p className="mt-1 text-xs text-muted-foreground">× {line.quantity}</p>
+                            </div>
+                            <p className="shrink-0 text-sm font-medium tabular-nums">{formatCny(line.unit_price)}</p>
+                          </div>
+                        ))}
+                      </div>
+                      <dl className="space-y-2 text-sm">
+                        <div className="grid grid-cols-[3rem_minmax(0,1fr)] gap-2">
+                          <dt className="text-muted-foreground">买家</dt>
+                          <dd className="min-w-0">{buyerLine || "—"}</dd>
+                        </div>
+                        <div className="grid grid-cols-[3rem_minmax(0,1fr)] gap-2">
+                          <dt className="text-muted-foreground">收货</dt>
+                          <dd className="min-w-0 leading-5">{order.shipping_address || `${order.platform} · ${order.shop}`}</dd>
+                        </div>
+                        <div className="grid grid-cols-[3rem_minmax(0,1fr)] gap-2">
+                          <dt className="text-muted-foreground">支付</dt>
+                          <dd className={cn(order.payment_status === "unpaid" && "text-amber-600 dark:text-amber-400")}>{paymentInfoText(order)}</dd>
+                        </div>
+                        {order.buyer_remark ? (
+                          <div className="grid grid-cols-[3rem_minmax(0,1fr)] gap-2">
+                            <dt className="text-muted-foreground">备注</dt>
+                            <dd className="min-w-0 text-muted-foreground">{order.buyer_remark}</dd>
+                          </div>
+                        ) : null}
+                      </dl>
+                      <div className="flex flex-col items-stretch gap-2 border-t pt-3 text-sm lg:border-t-0 lg:border-l lg:pt-0 lg:pl-4">
+                        <p className="text-right text-muted-foreground">
+                          实付（{order.item_count} 件） <span className="text-base font-semibold text-foreground tabular-nums">{formatCny(order.amount)}</span>
+                        </p>
+                        <button type="button" className="text-right text-primary hover:underline" onClick={() => setDetailId(order.id)}>
+                          查看详情
+                        </button>
+                        {canShip && (order.fulfillment_status === "pending_shipment" || order.fulfillment_status === "unfulfilled") && order.payment_status === "paid" ? (
+                          <Button
+                            type="button"
+                            className="mt-1"
+                            onClick={() => {
+                              setDetailId(order.id)
+                              setActionPanel("ship")
+                            }}
+                          >
+                            发货
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  </article>
+                )
+              })}
             </div>
             {!data?.items.length ? (
-              <div className="flex min-h-52 flex-col items-center justify-center px-6 text-center">
+              <div className="flex min-h-52 flex-col items-center justify-center px-6 pb-8 text-center">
                 <Package className="size-7 text-muted-foreground" />
                 <p className="mt-3 text-sm font-medium">暂无订单</p>
                 <p className="mt-1 max-w-sm text-xs leading-relaxed text-muted-foreground">
@@ -511,26 +593,35 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                 </p>
               </div>
             ) : null}
-            {(data?.total ?? 0) > 20 ? (
-              <div className="flex items-center justify-end gap-3 border-t px-5 py-3 text-sm">
-                <span className="text-muted-foreground">共 {data?.total} 单</span>
-                <button
-                  type="button"
-                  disabled={page <= 1}
-                  onClick={() => setPage(page - 1)}
-                  className="rounded border px-3 py-1 disabled:opacity-40"
-                >
-                  上一页
-                </button>
-                <span>{page}</span>
-                <button
-                  type="button"
-                  disabled={page * 20 >= (data?.total ?? 0)}
-                  onClick={() => setPage(page + 1)}
-                  className="rounded border px-3 py-1 disabled:opacity-40"
-                >
-                  下一页
-                </button>
+            {(data?.total ?? 0) > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-sm">
+                <span className="text-muted-foreground">共 {data?.total} 条</span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button type="button" disabled={page <= 1 || loading} onClick={() => setPage(page - 1)} className="rounded border px-3 py-1 disabled:opacity-40">
+                    上一页
+                  </button>
+                  <span className="tabular-nums">
+                    {page} / {listTotalPages}
+                  </span>
+                  <button type="button" disabled={page >= listTotalPages || loading} onClick={() => setPage(page + 1)} className="rounded border px-3 py-1 disabled:opacity-40">
+                    下一页
+                  </button>
+                  <select
+                    aria-label="每页条数"
+                    value={pageSize}
+                    onChange={(event) => {
+                      setPageSize(Number(event.target.value))
+                      setPage(1)
+                    }}
+                    className="h-8 rounded-md border bg-background px-2 text-sm"
+                  >
+                    {[10, 20, 50].map((size) => (
+                      <option key={size} value={size}>
+                        {size} 条/页
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             ) : null}
           </>

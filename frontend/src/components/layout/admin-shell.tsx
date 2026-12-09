@@ -150,7 +150,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     <PermissionsContext.Provider value={session.user.permissions}>
     <SidebarProvider style={{ "--sidebar-width": "16.5rem" } as React.CSSProperties}>
       <AppSidebar permissions={session.user.permissions} />
-      <SidebarInset>
+      <SidebarInset className="min-w-0">
         <header className="flex h-16 shrink-0 items-center gap-2 border-b bg-background px-4 md:px-6">
           <SidebarTrigger />
           <Separator orientation="vertical" className="h-4" />
@@ -208,7 +208,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
             </DropdownMenu>
           </div>
         </header>
-        <main className="flex w-full flex-1 flex-col gap-5 px-4 py-5 md:px-5 md:py-6">
+        <main className="flex min-w-0 w-full flex-1 flex-col gap-5 px-4 py-5 md:px-5 md:py-6">
           {allowed ? (
             children
           ) : (

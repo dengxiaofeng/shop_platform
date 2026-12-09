@@ -48,6 +48,13 @@ ACTION_LABELS = {
     "order.sync": "订单同步",
     "listing.publish": "刊登发布",
     "listing.unpublish": "刊登下架",
+    "listing.reviewed": "平台审核结果",
+    "procurement.created": "采购单登记",
+    "procurement.updated": "采购单更新",
+    "procurement.received": "采购入库",
+    "procurement.cancelled": "采购单取消",
+    "supplier.created": "供应商创建",
+    "supplier.updated": "供应商更新",
 }
 
 STATUS_LABELS = {"succeeded": "成功", "failed": "失败", "partially_succeeded": "部分成功"}

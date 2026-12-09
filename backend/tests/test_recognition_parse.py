@@ -1,0 +1,62 @@
+from app.services.recognition import parse_recognition_payload
+
+
+def test_parse_recognition_payload_keeps_visible_facts_and_drops_unknowns():
+    text = """```json
+    {
+      "title": "香奈儿 经典手袋 黑色",
+      "brand": "Chanel",
+      "category": "手袋",
+      "series": "UNKNOWN",
+      "model_name": "UNKNOWN",
+      "article_no": "未知",
+      "appearance": {
+        "primary_color": {"value": "黑色", "basis": "visual"},
+        "secondary_color": {"value": "金色", "basis": "inference"},
+        "material": {"value": "UNKNOWN", "basis": "visual"},
+        "size_mark": {"value": "25cm", "basis": "visual"}
+      },
+      "condition_grade": "近全新",
+      "defects": [
+        {"item": "四角磨损", "status": "观察到", "detail": "底角磨白"},
+        {"item": "表面划痕", "status": "未见", "detail": null}
+      ],
+      "brand_evidence": {"logo_visible": true, "features": "扣件可见双 C"},
+      "authenticity": "正品",
+      "description": "UNKNOWN",
+      "confidence": {"title": 0.93, "brand": 1.4, "color": 0.2}
+    }
+    ```"""
+    parsed = parse_recognition_payload(text, evidence_image_id=7)
+    fields = parsed["fields"]
+    assert fields["title"]["value"] == "香奈儿 经典手袋 黑色"
+    assert fields["title"]["confidence"] == 0.93
+    assert fields["title"]["evidence_image_id"] == 7
+    assert fields["brand"]["value"] == "Chanel"
+    assert fields["brand"]["confidence"] is None
+    assert fields["series"]["value"] is None
+    assert fields["series"]["confidence"] == 0.2
+    assert fields["color"]["value"] == "黑色"
+    assert fields["color"]["source"] == "vision"
+    assert fields["secondary_color"]["value"] == "金色"
+    assert fields["secondary_color"]["source"] == "inference"
+    assert fields["material"]["value"] is None
+    assert fields["size_mark"]["value"] == "25cm"
+    assert fields["condition_grade"]["value"] == "A"
+    assert fields["defects"]["value"] == "四角磨损：底角磨白"
+    assert fields["logo_visible"]["value"] == "可见"
+    assert fields["description"]["value"] is None
+    assert parsed["authenticity"] == "UNKNOWN"
+    assert parsed["defects"][0] == {"item": "四角磨损", "status": "观察到", "detail": "底角磨白"}
+    assert parsed["defects"][1]["status"] == "未见"
+    assert all(item["status"] == "未检查" for item in parsed["defects"][2:])
+    assert len(parsed["defects"]) == 10
+
+
+def test_parse_recognition_payload_does_not_invent_a_title():
+    parsed = parse_recognition_payload('{"brand":"Hermes","condition_grade":"95新","authenticity":"正品"}')
+    assert parsed["fields"]["title"]["value"] is None
+    assert parsed["fields"]["brand"]["value"] == "Hermes"
+    assert parsed["fields"]["condition_grade"]["value"] is None
+    assert parsed["authenticity"] == "UNKNOWN"
+    assert all(item["status"] == "未检查" for item in parsed["defects"])

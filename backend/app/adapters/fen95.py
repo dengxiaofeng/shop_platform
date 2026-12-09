@@ -235,6 +235,18 @@ def yuan_int(value) -> int:
     return int(amount)
 
 
+def _fen95_address_text(address: dict) -> str:
+    if not isinstance(address, dict):
+        return ""
+    parts = [
+        address.get("province"),
+        address.get("city"),
+        address.get("county") or address.get("district"),
+        address.get("detail") or address.get("address"),
+    ]
+    return "".join(str(part).strip() for part in parts if part not in (None, ""))
+
+
 def normalize_hang_sale_order(remote: dict) -> dict | None:
     """将挂售订单条目转为 order_sync 通用结构。"""
     if not isinstance(remote, dict):
@@ -269,6 +281,7 @@ def normalize_hang_sale_order(remote: dict) -> dict | None:
         "buyer": address.get("name"),
         "phone": address.get("mobile"),
         "remark": goods_info.get("desc") or "",
+        "shipping_address": _fen95_address_text(address),
         "items": [
             {
                 "skuCode": goods_sn or str(goods_info.get("code") or ""),

@@ -34,13 +34,13 @@ export function ProductCreateWorkspace({ pathname }: { pathname: string }) {
     <div className="space-y-4">
       <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
         <div className="p-5">
-          {permissions.includes("menu.products") && (
+          {permissions.includes("menu.procurement") && (
             <Link
-              href="/products"
+              href="/products/procurement"
               className="inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground"
             >
               <ArrowLeft className="size-4 shrink-0" />
-              返回商品库
+              返回采购管理
             </Link>
           )}
           <h1 className="mt-3 text-xl font-semibold tracking-tight">{pageTitle}</h1>

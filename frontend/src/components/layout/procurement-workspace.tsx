@@ -1,0 +1,1630 @@
+"use client"
+
+import Link from "next/link"
+import { useCallback, useEffect, useRef, useState } from "react"
+import { ImagePlus, Loader2, PackageCheck, PackageSearch, Plus, Search, Trash2 } from "lucide-react"
+import { toast } from "sonner"
+
+import { BrandSearchSelect } from "@/components/layout/brand-search-select"
+import { CategorySearchSelect } from "@/components/layout/category-search-select"
+import { CONDITION_OPTIONS, ENTRY_FIELD_CLASS, ENTRY_TEXTAREA_CLASS } from "@/components/layout/product-entry-ui"
+import { ProductThumbnail } from "@/components/layout/product-workspace"
+import { usePermissions } from "@/components/layout/permissions-context"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { api, apiForm } from "@/lib/api"
+import { cn } from "@/lib/utils"
+
+type ProcurementStatus = "draft" | "ordered" | "received" | "cancelled"
+
+type ProductDetail = {
+  title: string
+  brand_id: number | null
+  category_id: number | null
+  series: string | null
+  article_no: string | null
+  model_name: string | null
+  color: string | null
+  material: string | null
+  specification: string | null
+  condition_grade: string | null
+  defects: string | unknown
+  description: string | unknown
+  sale_price: string | null
+}
+
+type ProcurementRow = {
+  id: number
+  procurement_no: string
+  product_id: number
+  product_no: string
+  product_title: string
+  has_image: boolean
+  category_name: string | null
+  brand_name: string | null
+  series: string | null
+  color: string | null
+  material: string | null
+  specification: string | null
+  condition_grade: string | null
+  sale_price: string | null
+  sku_id: number | null
+  sku_code: string | null
+  supplier_id: number | null
+  supplier_name: string
+  supplier_contact: string | null
+  quantity: number
+  unit_cost: string
+  total_cost: string
+  currency: string
+  status: ProcurementStatus
+  status_label: string
+  warehouse_name: string | null
+  expected_at: string | null
+  received_at: string | null
+  remark: string | null
+  created_at: string | null
+}
+
+type ProcurementSummary = {
+  total: number
+  draft: number
+  ordered: number
+  received: number
+  cancelled: number
+  ordered_amount: string
+  received_amount: string
+}
+
+type ProcurementList = {
+  items: ProcurementRow[]
+  total: number
+  page: number
+  page_size: number
+  summary: ProcurementSummary
+}
+
+type ProductOption = {
+  id: number
+  product_no: string
+  title: string
+  sku_id: number
+  sku_code: string
+  cost_price: string
+  currency: string
+}
+
+type SupplierOption = {
+  id: number
+  name: string
+  contact: string | null
+  phone: string | null
+}
+
+type EditableStatus = "draft" | "ordered"
+
+type DefectCheck = { item: string; status: string; detail: string | null }
+
+type ProductProfile = {
+  brand: string | null
+  category: string | null
+  series: string | null
+  model_name: string | null
+  article_no: string | null
+  color: string | null
+  secondary_color: string | null
+  material: string | null
+  pattern: string | null
+  style: string | null
+  structure: string | null
+  size_mark: string | null
+  brand_features: string | null
+  condition_grade: string | null
+  defects: string | null
+  description: string | null
+  defect_checks: DefectCheck[] | null
+}
+
+type RecognitionField = { code: string; suggested_value: string | null }
+type RecognitionPayload = {
+  provider_mode: string
+  error: string | null
+  fields: RecognitionField[]
+  defects: DefectCheck[]
+}
+
+const conditionLabels: Record<string, string> = {
+  S: "全新或未使用",
+  A: "近全新",
+  B: "轻微使用痕迹",
+  C: "明显使用痕迹",
+  D: "严重磨损或损坏",
+}
+
+type ProductDraft = {
+  categoryId: string
+  brandId: string
+  series: string
+  articleNo: string
+  modelName: string
+  color: string
+  material: string
+  specification: string
+  conditionGrade: string
+  defects: string
+  description: string
+  salePrice: string
+}
+
+const emptyProductDraft = (): ProductDraft => ({
+  categoryId: "",
+  brandId: "",
+  series: "",
+  articleNo: "",
+  modelName: "",
+  color: "",
+  material: "",
+  specification: "",
+  conditionGrade: "",
+  defects: "",
+  description: "",
+  salePrice: "",
+})
+
+const recognitionConditionToEntry: Record<string, (typeof CONDITION_OPTIONS)[number]> = {
+  S: "N",
+  A: "NS",
+  B: "A",
+  C: "B",
+  D: "C",
+}
+
+function entryCondition(value: string | null) {
+  if (!value) return ""
+  if ((CONDITION_OPTIONS as readonly string[]).includes(value)) return value
+  return recognitionConditionToEntry[value] || ""
+}
+
+async function findCatalogId(path: "/brands" | "/categories", name: string | null) {
+  if (!name) return ""
+  const params = new URLSearchParams({ q: name })
+  const response = await api<{ items: { id: number; name: string }[] }>(`${path}?${params}`)
+  if (response.code !== 0 || !response.data) return ""
+  const normalized = name.trim().toLowerCase()
+  const exact = response.data.items.find((item) => item.name.trim().toLowerCase() === normalized)
+  return exact ? String(exact.id) : ""
+}
+
+async function findCategoryId(hints: Array<string | null>) {
+  const response = await api<{ items: { id: number; name: string }[] }>("/categories?limit=500")
+  if (response.code !== 0 || !response.data) return ""
+  const items = response.data.items.filter((item) => item.name.trim())
+  const primary = (hints[0] || "").trim().toLowerCase()
+  const exact = items.find((item) => item.name.trim().toLowerCase() === primary)
+  if (exact) return String(exact.id)
+  const haystack = hints.filter((item): item is string => Boolean(item && item.trim())).join(" ").toLowerCase()
+  const contained = items.filter((item) => haystack.includes(item.name.trim().toLowerCase()))
+  contained.sort((left, right) => right.name.length - left.name.length)
+  return contained[0] ? String(contained[0].id) : ""
+}
+
+type BatchLine = {
+  key: string
+  productId: string
+  productLabel: string
+  title: string
+  quantity: string
+  unitCost: string
+  imageFile: File | null
+  imagePreview: string
+  recognizing: boolean
+  summary: string
+  profile: ProductProfile | null
+}
+
+type BatchHeader = {
+  supplierId: string
+  supplierLabel: string
+  supplierContact: string
+  currency: string
+  expectedAt: string
+  remark: string
+  status: EditableStatus
+}
+
+type FormState = {
+  productId: string
+  productLabel: string
+  supplierId: string
+  supplierLabel: string
+  supplierContact: string
+  quantity: string
+  unitCost: string
+  currency: string
+  expectedAt: string
+  remark: string
+  status: EditableStatus
+}
+
+const PAGE_SIZE = 20
+const emptyForm: FormState = {
+  productId: "",
+  productLabel: "",
+  supplierId: "",
+  supplierLabel: "",
+  supplierContact: "",
+  quantity: "1",
+  unitCost: "0",
+  currency: "CNY",
+  expectedAt: "",
+  remark: "",
+  status: "ordered",
+}
+const emptyProfile = (): ProductProfile => ({
+  brand: null,
+  category: null,
+  series: null,
+  model_name: null,
+  article_no: null,
+  color: null,
+  secondary_color: null,
+  material: null,
+  pattern: null,
+  style: null,
+  structure: null,
+  size_mark: null,
+  brand_features: null,
+  condition_grade: null,
+  defects: null,
+  description: null,
+  defect_checks: null,
+})
+
+function visibleSpecification(profile: ProductProfile) {
+  return profile.size_mark || profile.structure || ""
+}
+
+function knownText(value: unknown) {
+  if (value == null) return null
+  const text = String(value).trim()
+  if (!text || text.toUpperCase() === "UNKNOWN") return null
+  return text
+}
+
+function profileFromFields(fields: RecognitionField[], defects: DefectCheck[] | null) {
+  const values = new Map(fields.map((field) => [field.code, field.suggested_value]))
+  const profile = emptyProfile()
+  const textCodes = Object.keys(profile).filter((code) => code !== "defect_checks") as Exclude<keyof ProductProfile, "defect_checks">[]
+  for (const code of textCodes) {
+    profile[code] = knownText(values.get(code))
+  }
+  profile.defect_checks = defects
+  const title = knownText(values.get("title"))
+  const summary = [
+    profile.brand,
+    profile.category,
+    profile.series,
+    profile.color,
+    profile.material,
+    profile.condition_grade ? conditionLabels[profile.condition_grade] || profile.condition_grade : null,
+  ]
+    .filter((item): item is string => Boolean(item))
+    .join(" · ")
+  return { title, profile, summary }
+}
+
+async function recognizeProductImage(file: File) {
+  const formData = new FormData()
+  formData.append("images", file)
+  const response = await apiForm<RecognitionPayload>("/ai/product-recognition", formData)
+  if (response.code !== 0 || !response.data) {
+    throw new Error(response.message || "识别失败")
+  }
+  return { ...profileFromFields(response.data.fields, response.data.defects || null), error: response.data.error, mode: response.data.provider_mode }
+}
+
+function newBatchLine(file?: File): BatchLine {
+  const stem = file ? file.name.replace(/\.[^.]+$/, "").trim() : ""
+  return {
+    key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    productId: "",
+    productLabel: "",
+    title: stem,
+    quantity: "1",
+    unitCost: "0",
+    imageFile: file ?? null,
+    imagePreview: file ? URL.createObjectURL(file) : "",
+    recognizing: Boolean(file),
+    summary: "",
+    profile: null,
+  }
+}
+
+function releaseBatchLines(lines: BatchLine[]) {
+  for (const line of lines) {
+    if (line.imagePreview) URL.revokeObjectURL(line.imagePreview)
+  }
+}
+
+const emptyBatchHeader: BatchHeader = {
+  supplierId: "",
+  supplierLabel: "",
+  supplierContact: "",
+  currency: "CNY",
+  expectedAt: "",
+  remark: "",
+  status: "ordered",
+}
+
+const statusLabel: Record<string, string> = {
+  draft: "草稿",
+  ordered: "采购中",
+  received: "已入库",
+  cancelled: "已取消",
+}
+const statusStyles: Record<string, string> = {
+  draft: "border-muted bg-muted/40 text-muted-foreground",
+  ordered: "border-amber-200/80 bg-amber-50 text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200",
+  received: "border-emerald-200/80 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200",
+  cancelled: "border-red-200/80 bg-red-50 text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200",
+}
+
+function money(amount: string | number | null, currency: string) {
+  const value = Number(amount)
+  if (!Number.isFinite(value)) return "—"
+  return `${currency || "CNY"} ${value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+function day(value: string | null) {
+  return value?.slice(0, 10) || "—"
+}
+
+function textCell(value: string | null | undefined) {
+  const text = value?.trim()
+  if (!text) return <span className="text-muted-foreground">—</span>
+  return <span className="whitespace-nowrap">{text}</span>
+}
+
+function StatusBadge({ status }: { status: ProcurementStatus }) {
+  return (
+    <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium", statusStyles[status] ?? statusStyles.draft)}>
+      {statusLabel[status] ?? status}
+    </span>
+  )
+}
+
+export function ProcurementWorkspace() {
+  const permissions = usePermissions()
+  const canCreate = permissions.includes("procurement.create")
+  const canUpdate = permissions.includes("procurement.update")
+  const canReceive = permissions.includes("procurement.receive")
+  const canCancel = permissions.includes("procurement.cancel")
+
+  const [query, setQuery] = useState("")
+  const [status, setStatus] = useState("all")
+  const [page, setPage] = useState(1)
+  const [data, setData] = useState<ProcurementList | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState("")
+  const [actingId, setActingId] = useState<number | null>(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [editing, setEditing] = useState<ProcurementRow | null>(null)
+  const [editProductLoaded, setEditProductLoaded] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [form, setForm] = useState<FormState>({ ...emptyForm })
+  const [createImage, setCreateImage] = useState<File | null>(null)
+  const [createPreview, setCreatePreview] = useState("")
+  const [createTitle, setCreateTitle] = useState("")
+  const [productDraft, setProductDraft] = useState<ProductDraft>(emptyProductDraft())
+  const [createProfile, setCreateProfile] = useState<ProductProfile | null>(null)
+  const [createSummary, setCreateSummary] = useState("")
+  const [recognizingImage, setRecognizingImage] = useState(false)
+  const [batchOpen, setBatchOpen] = useState(false)
+  const [batchSaving, setBatchSaving] = useState(false)
+  const [batchHeader, setBatchHeader] = useState<BatchHeader>({ ...emptyBatchHeader })
+  const [batchLines, setBatchLines] = useState<BatchLine[]>([])
+  const productCache = useRef(new Map<string, ProductOption>())
+  const supplierCache = useRef(new Map<string, SupplierOption>())
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    const params = new URLSearchParams({ page: String(page), status })
+    if (query.trim()) params.set("q", query.trim())
+    try {
+      const result = await api<ProcurementList>(`/procurements?${params}`)
+      if (result.code !== 0) {
+        setError(result.message)
+        return
+      }
+      setData(result.data)
+      setError("")
+    } catch {
+      setError("无法加载采购单，请检查服务连接。")
+    } finally {
+      setLoading(false)
+    }
+  }, [page, query, status])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void load(), query ? 300 : 0)
+    return () => window.clearTimeout(timer)
+  }, [load, query])
+
+  useEffect(() => {
+    if (!data) return
+    const pages = Math.max(1, Math.ceil(data.total / (data.page_size || PAGE_SIZE)))
+    if (page > pages) setPage(pages)
+  }, [data, page])
+
+  const loadProductOptions = useCallback(async (search: string) => {
+    const params = new URLSearchParams()
+    if (search.trim()) params.set("q", search.trim())
+    try {
+      const result = await api<{ items: ProductOption[] }>(`/procurements/product-options?${params}`)
+      if (result.code !== 0) return []
+      return result.data.items.map((item) => {
+        productCache.current.set(String(item.id), item)
+        return {
+          value: String(item.id),
+          label: item.title,
+          hint: `${item.product_no}${Number(item.cost_price) > 0 ? ` · 成本 ${money(item.cost_price, item.currency)}` : ""}`,
+        } satisfies SearchableSelectOption
+      })
+    } catch {
+      return []
+    }
+  }, [])
+
+  const loadSupplierOptions = useCallback(async (search: string) => {
+    const params = new URLSearchParams()
+    if (search.trim()) params.set("q", search.trim())
+    try {
+      const result = await api<{ items: SupplierOption[] }>(`/suppliers/options?${params}`)
+      if (result.code !== 0) return []
+      return result.data.items.map((item) => {
+        supplierCache.current.set(String(item.id), item)
+        return {
+          value: String(item.id),
+          label: item.name,
+          hint: item.contact || item.phone || undefined,
+        } satisfies SearchableSelectOption
+      })
+    } catch {
+      return []
+    }
+  }, [])
+
+  function clearCreateImage() {
+    setCreatePreview((current) => {
+      if (current) URL.revokeObjectURL(current)
+      return ""
+    })
+    setCreateImage(null)
+  }
+
+  function resetForm() {
+    setEditing(null)
+    setEditProductLoaded(false)
+    setForm({ ...emptyForm })
+    setCreateTitle("")
+    setProductDraft(emptyProductDraft())
+    setCreateProfile(null)
+    setCreateSummary("")
+    setRecognizingImage(false)
+    clearCreateImage()
+  }
+
+  async function fillFromRecognition(file: File, apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void) {
+    try {
+      apply(await recognizeProductImage(file))
+    } catch (error) {
+      apply({
+        title: null,
+        profile: emptyProfile(),
+        summary: "",
+        error: error instanceof Error ? error.message : "识别失败，请手工填写",
+        mode: "error",
+      })
+    }
+  }
+
+  function setCreateProductImage(file: File | null, keepExisting = false) {
+    clearCreateImage()
+    if (!keepExisting) {
+      setCreateProfile(null)
+      setCreateSummary("")
+    }
+    if (!file) return
+    if (!file.type.startsWith("image/")) {
+      toast.error("请上传 JPG、PNG 或 WebP 图片")
+      return
+    }
+    setCreateImage(file)
+    setCreatePreview(URL.createObjectURL(file))
+    if (!keepExisting) setCreateTitle(file.name.replace(/\.[^.]+$/, "").trim())
+    setRecognizingImage(true)
+    void fillFromRecognition(file, (found) => {
+      setRecognizingImage(false)
+      if (found.mode === "model") {
+        if (found.title) setCreateTitle(found.title)
+        setCreateProfile(found.profile)
+        setProductDraft((current) => ({
+          ...current,
+          series: found.profile.series || current.series,
+          articleNo: found.profile.article_no || current.articleNo,
+          modelName: found.profile.model_name || current.modelName,
+          color: found.profile.color || current.color,
+          material: found.profile.material || current.material,
+          specification: visibleSpecification(found.profile) || current.specification,
+          conditionGrade: entryCondition(found.profile.condition_grade) || current.conditionGrade,
+          defects: found.profile.defects || current.defects,
+          description: found.profile.description || current.description,
+        }))
+        void Promise.all([
+          findCatalogId("/brands", found.profile.brand),
+          findCategoryId([found.profile.category, found.title, found.profile.style, found.profile.structure]),
+        ]).then(([brandId, categoryId]) => {
+          setProductDraft((current) => ({
+            ...current,
+            brandId: brandId || current.brandId,
+            categoryId: categoryId || current.categoryId,
+          }))
+        })
+        setCreateSummary(found.summary || "已识别基本信息，请核对商品资料后再保存")
+        return
+      }
+      setCreateSummary(found.error || "模型未启用，请手工填写商品名称")
+    })
+  }
+
+  function openCreate() {
+    resetForm()
+    setDialogOpen(true)
+  }
+
+  function openBatch() {
+    setBatchHeader({ ...emptyBatchHeader })
+    setBatchLines((current) => {
+      releaseBatchLines(current)
+      return []
+    })
+    setBatchOpen(true)
+  }
+
+  function addBatchImages(files: FileList | File[]) {
+    const images = Array.from(files).filter((file) => file.type.startsWith("image/"))
+    if (!images.length) {
+      toast.error("请上传 JPG、PNG 或 WebP 图片")
+      return
+    }
+    setBatchLines((current) => {
+      const room = 50 - current.length
+      if (room <= 0) {
+        toast.error("一次最多 50 件商品")
+        return current
+      }
+      const accepted = images.slice(0, room)
+      if (accepted.length < images.length) toast.error("超出 50 件的图片未加入")
+      const lines = accepted.map((file) => newBatchLine(file))
+      for (const line of lines) {
+        if (!line.imageFile) continue
+        void fillFromRecognition(line.imageFile, (found) => {
+          setBatchLines((latest) => latest.map((item) => {
+            if (item.key !== line.key) return item
+            if (found.mode === "model") {
+              return {
+                ...item,
+                recognizing: false,
+                title: found.title || item.title,
+                profile: found.profile,
+                summary: found.summary || "已识别基本信息",
+              }
+            }
+            return { ...item, recognizing: false, summary: found.error || "请手工填写名称" }
+          }))
+        })
+      }
+      return [...current, ...lines]
+    })
+  }
+
+  function updateBatchLine(key: string, patch: Partial<BatchLine>) {
+    setBatchLines((current) => current.map((line) => (line.key === key ? { ...line, ...patch } : line)))
+  }
+
+  function handleBatchProductChange(key: string, value: string) {
+    const option = productCache.current.get(value)
+    updateBatchLine(key, {
+      productId: value,
+      productLabel: option?.title ?? "",
+      unitCost: option && Number(option.cost_price) > 0 ? option.cost_price : "0",
+    })
+    if (option?.currency) {
+      setBatchHeader((current) => ({ ...current, currency: option.currency }))
+    }
+  }
+
+  async function submitBatch(event: React.FormEvent) {
+    event.preventDefault()
+    if (!batchHeader.supplierLabel.trim()) {
+      toast.error("请选择供应商")
+      return
+    }
+    const filled = batchLines.filter((line) => line.productId || line.imageFile)
+    if (filled.length === 0) {
+      toast.error("请上传商品图，或添加已有商品")
+      return
+    }
+    const seen = new Set<string>()
+    for (const line of filled) {
+      if (line.productId) {
+        if (seen.has(line.productId)) {
+          toast.error(`商品「${line.productLabel || line.productId}」重复，请合并数量`)
+          return
+        }
+        seen.add(line.productId)
+      } else if (!line.title.trim()) {
+        toast.error("请为每张商品图填写名称")
+        return
+      }
+      const quantity = Number(line.quantity)
+      if (!Number.isInteger(quantity) || quantity < 1) {
+        toast.error("采购数量必须为正整数")
+        return
+      }
+      const unitCost = Number(line.unitCost)
+      if (!Number.isFinite(unitCost) || unitCost < 0) {
+        toast.error("采购单价必须为非负数字")
+        return
+      }
+    }
+    setBatchSaving(true)
+    const header = {
+      supplier_id: batchHeader.supplierId ? Number(batchHeader.supplierId) : null,
+      supplier_name: batchHeader.supplierLabel.trim(),
+      supplier_contact: batchHeader.supplierContact.trim() || null,
+      currency: batchHeader.currency,
+      expected_at: batchHeader.expectedAt || null,
+      remark: batchHeader.remark.trim() || null,
+      status: batchHeader.status,
+    }
+    let imageIndex = 0
+    const items = filled.map((line) => {
+      const item: Record<string, string | number | null | ProductProfile> = {
+        quantity: Number(line.quantity),
+        unit_cost: line.unitCost,
+      }
+      if (line.productId) item.product_id = Number(line.productId)
+      else {
+        item.title = line.title.trim()
+        if (line.profile) item.profile = line.profile
+      }
+      if (line.imageFile) {
+        item.image_index = imageIndex
+        imageIndex += 1
+      }
+      return item
+    })
+    const hasImage = filled.some((row) => row.imageFile)
+    try {
+      const result = hasImage
+        ? await (async () => {
+            const formData = new FormData()
+            formData.append("payload", JSON.stringify({ ...header, items }))
+            for (const row of filled) {
+              if (row.imageFile) formData.append("images", row.imageFile)
+            }
+            return apiForm<{ created: number }>("/procurements/batch", formData)
+          })()
+        : await api<{ created: number }>("/procurements/batch", {
+            method: "POST",
+            body: JSON.stringify({ ...header, items }),
+          })
+      if (result.code !== 0) {
+        toast.error(result.message || "批量登记失败")
+        return
+      }
+      toast.success(`已登记 ${result.data.created} 张采购单`)
+      setBatchOpen(false)
+      if (page === 1) await load()
+      else setPage(1)
+    } catch {
+      toast.error("批量登记失败，请检查网络连接")
+    } finally {
+      setBatchSaving(false)
+    }
+  }
+
+  async function openEdit(row: ProcurementRow) {
+    const result = await api<ProductDetail>(`/products/${row.product_id}`)
+    setEditing(row)
+    setEditProductLoaded(result.code === 0 && Boolean(result.data))
+    setForm({
+      productId: String(row.product_id),
+      productLabel: row.product_title,
+      supplierId: row.supplier_id ? String(row.supplier_id) : "",
+      supplierLabel: row.supplier_name,
+      supplierContact: row.supplier_contact ?? "",
+      quantity: String(row.quantity),
+      unitCost: row.unit_cost,
+      currency: row.currency,
+      expectedAt: row.expected_at?.slice(0, 10) ?? "",
+      remark: row.remark ?? "",
+      status: row.status === "draft" ? "draft" : "ordered",
+    })
+    setCreateTitle(row.product_title)
+    setCreateImage(null)
+    setCreatePreview("")
+    setCreateProfile(null)
+    setCreateSummary("")
+    const product = result.code === 0 ? result.data : null
+    const grade = product?.condition_grade || ""
+    setProductDraft(product ? {
+      categoryId: product.category_id ? String(product.category_id) : "",
+      brandId: product.brand_id ? String(product.brand_id) : "",
+      series: product.series || "",
+      articleNo: product.article_no || "",
+      modelName: product.model_name || "",
+      color: product.color || "",
+      material: product.material || "",
+      specification: product.specification || "",
+      conditionGrade: entryCondition(grade) || ((CONDITION_OPTIONS as readonly string[]).includes(grade) ? grade : ""),
+      defects: typeof product.defects === "string" ? product.defects : "",
+      description: typeof product.description === "string" ? product.description : "",
+      salePrice: product.sale_price || "",
+    } : emptyProductDraft())
+    if (!product) toast.error(result.message || "商品资料没有加载出来，本次只保存采购信息")
+    setDialogOpen(true)
+  }
+
+  function handleSupplierChange(value: string) {
+    const option = supplierCache.current.get(value)
+    setForm((current) => ({
+      ...current,
+      supplierId: value,
+      supplierLabel: option?.name ?? (value ? current.supplierLabel : ""),
+      supplierContact: option ? (option.contact || "") : value ? current.supplierContact : "",
+    }))
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault()
+    if (!editing && !createImage) {
+      toast.error("请上传商品图片")
+      return
+    }
+    if (!createTitle.trim()) {
+      toast.error("请填写商品名称")
+      return
+    }
+    if (!form.supplierLabel.trim()) {
+      toast.error("请选择供应商")
+      return
+    }
+    const quantity = Number(form.quantity)
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      toast.error("采购数量必须为正整数")
+      return
+    }
+    const unitCost = Number(form.unitCost)
+    if (!Number.isFinite(unitCost) || unitCost < 0) {
+      toast.error("成本价必须为非负数字")
+      return
+    }
+    if (productDraft.salePrice.trim() !== "" && (!Number.isFinite(Number(productDraft.salePrice)) || Number(productDraft.salePrice) < 0)) {
+      toast.error("参考售价必须为非负数字")
+      return
+    }
+    setSaving(true)
+    const profile = editing && !editProductLoaded ? null : {
+      ...createProfile,
+      brand_id: productDraft.brandId ? Number(productDraft.brandId) : null,
+      category_id: productDraft.categoryId ? Number(productDraft.categoryId) : null,
+      brand: productDraft.brandId ? null : createProfile?.brand ?? null,
+      category: productDraft.categoryId ? null : createProfile?.category ?? null,
+      series: productDraft.series.trim() || null,
+      article_no: productDraft.articleNo.trim() || null,
+      model_name: productDraft.modelName.trim() || null,
+      color: productDraft.color.trim() || null,
+      material: productDraft.material.trim() || null,
+      specification: productDraft.specification.trim() || null,
+      condition_grade: productDraft.conditionGrade || null,
+      defects: productDraft.defects.trim() || null,
+      description: productDraft.description.trim() || null,
+      sale_price: productDraft.salePrice.trim() || null,
+      recognized: Boolean(createProfile),
+    }
+    const body = {
+      product_id: editing && form.productId ? Number(form.productId) : null,
+      title: createTitle.trim() || null,
+      profile,
+      supplier_id: form.supplierId ? Number(form.supplierId) : null,
+      supplier_name: form.supplierLabel.trim(),
+      supplier_contact: form.supplierContact.trim() || null,
+      quantity,
+      unit_cost: form.unitCost,
+      currency: form.currency,
+      expected_at: form.expectedAt || null,
+      remark: form.remark.trim() || null,
+      status: form.status,
+    }
+    try {
+      const result = editing
+        ? createImage
+          ? await (async () => {
+              const formData = new FormData()
+              formData.append("payload", JSON.stringify(body))
+              formData.append("image", createImage)
+              return apiForm<ProcurementRow>(`/procurements/${editing.id}`, formData, { method: "PUT" })
+            })()
+          : await api<ProcurementRow>(`/procurements/${editing.id}`, { method: "PUT", body: JSON.stringify(body) })
+        : createImage
+          ? await (async () => {
+              const formData = new FormData()
+              formData.append("payload", JSON.stringify(body))
+              formData.append("image", createImage)
+              return apiForm<ProcurementRow>("/procurements", formData)
+            })()
+          : await api<ProcurementRow>("/procurements", { method: "POST", body: JSON.stringify(body) })
+      if (result.code !== 0) {
+        toast.error(result.message || "保存失败")
+        return
+      }
+      toast.success(editing ? "采购单已更新" : "采购单已登记")
+      setDialogOpen(false)
+      resetForm()
+      if (!editing) {
+        if (page === 1) await load()
+        else setPage(1)
+      } else {
+        await load()
+      }
+    } catch {
+      toast.error("保存失败，请检查网络连接")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleConfirmOrder(row: ProcurementRow) {
+    if (!window.confirm(`确认「${row.procurement_no}」已下单？确认后可执行到货入库。`)) return
+    setActingId(row.id)
+    try {
+      const result = await api<ProcurementRow>(`/procurements/${row.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ status: "ordered" }),
+      })
+      if (result.code !== 0) {
+        toast.error(result.message || "操作失败")
+        return
+      }
+      toast.success("采购单已确认下单")
+      await load()
+    } catch {
+      toast.error("操作失败，请检查网络连接")
+    } finally {
+      setActingId(null)
+    }
+  }
+
+  async function handleReceive(row: ProcurementRow) {
+    if (!window.confirm(`确认「${row.procurement_no}」到货入库？将入库 ${row.quantity} 件到${row.warehouse_name || "默认仓"}，并写入库存流水。`)) return
+    setActingId(row.id)
+    try {
+      const result = await api<ProcurementRow & { inventory_on_hand: number }>(`/procurements/${row.id}/receive`, { method: "POST" })
+      if (result.code !== 0) {
+        toast.error(result.message || "入库失败")
+        return
+      }
+      toast.success(`已入库，当前库存 ${result.data.inventory_on_hand}`)
+      await load()
+    } catch {
+      toast.error("入库失败，请检查网络连接")
+    } finally {
+      setActingId(null)
+    }
+  }
+
+  async function handleDelete(row: ProcurementRow) {
+    if (!window.confirm(`确定删除已取消的采购单「${row.procurement_no}」？删除后不可恢复。`)) return
+    setActingId(row.id)
+    try {
+      const result = await api<{ id: number }>(`/procurements/${row.id}`, { method: "DELETE" })
+      if (result.code !== 0) {
+        toast.error(result.message || "删除失败")
+        return
+      }
+      toast.success("采购单已删除")
+      if ((data?.items.length ?? 0) <= 1 && page > 1) setPage(page - 1)
+      else await load()
+    } catch {
+      toast.error("删除失败，请检查网络连接")
+    } finally {
+      setActingId(null)
+    }
+  }
+
+  async function handleCancel(row: ProcurementRow) {
+    if (!window.confirm(`确定取消采购单「${row.procurement_no}」？取消后不能入库。`)) return
+    setActingId(row.id)
+    try {
+      const result = await api<ProcurementRow>(`/procurements/${row.id}/cancel`, { method: "POST" })
+      if (result.code !== 0) {
+        toast.error(result.message || "取消失败")
+        return
+      }
+      toast.success("采购单已取消")
+      await load()
+    } catch {
+      toast.error("取消失败，请检查网络连接")
+    } finally {
+      setActingId(null)
+    }
+  }
+
+  const summary = data?.summary
+  const statCards = [
+    { label: "采购单总数", value: summary ? String(summary.total) : "—" },
+    { label: "采购中", value: summary ? String(summary.ordered) : "—" },
+    { label: "已入库", value: summary ? String(summary.received) : "—" },
+    { label: "已入库金额（CNY）", value: summary ? money(summary.received_amount, "CNY") : "—" },
+  ]
+  const previewTotal = Number(form.quantity || 0) * Number(form.unitCost || 0)
+  const totalVisible = Number.isFinite(previewTotal) && previewTotal >= 0
+  const listPageSize = data?.page_size ?? PAGE_SIZE
+  const listTotal = data?.total ?? 0
+  const listTotalPages = listTotal > 0 ? Math.max(1, Math.ceil(listTotal / listPageSize)) : 1
+
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {statCards.map((metric) => (
+          <div key={metric.label} className="rounded-lg border bg-card p-4">
+            <p className="text-xs text-muted-foreground">{metric.label}</p>
+            <p className="mt-3 text-2xl font-semibold tabular-nums">{metric.value}</p>
+          </div>
+        ))}
+      </div>
+
+      <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b p-5">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight">采购管理</h1>
+            <p className="mt-1 text-sm text-muted-foreground">新建商品从这里开始：上传商品图登记采购，跟踪到货并入库，入库后写库存流水与商品成本。</p>
+          </div>
+          {canCreate ? (
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="outline" className="gap-2" onClick={openBatch}>
+                <Plus className="size-4" />
+                批量采购
+              </Button>
+              <Button type="button" className="gap-2" onClick={openCreate}>
+                <Plus className="size-4" />
+                新建采购单
+              </Button>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 border-b p-4">
+          <div className="relative min-w-48 flex-1 sm:max-w-sm">
+            <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+            <input
+              aria-label="搜索采购单"
+              value={query}
+              onChange={(event) => { setQuery(event.target.value); setPage(1) }}
+              placeholder="搜索采购单号、商品或供应商..."
+              className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </div>
+          <select
+            aria-label="采购单状态"
+            value={status}
+            onChange={(event) => { setStatus(event.target.value); setPage(1) }}
+            className="h-9 rounded-md border bg-background px-3 text-sm"
+          >
+            <option value="all">全部状态</option>
+            <option value="draft">草稿</option>
+            <option value="ordered">采购中</option>
+            <option value="received">已入库</option>
+            <option value="cancelled">已取消</option>
+          </select>
+        </div>
+
+        {error ? (
+          <p className="p-8 text-center text-sm text-destructive">{error}</p>
+        ) : loading ? (
+          <p className="flex items-center justify-center gap-2 p-12 text-sm text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" />
+            正在加载…
+          </p>
+        ) : (
+          <>
+            <div className="overflow-x-auto [scrollbar-width:none] hover:[scrollbar-width:thin] [&::-webkit-scrollbar]:h-0 hover:[&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border">
+              <table className="w-max min-w-full whitespace-nowrap text-left text-sm">
+                <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
+                  <tr>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">采购单</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">商品</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">商品分类</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">品牌</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">颜色</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">材质</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">成色</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">供应商</th>
+                    <th className="px-5 py-3 text-right font-medium whitespace-nowrap">售价</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">系列</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">规格</th>
+                    <th className="px-5 py-3 text-right font-medium whitespace-nowrap">数量</th>
+                    <th className="px-5 py-3 text-right font-medium whitespace-nowrap">采购金额</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">状态</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">预计到货</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">入库时间</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {data?.items.map((row) => {
+                    const busy = actingId === row.id
+                    const editable = canUpdate && (row.status === "draft" || row.status === "ordered")
+                    const confirmable = canUpdate && row.status === "draft"
+                    const receivable = canReceive && row.status === "ordered"
+                    const cancellable = canCancel && (row.status === "draft" || row.status === "ordered")
+                    const deletable = canCancel && row.status === "cancelled"
+                    return (
+                      <tr key={row.id} className="hover:bg-muted/20">
+                        <td className="px-5 py-3">
+                          <span className="block font-mono text-xs font-medium">{row.procurement_no}</span>
+                          <span className="mt-1 block text-xs text-muted-foreground">{day(row.created_at)}</span>
+                        </td>
+                        <td className="px-5 py-3">
+                          <div className="flex items-center gap-3">
+                            <ProductThumbnail id={row.product_id} hasImage={Boolean(row.has_image)} className="size-14" />
+                            <div>
+                          <Link href={`/products/${row.product_id}`} className="whitespace-nowrap font-medium hover:text-primary hover:underline">
+                            {row.product_title}
+                          </Link>
+                          <span className="mt-1 block whitespace-nowrap text-xs text-muted-foreground">
+                            {row.product_no}
+                            {row.sku_code ? ` · ${row.sku_code}` : ""}
+                          </span>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-5 py-3">{textCell(row.category_name)}</td>
+                        <td className="px-5 py-3">{textCell(row.brand_name)}</td>
+                        <td className="px-5 py-3">{textCell(row.color)}</td>
+                        <td className="px-5 py-3">{textCell(row.material)}</td>
+                        <td className="px-5 py-3">{textCell(row.condition_grade)}</td>
+                        <td className="px-5 py-3">
+                          <span className="block">{row.supplier_name}</span>
+                          {row.supplier_contact ? <span className="mt-1 block text-xs text-muted-foreground">{row.supplier_contact}</span> : null}
+                        </td>
+                        <td className="px-5 py-3 text-right tabular-nums">{row.sale_price ? money(row.sale_price, row.currency) : "—"}</td>
+                        <td className="px-5 py-3">{textCell(row.series)}</td>
+                        <td className="px-5 py-3">{textCell(row.specification)}</td>
+                        <td className="px-5 py-3 text-right tabular-nums">×{row.quantity}</td>
+                        <td className="px-5 py-3 text-right">
+                          <span className="block font-medium tabular-nums">{money(row.total_cost, row.currency)}</span>
+                          <span className="mt-1 block text-xs text-muted-foreground">单价 {money(row.unit_cost, row.currency)}</span>
+                        </td>
+                        <td className="px-5 py-3"><StatusBadge status={row.status} /></td>
+                        <td className="px-5 py-3 text-muted-foreground">{day(row.expected_at)}</td>
+                        <td className="px-5 py-3 text-muted-foreground">{day(row.received_at)}</td>
+                        <td className="px-5 py-3">
+                          {editable || confirmable || receivable || cancellable || deletable ? (
+                            <div className="flex flex-nowrap gap-2">
+                              {editable ? (
+                                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => openEdit(row)}>编辑</Button>
+                              ) : null}
+                              {confirmable ? (
+                                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => handleConfirmOrder(row)}>确认下单</Button>
+                              ) : null}
+                              {receivable ? (
+                                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => handleReceive(row)}>入库</Button>
+                              ) : null}
+                              {cancellable ? (
+                                <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => handleCancel(row)}>取消</Button>
+                              ) : null}
+                              {deletable ? (
+                                <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => handleDelete(row)}>删除</Button>
+                              ) : null}
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {!data?.items.length ? (
+              <div className="flex min-h-48 flex-col items-center justify-center text-center">
+                {canCreate ? <PackageSearch className="size-6 text-muted-foreground" /> : <PackageCheck className="size-6 text-muted-foreground" />}
+                <p className="mt-3 text-sm text-muted-foreground">暂无匹配采购单</p>
+                {canCreate ? (
+                  <Button type="button" variant="outline" size="sm" className="mt-4" onClick={openCreate}>新建采购单</Button>
+                ) : null}
+              </div>
+            ) : null}
+            {listTotal > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t bg-card px-5 py-3 text-sm">
+                <span className="text-muted-foreground">
+                  共 {listTotal} 张 · 第 {page} / {listTotalPages} 页（每页 {listPageSize} 张）
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={page <= 1 || loading}
+                    onClick={() => setPage(page - 1)}
+                    className="rounded border px-3 py-1 disabled:opacity-40"
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={page >= listTotalPages || loading}
+                    onClick={() => setPage(page + 1)}
+                    className="rounded border px-3 py-1 disabled:opacity-40"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
+      </section>
+
+      <Dialog open={dialogOpen} onOpenChange={(open) => { setDialogOpen(open); if (!open) resetForm() }}>
+        <DialogContent className="max-w-3xl gap-0 p-0">
+          <DialogHeader className="border-b p-5 pr-10 pb-4">
+            <DialogTitle>{editing ? "编辑采购单" : "新建采购单"}</DialogTitle>
+            <DialogDescription>
+              按商品资料登记采购。上传图片后会填入可识别的字段。修改成本价会同步重算采购总额。
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+            <div className="space-y-2">
+                <Label>商品图片</Label>
+                <div className="flex items-center gap-3">
+                  <label className="flex size-20 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40">
+                    {createPreview ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={createPreview} alt="" className="size-full object-cover" />
+                    ) : editing?.has_image ? (
+                      <ProductThumbnail id={editing.product_id} hasImage className="size-full" />
+                    ) : (
+                      <ImagePlus className="size-5 text-muted-foreground" />
+                    )}
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      className="sr-only"
+                      onChange={(event) => {
+                        setCreateProductImage(event.target.files?.[0] ?? null, Boolean(editing))
+                        event.target.value = ""
+                      }}
+                    />
+                  </label>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    {recognizingImage ? (
+                      <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />正在识别商品信息</p>
+                    ) : createSummary ? (
+                      <p className="text-xs text-muted-foreground">{createSummary}</p>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">上传一张图片作为商品主图。识别到的名称、品牌、分类和外观会填入下方资料。</p>
+                    )}
+                    {createImage ? (
+                      <button type="button" className="text-xs text-muted-foreground underline" onClick={() => { clearCreateImage(); if (!editing) { setCreateTitle(""); setCreateProfile(null); setCreateSummary("") } }}>
+                        移除图片
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            <div className="space-y-4">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-2 sm:col-span-2">
+                    <Label htmlFor="procurement-title">商品名称</Label>
+                    <Input id="procurement-title" value={createTitle} onChange={(event) => setCreateTitle(event.target.value)} placeholder="品牌 + 系列 + 关键规格" maxLength={255} />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-category">商品分类</Label>
+                    <CategorySearchSelect id="procurement-category" value={productDraft.categoryId} onValueChange={(value) => setProductDraft((current) => ({ ...current, categoryId: value }))} />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-brand">品牌</Label>
+                    <BrandSearchSelect id="procurement-brand" value={productDraft.brandId} onValueChange={(value) => setProductDraft((current) => ({ ...current, brandId: value }))} />
+                    {createProfile && !productDraft.brandId ? (
+                      <p className="text-xs text-muted-foreground">
+                        {createProfile.brand
+                          ? `识别到品牌「${createProfile.brand}」，商品字典里没有同名项，可手工选择。`
+                          : createProfile.brand_features
+                            ? `图片未见品牌标识。可见特征：${createProfile.brand_features}`
+                            : "图片未见品牌标识，未填写品牌。"}
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-series">系列</Label>
+                    <Input id="procurement-series" value={productDraft.series} onChange={(event) => setProductDraft((current) => ({ ...current, series: event.target.value }))} placeholder="例如：Neverfull" />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-article">货号</Label>
+                    <Input id="procurement-article" value={productDraft.articleNo} onChange={(event) => setProductDraft((current) => ({ ...current, articleNo: event.target.value }))} placeholder="吊牌或包身可见编号" />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-model">型号</Label>
+                    <Input id="procurement-model" value={productDraft.modelName} onChange={(event) => setProductDraft((current) => ({ ...current, modelName: event.target.value }))} placeholder="例如：M41177" />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-color">颜色</Label>
+                    <Input id="procurement-color" value={productDraft.color} onChange={(event) => setProductDraft((current) => ({ ...current, color: event.target.value }))} placeholder="例如：老花 / 黑色" />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-material">材质</Label>
+                    <Input id="procurement-material" value={productDraft.material} onChange={(event) => setProductDraft((current) => ({ ...current, material: event.target.value }))} placeholder="例如：涂层帆布" />
+                  </div>
+                  <div className="space-y-2 sm:col-span-2">
+                    <Label htmlFor="procurement-spec">规格</Label>
+                    <Input id="procurement-spec" value={productDraft.specification} onChange={(event) => setProductDraft((current) => ({ ...current, specification: event.target.value }))} placeholder="尺寸、容量等可见规格" />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="procurement-condition">成色等级</Label>
+                    <select id="procurement-condition" value={productDraft.conditionGrade} onChange={(event) => setProductDraft((current) => ({ ...current, conditionGrade: event.target.value }))} className={ENTRY_FIELD_CLASS}>
+                      <option value="">选择成色</option>
+                      {CONDITION_OPTIONS.map((grade) => <option key={grade} value={grade}>{grade}</option>)}
+                    </select>
+                  </div>
+                  <div className="space-y-2 sm:col-span-2">
+                    <Label htmlFor="procurement-defects">瑕疵说明</Label>
+                    <textarea id="procurement-defects" value={productDraft.defects} onChange={(event) => setProductDraft((current) => ({ ...current, defects: event.target.value }))} placeholder="写明位置与程度，例如：内袋边缘轻微磨损" className={ENTRY_TEXTAREA_CLASS} />
+                  </div>
+                  <div className="space-y-2 sm:col-span-2">
+                    <Label htmlFor="procurement-description">商品描述</Label>
+                    <textarea id="procurement-description" value={productDraft.description} onChange={(event) => setProductDraft((current) => ({ ...current, description: event.target.value }))} placeholder="补充配件、购入渠道、使用场景等说明" className={ENTRY_TEXTAREA_CLASS} />
+                  </div>
+                </div>
+              </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label>供应商</Label>
+                  <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>
+                </div>
+                <SearchableSelect
+                  value={form.supplierId}
+                  onValueChange={handleSupplierChange}
+                  placeholder="搜索并选择供应商"
+                  searchPlaceholder="输入供应商名称或联系人…"
+                  loadOptions={loadSupplierOptions}
+                  selectedLabel={form.supplierLabel || undefined}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="procurement-contact">联系人（可选）</Label>
+                <Input id="procurement-contact" value={form.supplierContact} onChange={(event) => setForm((current) => ({ ...current, supplierContact: event.target.value }))} placeholder="姓名或电话" />
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="procurement-quantity">采购数量</Label>
+                <Input id="procurement-quantity" type="number" min={1} step={1} value={form.quantity} onChange={(event) => setForm((current) => ({ ...current, quantity: event.target.value }))} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="procurement-cost">成本价</Label>
+                <Input id="procurement-cost" type="number" min={0} step="0.01" value={form.unitCost} onChange={(event) => setForm((current) => ({ ...current, unitCost: event.target.value }))} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="procurement-sale">参考售价</Label>
+                <Input id="procurement-sale" type="number" min={0} step="0.01" value={productDraft.salePrice} onChange={(event) => setProductDraft((current) => ({ ...current, salePrice: event.target.value }))} placeholder="0.00" />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="procurement-currency">币种</Label>
+                <select
+                  id="procurement-currency"
+                  value={form.currency}
+                  onChange={(event) => setForm((current) => ({ ...current, currency: event.target.value }))}
+                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                >
+                  {["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => <option key={code} value={code}>{code}</option>)}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="procurement-expected">预计到货</Label>
+                <Input id="procurement-expected" type="date" value={form.expectedAt} onChange={(event) => setForm((current) => ({ ...current, expectedAt: event.target.value }))} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="procurement-status">状态</Label>
+                <select
+                  id="procurement-status"
+                  value={form.status}
+                  onChange={(event) => setForm((current) => ({ ...current, status: event.target.value as EditableStatus }))}
+                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                >
+                  <option value="ordered">采购中</option>
+                  <option value="draft">草稿</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="procurement-remark">备注（可选）</Label>
+              <textarea
+                id="procurement-remark"
+                value={form.remark}
+                onChange={(event) => setForm((current) => ({ ...current, remark: event.target.value }))}
+                placeholder="到货要求、发票或付款说明..."
+                className="min-h-24 w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            </div>
+
+            <div className="rounded-lg border bg-muted/25 px-4 py-3 text-sm">
+              <span className="text-muted-foreground">采购合计</span>
+              <span className="ml-2 font-semibold tabular-nums">{totalVisible ? money(previewTotal, form.currency) : "—"}</span>
+            </div>
+
+            <div className="mt-auto flex gap-2 border-t pt-4">
+              <Button type="button" variant="outline" className="flex-1" onClick={() => setDialogOpen(false)} disabled={saving}>取消</Button>
+              <Button type="submit" className="flex-1" disabled={saving}>
+                {saving ? <Loader2 className="size-4 animate-spin" /> : editing ? "保存修改" : "登记采购"}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={batchOpen} onOpenChange={setBatchOpen}>
+        <DialogContent className="max-w-3xl gap-0 p-0">
+          <DialogHeader className="border-b p-5 pr-10 pb-4">
+            <DialogTitle>批量采购</DialogTitle>
+            <DialogDescription>
+              一次上传多张商品图，一张图对应一件商品。未选择已有商品时，会按图片新建草稿商品并设为主图。
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={submitBatch} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label>供应商</Label>
+                  <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>
+                </div>
+                <SearchableSelect
+                  value={batchHeader.supplierId}
+                  onValueChange={(value) => {
+                    const option = supplierCache.current.get(value)
+                    setBatchHeader((current) => ({
+                      ...current,
+                      supplierId: value,
+                      supplierLabel: option?.name ?? (value ? current.supplierLabel : ""),
+                      supplierContact: option ? (option.contact || "") : value ? current.supplierContact : "",
+                    }))
+                  }}
+                  placeholder="搜索并选择供应商"
+                  searchPlaceholder="输入供应商名称或联系人…"
+                  loadOptions={loadSupplierOptions}
+                  selectedLabel={batchHeader.supplierLabel || undefined}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="batch-contact">联系人（可选）</Label>
+                <Input
+                  id="batch-contact"
+                  value={batchHeader.supplierContact}
+                  onChange={(event) => setBatchHeader((current) => ({ ...current, supplierContact: event.target.value }))}
+                  placeholder="姓名或电话"
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="space-y-2">
+                <Label htmlFor="batch-expected">预计到货</Label>
+                <Input id="batch-expected" type="date" value={batchHeader.expectedAt} onChange={(event) => setBatchHeader((current) => ({ ...current, expectedAt: event.target.value }))} />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="batch-status">状态</Label>
+                <select
+                  id="batch-status"
+                  value={batchHeader.status}
+                  onChange={(event) => setBatchHeader((current) => ({ ...current, status: event.target.value as EditableStatus }))}
+                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                >
+                  <option value="ordered">采购中</option>
+                  <option value="draft">草稿</option>
+                </select>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="batch-currency">币种</Label>
+                <select
+                  id="batch-currency"
+                  value={batchHeader.currency}
+                  onChange={(event) => setBatchHeader((current) => ({ ...current, currency: event.target.value }))}
+                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                >
+                  {["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => <option key={code} value={code}>{code}</option>)}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label>采购明细</Label>
+                <div className="flex gap-2">
+                  <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={batchLines.length >= 50} render={<label />}>
+                    <ImagePlus className="size-3.5" />
+                    上传商品图
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      className="sr-only"
+                      onChange={(event) => {
+                        if (event.target.files) addBatchImages(event.target.files)
+                        event.target.value = ""
+                      }}
+                    />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={batchLines.length >= 50}
+                    onClick={() => setBatchLines((current) => [...current, newBatchLine()])}
+                  >
+                    添加已有商品
+                  </Button>
+                </div>
+              </div>
+              {batchLines.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => document.getElementById("batch-image-input")?.click()}
+                  className="flex min-h-28 w-full flex-col items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground hover:bg-muted/30"
+                >
+                  <ImagePlus className="mb-2 size-5" />
+                  上传多张商品图，一张图对应一件商品
+                </button>
+              ) : null}
+              <input
+                id="batch-image-input"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                multiple
+                className="sr-only"
+                onChange={(event) => {
+                  if (event.target.files) addBatchImages(event.target.files)
+                  event.target.value = ""
+                }}
+              />
+              <div className="space-y-2">
+                {batchLines.map((line, index) => (
+                  <div key={line.key} className="grid gap-2 rounded-lg border p-3 sm:grid-cols-[72px_minmax(0,1fr)_88px_120px_36px] sm:items-end">
+                    <div className="flex size-[72px] items-center justify-center overflow-hidden rounded-md border bg-muted/30">
+                      {line.imagePreview ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={line.imagePreview} alt="" className="size-full object-cover" />
+                      ) : (
+                        <ImagePlus className="size-4 text-muted-foreground" />
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <span className="text-xs text-muted-foreground">商品 {index + 1}</span>
+                      {line.imageFile && !line.productId ? (
+                        <>
+                          <Input
+                            aria-label={`商品 ${index + 1} 名称`}
+                            value={line.title}
+                            onChange={(event) => updateBatchLine(line.key, { title: event.target.value })}
+                            placeholder="商品名称"
+                          />
+                          {line.recognizing ? (
+                            <p className="flex items-center gap-1 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />正在识别</p>
+                          ) : line.summary ? (
+                            <p className="truncate text-xs text-muted-foreground">{line.summary}</p>
+                          ) : null}
+                        </>
+                      ) : (
+                        <SearchableSelect
+                          value={line.productId}
+                          onValueChange={(value) => handleBatchProductChange(line.key, value)}
+                          placeholder="搜索已有商品"
+                          searchPlaceholder="输入商品名称或编号…"
+                          loadOptions={loadProductOptions}
+                          selectedLabel={line.productLabel || undefined}
+                        />
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`batch-qty-${line.key}`}>数量</Label>
+                      <Input
+                        id={`batch-qty-${line.key}`}
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={line.quantity}
+                        onChange={(event) => updateBatchLine(line.key, { quantity: event.target.value })}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`batch-cost-${line.key}`}>单价</Label>
+                      <Input
+                        id={`batch-cost-${line.key}`}
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={line.unitCost}
+                        onChange={(event) => updateBatchLine(line.key, { unitCost: event.target.value })}
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="text-muted-foreground"
+                      aria-label={`移除第 ${index + 1} 行`}
+                      onClick={() => setBatchLines((current) => {
+                        const target = current.find((item) => item.key === line.key)
+                        if (target?.imagePreview) URL.revokeObjectURL(target.imagePreview)
+                        return current.filter((item) => item.key !== line.key)
+                      })}
+                    >
+                      <Trash2 className="size-4" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="batch-remark">备注（可选）</Label>
+              <textarea
+                id="batch-remark"
+                value={batchHeader.remark}
+                onChange={(event) => setBatchHeader((current) => ({ ...current, remark: event.target.value }))}
+                placeholder="到货要求、发票或付款说明..."
+                className="min-h-20 w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            </div>
+
+            <div className="rounded-lg border bg-muted/25 px-4 py-3 text-sm">
+              <span className="text-muted-foreground">采购合计</span>
+              <span className="ml-2 font-semibold tabular-nums">
+                {money(
+                  batchLines.reduce((sum, line) => {
+                    const quantity = Number(line.quantity)
+                    const unitCost = Number(line.unitCost)
+                    if ((!line.productId && !line.imageFile) || !Number.isFinite(quantity) || !Number.isFinite(unitCost)) return sum
+                    return sum + quantity * unitCost
+                  }, 0),
+                  batchHeader.currency,
+                )}
+              </span>
+              <span className="ml-3 text-muted-foreground">
+                {batchLines.filter((line) => line.productId || line.imageFile).length} 件商品
+              </span>
+            </div>
+
+            <div className="mt-auto flex gap-2 border-t pt-4">
+              <Button type="button" variant="outline" className="flex-1" onClick={() => setBatchOpen(false)} disabled={batchSaving}>取消</Button>
+              <Button type="submit" className="flex-1" disabled={batchSaving}>
+                {batchSaving ? <Loader2 className="size-4 animate-spin" /> : "登记批量采购"}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+}

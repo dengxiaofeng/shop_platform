@@ -59,6 +59,12 @@ def register_blueprints(app: Flask) -> None:
     from app.api.system import register_system_routes
 
     register_system_routes(bp)
+    from app.api.procurement import register_procurement_routes
+
+    register_procurement_routes(bp)
+    from app.api.suppliers import register_supplier_routes
+
+    register_supplier_routes(bp)
     _register_stubs(bp)
     _register_webhooks(bp)
     app.register_blueprint(bp, url_prefix="/api/v1")
@@ -355,16 +361,19 @@ def _register_catalog(bp: Blueprint) -> None:
             if status == "available":
                 conditions.append(confirmed_status)
         if query:
-            conditions.append(or_(Product.product_no.like(f"%{query}%"), Product.title.like(f"%{query}%")))
+            like = f"%{query}%"
+            sku_ids = select(ProductSku.product_id).where(ProductSku.sku_code.like(like))
+            conditions.append(or_(Product.product_no.like(like), Product.title.like(like), Product.id.in_(sku_ids)))
         total = db.session.scalar(select(func.count(Product.id)).where(*conditions)) or 0
         rows = db.session.execute(
-            select(Product, ProductBrand.name)
+            select(Product, ProductBrand.name, ProductCategory.name)
             .outerjoin(ProductBrand, Product.brand_id == ProductBrand.id)
+            .outerjoin(ProductCategory, Product.category_id == ProductCategory.id)
             .where(*conditions)
             .order_by(Product.created_at.desc(), Product.id.desc())
             .limit(20).offset((page - 1) * 20)
         ).all()
-        ids = [product.id for product, _ in rows]
+        ids = [product.id for product, _, _ in rows]
         skus = {}
         images = {}
         if ids:
@@ -380,21 +389,30 @@ def _register_catalog(bp: Blueprint) -> None:
             "unknown": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), source_status == "unknown", *origin_conditions)) or 0,
         }
         items = []
-        for product, brand_name in rows:
-            platform_status = (product.attributes or {}).get("platform_status")
+        for product, brand_name, category_name in rows:
+            attributes = product.attributes or {}
+            source_record = attributes.get("source_record") if isinstance(attributes.get("source_record"), dict) else {}
+            platform_status = attributes.get("platform_status")
+            platform_sku = attributes.get("platform_sku") or source_record.get("sku")
+            sku = skus.get(product.id)
             can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
             items.append({
                 "id": product.id, "product_no": product.product_no, "title": product.title,
-                "brand": brand_name, "condition": product.condition_grade or (product.attributes or {}).get("condition_text"),
+                "brand": brand_name, "category": category_name,
+                "series": product.series, "color": product.color, "material": product.material,
+                "specification": product.specification,
+                "condition": product.condition_grade or attributes.get("condition_text"),
                 "lifecycle_status": product.lifecycle_status,
                 "review_status": product.review_status,
                 "origin": next((platform for platform in platforms if (product.source_ref or "").startswith(f"django_luxury:{platform}:")), "owned"),
                 "platform_status": platform_status,
                 "has_image": product.id in images,
-                "sku_id": skus[product.id].id if product.id in skus else None,
-                "cost_price": str(skus[product.id].cost_price) if product.id in skus else None,
-                "sale_price": str(skus[product.id].sale_price) if product.id in skus else None,
-                "currency": skus[product.id].currency if product.id in skus else None,
+                "sku_id": sku.id if sku is not None else None,
+                "sku_code": sku.sku_code if sku is not None else None,
+                "source_sku": platform_sku if isinstance(platform_sku, str) and platform_sku.strip() else None,
+                "cost_price": str(sku.cost_price) if sku is not None else None,
+                "sale_price": str(sku.sale_price) if sku is not None else None,
+                "currency": sku.currency if sku is not None else None,
                 "created_at": product.created_at.isoformat() if product.created_at else None,
                 "can_shelf_up": can_shelf_up,
                 "can_shelf_down": can_shelf_down,
@@ -525,7 +543,7 @@ def _register_catalog(bp: Blueprint) -> None:
         })
 
     @bp.get("/products/<int:product_id>/image")
-    @permission_required("menu.products")
+    @permission_required("menu.products", "menu.procurement", mode="any")
     def product_image(product_id: int):
         image = db.session.scalar(select(ProductImage).where(ProductImage.product_id == product_id).order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id))
         return serve_product_image(image)
@@ -549,7 +567,7 @@ def _register_catalog(bp: Blueprint) -> None:
         return serve_product_image(image)
 
     @bp.get("/products/<int:product_id>")
-    @permission_required("menu.products")
+    @permission_required("menu.products", "procurement.update", mode="any")
     def product_detail(product_id: int):
         row = db.session.execute(
             select(Product, ProductBrand.name, ProductCategory.name)
@@ -587,11 +605,17 @@ def _register_catalog(bp: Blueprint) -> None:
         source_images = attributes.get("detail_image_urls") or source_detail.get("product_images") or []
         detail_images = safe_image_urls(source_images)
         flaw_images = safe_image_urls(attributes.get("flaw_image_urls") or source_detail.get("flaw_images") or [])
+        primary_sku = skus[0] if skus else None
         return ok({
             "id": product.id, "product_no": product.product_no, "title": product.title,
+            "brand_id": product.brand_id, "category_id": product.category_id,
             "brand": brand_name, "category": category_name, "series": product.series,
+            "article_no": product.article_no, "model_name": product.model_name,
             "color": product.color, "material": product.material,
-            "specification": product.specification, "condition": product.condition_grade or attributes.get("condition_text") or source_record.get("degree_name"),
+            "specification": product.specification,
+            "condition_grade": product.condition_grade,
+            "condition": product.condition_grade or attributes.get("condition_text") or source_record.get("degree_name"),
+            "sale_price": str(primary_sku.sale_price) if primary_sku is not None else None,
             "description": product.description or attributes.get("condition_description") or source_detail.get("condition_description"),
             "defects": source_detail.get("flaws") or product.defects or attributes.get("flaws"),
             "accessories": attributes.get("accessories") or source_detail.get("accessories"),
@@ -1088,7 +1112,7 @@ def _register_publishing(bp: Blueprint) -> None:
 
 
 def _register_ai(bp: Blueprint) -> None:
-    from flask import g, request, send_file
+    from flask import current_app, g, request, send_file
     from sqlalchemy import select
 
     from app.common.auth import permission_required
@@ -1109,7 +1133,7 @@ def _register_ai(bp: Blueprint) -> None:
         return db.session.get(AiRecognitionResult, result_id)
 
     @bp.post("/ai/product-recognition")
-    @permission_required("menu.ai.recognition")
+    @permission_required("menu.ai.recognition", "procurement.create", mode="any")
     def start_product_recognition():
         files = request.files.getlist("images")
         if not files:
@@ -1126,6 +1150,7 @@ def _register_ai(bp: Blueprint) -> None:
             db.session.rollback()
             return fail(str(exc), 42201, 422)
         except Exception:
+            current_app.logger.exception("product recognition failed")
             db.session.rollback()
             return fail("创建识别任务失败", 50000, 500)
         return ok(serialize_result(result))
@@ -1572,16 +1597,33 @@ def _register_orders(bp: Blueprint) -> None:
             return [Order.aftersale_status != "none"]
         if view == "conflicts":
             return [Order.fulfillment_status == "inventory_conflict"]
+        if view == "cancelled":
+            return [Order.payment_status == "cancelled"]
         return []
 
     def _serialize_order_row(order: Order, platform_name: str, shop_name: str, items: list[OrderItem]) -> dict:
         lines = []
+        sku_codes: set[str] = set()
+        buyer_remark = ""
+        shipping_address = ""
         for item in items:
             snap = item.snapshot if isinstance(item.snapshot, dict) else {}
             title = snap.get("title") or snap.get("product_title") or snap.get("sku_code") or "商品行"
+            sku_code = str(snap.get("sku_code") or snap.get("product_id") or "").strip()
+            if sku_code:
+                sku_codes.add(sku_code)
+            remark = str(snap.get("order_remark") or "").strip()
+            if remark and not buyer_remark:
+                buyer_remark = remark
+            address = str(snap.get("shipping_address") or "").strip()
+            if address and not shipping_address:
+                shipping_address = address
+            cover = snap.get("cover") or snap.get("image_url") or snap.get("image")
             lines.append(
                 {
                     "title": title,
+                    "sku_code": sku_code or None,
+                    "cover": cover if isinstance(cover, str) and cover.strip() else None,
                     "quantity": item.quantity,
                     "unit_price": str(item.unit_price),
                     "currency": item.currency,
@@ -1590,6 +1632,7 @@ def _register_orders(bp: Blueprint) -> None:
         preview = lines[0]["title"] if lines else "—"
         if len(lines) > 1:
             preview = f"{preview} 等 {len(lines)} 件"
+        item_count = sum(line["quantity"] for line in lines) if lines else 0
         return {
             "id": order.id,
             "order_no": order.order_no,
@@ -1599,6 +1642,8 @@ def _register_orders(bp: Blueprint) -> None:
             "account_id": order.account_id,
             "buyer_name_masked": order.buyer_name_masked,
             "buyer_contact_masked": order.buyer_contact_masked,
+            "buyer_remark": buyer_remark or None,
+            "shipping_address": shipping_address or None,
             "payment_status": order.payment_status,
             "fulfillment_status": order.fulfillment_status,
             "aftersale_status": order.aftersale_status,
@@ -1607,7 +1652,8 @@ def _register_orders(bp: Blueprint) -> None:
             "paid_at": order.paid_at.isoformat() if order.paid_at else None,
             "created_at": order.created_at.isoformat() if order.created_at else None,
             "updated_at": order.updated_at.isoformat() if order.updated_at else None,
-            "item_count": len(items),
+            "item_count": item_count or len(items),
+            "sku_count": len(sku_codes) if sku_codes else len(lines),
             "preview": preview,
             "lines": lines,
         }
@@ -1625,20 +1671,58 @@ def _register_orders(bp: Blueprint) -> None:
 
         page = min(page, 100000)
         view = (request.args.get("view") or "all").strip()
-        if view not in {"all", "unpaid", "pending_shipment", "shipped", "completed", "aftersales", "conflicts"}:
+        if view not in {"all", "unpaid", "pending_shipment", "shipped", "completed", "aftersales", "conflicts", "cancelled"}:
             return fail("订单视图无效", 42201, 422)
+        try:
+            page_size = int(request.args.get("page_size", "20"))
+        except ValueError:
+            return fail("分页大小无效", 42201, 422)
+        if page_size not in {10, 20, 50}:
+            page_size = 20
         platform_id = request.args.get("platform_id", type=int)
-        order_no = (request.args.get("order_no") or request.args.get("q") or "").strip()[:100]
+        keyword = (request.args.get("order_no") or request.args.get("q") or "").strip()[:100]
         order_status = (request.args.get("order_status") or "").strip()
+        buyer_remark = (request.args.get("buyer_remark") or "all").strip()
+        if buyer_remark not in {"all", "has", "none"}:
+            return fail("买家备注筛选无效", 42201, 422)
         created_from = (request.args.get("created_from") or "").strip()[:10]
         created_to = (request.args.get("created_to") or "").strip()[:10]
 
         conditions = list(_order_view_filter(view))
         if platform_id is not None:
             conditions.append(Platform.id == platform_id)
-        if order_no:
-            pattern = f"%{order_no}%"
-            conditions.append(or_(Order.order_no.like(pattern), Order.external_order_id.like(pattern)))
+        if keyword:
+            pattern = f"%{keyword}%"
+            sku_order_ids = select(OrderItem.order_id).where(
+                func.cast(OrderItem.snapshot, db.String).like(pattern)
+            )
+            conditions.append(
+                or_(
+                    Order.order_no.like(pattern),
+                    Order.external_order_id.like(pattern),
+                    Order.buyer_name_masked.like(pattern),
+                    Order.buyer_contact_masked.like(pattern),
+                    Order.id.in_(sku_order_ids),
+                )
+            )
+        if buyer_remark == "has":
+            remark_orders = select(OrderItem.order_id).where(
+                func.coalesce(
+                    func.nullif(func.trim(func.json_unquote(func.json_extract(OrderItem.snapshot, "$.order_remark"))), ""),
+                    "",
+                )
+                != ""
+            )
+            conditions.append(Order.id.in_(remark_orders))
+        elif buyer_remark == "none":
+            remark_orders = select(OrderItem.order_id).where(
+                func.coalesce(
+                    func.nullif(func.trim(func.json_unquote(func.json_extract(OrderItem.snapshot, "$.order_remark"))), ""),
+                    "",
+                )
+                != ""
+            )
+            conditions.append(~Order.id.in_(remark_orders))
         if order_status:
             kind, _, value = order_status.partition(":")
             if kind == "payment" and value:
@@ -1667,12 +1751,16 @@ def _register_orders(bp: Blueprint) -> None:
             .join(PlatformAccount, PlatformAccount.id == Order.account_id)
             .join(Platform, Platform.id == PlatformAccount.platform_id)
         )
-        total = db.session.scalar(select(func.count(Order.id)).select_from(Order).join(PlatformAccount).join(Platform).where(*conditions)) or 0
+        join_from = Order.__table__.join(PlatformAccount).join(Platform)
+        total = db.session.scalar(select(func.count(Order.id)).select_from(join_from).where(*conditions)) or 0
+        amount_total = db.session.scalar(
+            select(func.coalesce(func.sum(Order.amount), 0)).select_from(join_from).where(*conditions)
+        ) or 0
         rows = db.session.execute(
             join_clause.where(*conditions)
             .order_by(Order.created_at.desc(), Order.id.desc())
-            .limit(20)
-            .offset((page - 1) * 20)
+            .limit(page_size)
+            .offset((page - 1) * page_size)
         ).all()
         order_ids = [order.id for order, _, _ in rows]
         items_by_order: dict[int, list[OrderItem]] = {}
@@ -1695,6 +1783,7 @@ def _register_orders(bp: Blueprint) -> None:
             "completed": db.session.scalar(base.where(Order.fulfillment_status == "completed")) or 0,
             "aftersales": db.session.scalar(base.where(Order.aftersale_status != "none")) or 0,
             "conflicts": db.session.scalar(base.where(Order.fulfillment_status == "inventory_conflict")) or 0,
+            "cancelled": db.session.scalar(base.where(Order.payment_status == "cancelled")) or 0,
         }
         platform_filters = [
             {"id": platform.id, "name": platform.name}
@@ -1708,7 +1797,8 @@ def _register_orders(bp: Blueprint) -> None:
                 ],
                 "total": total,
                 "page": page,
-                "page_size": 20,
+                "page_size": page_size,
+                "amount_total": str(amount_total),
                 "summary": summary,
                 "filters": {"platforms": platform_filters},
             }
@@ -2322,16 +2412,24 @@ def _register_webhooks(bp: Blueprint) -> None:
     def webhook(platform: str):
         if re.fullmatch(r"[a-z0-9_]{1,32}", platform) is None:
             return fail("未知平台", 40400, 404)
-        if platform != "fen95":
-            return fail("平台回调未启用", 40100, 401)
         from flask import request
 
-        from app.services.fen95_webhook import handle_fen95_webhook
+        if platform == "fen95":
+            from app.services.fen95_webhook import handle_fen95_webhook
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_webhook(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
-        return response, status
+            body = request.get_json(silent=True) or {}
+            response, status = handle_fen95_webhook(
+                headers={k: v for k, v in request.headers.items()},
+                query=request.args.to_dict(flat=True),
+                body=body if isinstance(body, dict) else {},
+            )
+            return response, status
+        if platform == "wechat_mp":
+            from app.services.miniprogram_webhook import handle_miniprogram_webhook
+
+            response, status = handle_miniprogram_webhook(
+                headers={k.lower(): v for k, v in request.headers.items()},
+                raw_body=request.get_data(cache=True),
+            )
+            return response, status
+        return fail("平台回调未启用", 40100, 401)

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 import secrets
+import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import date
 from decimal import Decimal
@@ -34,19 +39,95 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGES = 20
 
 FIELD_SPECS: list[tuple[str, str, Any, float | None]] = [
-    ("title", "vision", "待确认 · 奢侈品箱包", 0.46),
+    ("title", "vision", None, None),
     ("brand", "vision", None, None),
     ("category", "vision", None, None),
     ("series", "vision", None, None),
-    ("model_name", "ocr", None, None),
+    ("model_name", "vision", None, None),
     ("article_no", "ocr", None, None),
     ("color", "vision", None, None),
+    ("secondary_color", "vision", None, None),
     ("material", "vision", None, None),
-    ("specification", "vision", None, None),
+    ("pattern", "vision", None, None),
+    ("style", "vision", None, None),
+    ("structure", "vision", None, None),
+    ("size_mark", "ocr", None, None),
     ("condition_grade", "vision", None, None),
     ("defects", "vision", None, None),
-    ("description", "rule", "识别结果需人工确认；视觉模型接入前不自动生成真伪与序列号结论。", 0.9),
+    ("logo_visible", "vision", None, None),
+    ("brand_features", "vision", None, None),
+    ("description", "vision", None, None),
 ]
+
+BASIC_FIELD_CODES = [code for code, *_rest in FIELD_SPECS]
+FIELD_LIMITS = {
+    "title": 255,
+    "brand": 128,
+    "category": 128,
+    "series": 128,
+    "model_name": 128,
+    "article_no": 128,
+    "color": 64,
+    "secondary_color": 64,
+    "material": 128,
+    "pattern": 64,
+    "style": 64,
+    "structure": 128,
+    "size_mark": 64,
+    "condition_grade": 32,
+    "defects": 1000,
+    "logo_visible": 16,
+    "brand_features": 255,
+    "description": 1000,
+}
+APPEARANCE_CODES = ("primary_color", "secondary_color", "material", "pattern", "style", "structure", "size_mark")
+DEFECT_ITEMS = ("四角磨损", "表面划痕", "污渍", "褪色", "开裂", "变形", "五金氧化", "鞋底磨损", "衣物起球", "线头及破损")
+CONDITION_GRADES = {
+    "S": "S",
+    "A": "A",
+    "B": "B",
+    "C": "C",
+    "D": "D",
+    "全新": "S",
+    "未使用": "S",
+    "全新或未使用": "S",
+    "近全新": "A",
+    "轻微使用痕迹": "B",
+    "明显使用痕迹": "C",
+    "严重磨损或损坏": "D",
+}
+CONFIDENCE_FIELDS = (
+    "title",
+    "brand",
+    "category",
+    "series",
+    "model_name",
+    "article_no",
+    "color",
+    "secondary_color",
+    "material",
+    "pattern",
+    "style",
+    "structure",
+    "size_mark",
+    "condition_grade",
+)
+RECOGNITION_PROMPT = """你是一名专业的二手奢侈品及服装鞋包商品识别专家。
+根据用户提供的多张商品图片识别同一件商品，并只输出合法 JSON。
+不允许输出 Markdown，不允许输出解释性文字，不允许猜测缺失信息。
+
+识别要求：
+1. 商品基础信息：识别品牌、商品分类、商品名称，并尽可能识别系列和具体型号。不允许凭空编造品牌、系列或型号。无法确定时返回 UNKNOWN。
+2. 商品外观：识别主颜色、辅助颜色、材质、图案、款式、结构。尺寸标识只有在图片中明确可见时才填写。每个外观字段用 basis 区分 visual（图片直接可见）和 inference（推测）。无法确定时 value 返回 UNKNOWN。
+3. 成色只允许：S 全新或未使用，A 近全新，B 轻微使用痕迹，C 明显使用痕迹，D 严重磨损或损坏，UNKNOWN 无法判断。
+4. 瑕疵只记录图片中能够观察到的问题，检查项固定为：四角磨损、表面划痕、污渍、褪色、开裂、变形、五金氧化、鞋底磨损、衣物起球、线头及破损。status 只允许 观察到、未见、未检查。无法观察的部位必须标记为未检查，不允许写成没有瑕疵。
+5. 可以识别可见 Logo 和品牌特征。不允许仅凭外观认定商品为正品，不允许编造防伪编码、生产年份或鉴定结果。authenticity 固定返回 UNKNOWN。
+6. title 生成适合二手电商的中文标题，包含品牌、确定时的系列或型号、商品品类，以及有价值的颜色或材质。不得添加图片中没有证据的属性。无法组成标题时返回 UNKNOWN。
+7. confidence 为每个关键字段单独给出 0 到 1 的自评置信度：0.90～1.00 视觉证据充分，0.70～0.89 较可信，0.40～0.69 存在不确定性，0.00～0.39 无法可靠识别。置信度是模型自评，不是经过校准的真实准确率。UNKNOWN 字段的置信度不得高于 0.39。
+
+只返回如下结构的 JSON：
+{"title":"UNKNOWN","brand":"UNKNOWN","category":"UNKNOWN","series":"UNKNOWN","model_name":"UNKNOWN","article_no":"UNKNOWN","appearance":{"primary_color":{"value":"UNKNOWN","basis":"visual"},"secondary_color":{"value":"UNKNOWN","basis":"visual"},"material":{"value":"UNKNOWN","basis":"visual"},"pattern":{"value":"UNKNOWN","basis":"visual"},"style":{"value":"UNKNOWN","basis":"visual"},"structure":{"value":"UNKNOWN","basis":"visual"},"size_mark":{"value":"UNKNOWN","basis":"visual"}},"condition_grade":"UNKNOWN","defects":[{"item":"四角磨损","status":"未检查","detail":null}],"brand_evidence":{"logo_visible":false,"features":"UNKNOWN"},"authenticity":"UNKNOWN","description":"UNKNOWN","confidence":{"title":0.0,"brand":0.0,"category":0.0,"series":0.0,"model_name":0.0,"color":0.0,"material":0.0,"condition_grade":0.0}}
+defects 必须包含全部 10 个检查项。description 只写图片中可见的事实，没有则返回 UNKNOWN。"""
 
 
 def recognition_media_root() -> Path:
@@ -78,15 +159,27 @@ def _resolve_brand_id(name: str | None) -> int | None:
     return brand.id if brand else None
 
 
-def _resolve_category_id(category_id: int | None, category_name: str | None) -> int | None:
-    if category_id:
-        return category_id if db.session.get(ProductCategory, category_id) else None
-    if not category_name:
+def _resolve_category_id(category_id: int | None, category_name: str | None, *hints: str | None) -> int | None:
+    """按分类名匹配字典。名称不完全一致时，用标题和外观里出现的最具体分类。"""
+    try:
+        category_id = int(category_id) if category_id not in (None, "") else None
+    except (TypeError, ValueError):
+        category_id = None
+    if category_id and db.session.get(ProductCategory, category_id):
+        return category_id
+    categories = db.session.scalars(
+        select(ProductCategory).where(ProductCategory.status == "enabled")
+    ).all()
+    primary = (category_name or "").strip()
+    for category in categories:
+        if category.name == primary:
+            return category.id
+    haystack = " ".join(part.strip() for part in (primary, *hints) if part and str(part).strip())
+    contained = [category for category in categories if category.name and category.name in haystack]
+    if not contained:
         return None
-    category = db.session.scalar(
-        select(ProductCategory).where(ProductCategory.name == category_name.strip())
-    )
-    return category.id if category else None
+    contained.sort(key=lambda category: len(category.name), reverse=True)
+    return contained[0].id
 
 
 def store_task_images(task_id: int, files: list[Any]) -> list[AiRecognitionImage]:
@@ -175,12 +268,16 @@ def create_product_from_fields(
     title = str(fields.get("title") or "").strip()
     if not title:
         raise ValueError("请填写商品名称")
-    category_id = _resolve_category_id(fields.get("category_id"), fields.get("category"))
+    category_id = _resolve_category_id(
+        fields.get("category_id"),
+        _clip_text(fields.get("category"), 128),
+        title,
+        _clip_text(fields.get("style"), 128),
+        _clip_text(fields.get("structure"), 255),
+    )
     if submit_review and not category_id:
         raise ValueError("提交审核前请选择分类")
-    brand_id = fields.get("brand_id") or _resolve_brand_id(
-        str(fields.get("brand") or "").strip() or None
-    )
+    brand_id = fields.get("brand_id") or _resolve_brand_id(_clip_text(fields.get("brand"), 128))
 
     stamp = date.today().strftime("%Y%m%d")
     product_no = None
@@ -197,21 +294,31 @@ def create_product_from_fields(
         title=title[:255],
         brand_id=brand_id,
         category_id=category_id,
-        series=(str(fields.get("series") or "").strip() or None),
-        article_no=(str(fields.get("article_no") or "").strip() or None),
-        model_name=(str(fields.get("model_name") or "").strip() or None),
-        color=(str(fields.get("color") or "").strip() or None),
-        material=(str(fields.get("material") or "").strip() or None),
-        specification=(str(fields.get("specification") or "").strip() or None),
-        condition_grade=(str(fields.get("condition_grade") or "").strip() or None),
-        defects=(str(fields.get("defects") or "").strip() or None),
-        description=(str(fields.get("description") or "").strip() or None),
+        series=_clip_text(fields.get("series"), 128),
+        article_no=_clip_text(fields.get("article_no"), 128),
+        model_name=_clip_text(fields.get("model_name"), 128),
+        color=_clip_text(fields.get("color"), 64),
+        material=_clip_text(fields.get("material"), 128),
+        specification=_clip_text(fields.get("specification") or fields.get("size_mark") or fields.get("structure"), 255),
+        condition_grade=_condition_grade(fields.get("condition_grade")),
+        defects=_clip_text(fields.get("defects"), 1000),
+        description=_clip_text(fields.get("description"), 1000),
         review_status="pending_review" if submit_review else "draft",
         lifecycle_status="available",
         source_type=source_type,
         attributes={
             "platform_status": "unknown",
             "recognition_result_id": recognition_result_id,
+            "authenticity": "UNKNOWN",
+            **(
+                {
+                    "appearance": {
+                        code: text
+                        for code in ("secondary_color", "pattern", "style", "structure", "size_mark")
+                        if (text := _clip_text(fields.get(code), 128))
+                    }
+                }
+            ),
             **(extra_attributes or {}),
         },
         created_by=user_id,
@@ -241,35 +348,377 @@ def create_product_from_fields(
     return product
 
 
-def model_runtime() -> tuple[str, str]:
-    """读取系统设置中的模型配置；未启用时回退演示模式。"""
+def _clip_text(value: Any, limit: int) -> str | None:
+    if value is None or isinstance(value, (dict, list)):
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"null", "none", "unknown", "未知", "无法判断", "不详", "n/a"}:
+        return None
+    return text[:limit]
+
+
+def _confidence(value: Any, *, unknown: bool) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return 0.2 if unknown else None
+    number = round(float(value), 4)
+    if number < 0 or number > 1:
+        return None
+    if unknown:
+        return min(number, 0.39)
+    return number
+
+
+def _appearance_value(raw: Any) -> tuple[str | None, str]:
+    if isinstance(raw, dict):
+        basis = "inference" if str(raw.get("basis") or "").strip().lower() == "inference" else "visual"
+        return _clip_text(raw.get("value"), 255), basis
+    return _clip_text(raw, 255), "visual"
+
+
+def _condition_grade(value: Any) -> str | None:
+    text = _clip_text(value, 32)
+    if text is None:
+        return None
+    return CONDITION_GRADES.get(text) or CONDITION_GRADES.get(text.upper())
+
+
+def _normalize_defects(raw: Any) -> list[dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, list):
+        for row in raw:
+            if not isinstance(row, dict):
+                continue
+            item = str(row.get("item") or row.get("type") or "").strip()
+            if item not in DEFECT_ITEMS:
+                continue
+            status = str(row.get("status") or "").strip()
+            if status not in {"观察到", "未见", "未检查"}:
+                status = "未检查"
+            detail = _clip_text(row.get("detail"), 200) if status == "观察到" else None
+            found[item] = {"item": item, "status": status, "detail": detail}
+    return [found.get(item) or {"item": item, "status": "未检查", "detail": None} for item in DEFECT_ITEMS]
+
+
+def _defect_text(defects: list[dict[str, Any]]) -> str | None:
+    observed = []
+    for row in defects:
+        if row["status"] != "观察到":
+            continue
+        observed.append(f"{row['item']}：{row['detail']}" if row["detail"] else row["item"])
+    if not observed:
+        return None
+    return "；".join(observed)[:1000]
+
+
+def parse_recognition_payload(text: str, evidence_image_id: int | None = None) -> dict[str, Any]:
+    """把模型返回的 JSON 整理成可审核字段。不确定的值记为空，不补造商品信息。"""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
+        cleaned = cleaned[start : end + 1]
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ValueError("模型返回无法解析") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("模型返回无法解析")
+
+    appearance = payload.get("appearance") if isinstance(payload.get("appearance"), dict) else {}
+    brand_evidence = payload.get("brand_evidence") if isinstance(payload.get("brand_evidence"), dict) else {}
+    confidence_map = payload.get("confidence") if isinstance(payload.get("confidence"), dict) else {}
+    defects = _normalize_defects(payload.get("defects"))
+    values: dict[str, Any] = {
+        "title": _clip_text(payload.get("title"), FIELD_LIMITS["title"]),
+        "brand": _clip_text(payload.get("brand"), FIELD_LIMITS["brand"]),
+        "category": _clip_text(payload.get("category"), FIELD_LIMITS["category"]),
+        "series": _clip_text(payload.get("series"), FIELD_LIMITS["series"]),
+        "model_name": _clip_text(payload.get("model_name"), FIELD_LIMITS["model_name"]),
+        "article_no": _clip_text(payload.get("article_no"), FIELD_LIMITS["article_no"]),
+        "condition_grade": _condition_grade(payload.get("condition_grade")),
+        "defects": _defect_text(defects),
+        "description": _clip_text(payload.get("description"), FIELD_LIMITS["description"]),
+        "logo_visible": "可见" if brand_evidence.get("logo_visible") is True else ("未见" if brand_evidence.get("logo_visible") is False else None),
+        "brand_features": _clip_text(brand_evidence.get("features"), FIELD_LIMITS["brand_features"]),
+    }
+    bases = {code: "vision" for code in BASIC_FIELD_CODES}
+    bases["article_no"] = "ocr"
+    bases["size_mark"] = "ocr"
+    for code in APPEARANCE_CODES:
+        value, basis = _appearance_value(appearance.get(code))
+        target = "color" if code == "primary_color" else code
+        values[target] = _clip_text(value, FIELD_LIMITS[target])
+        bases[target] = "inference" if basis == "inference" else bases[target]
+        if code == "primary_color" and "color" not in confidence_map and "primary_color" in confidence_map:
+            confidence_map["color"] = confidence_map["primary_color"]
+
+    fields: dict[str, Any] = {}
+    for code in BASIC_FIELD_CODES:
+        value = values.get(code)
+        fields[code] = {
+            "value": value,
+            "confidence": _confidence(confidence_map.get(code), unknown=value is None),
+            "source": bases.get(code, "vision"),
+            "review_required": True,
+            "evidence_image_id": evidence_image_id,
+        }
+    return {
+        "fields": fields,
+        "defects": defects,
+        "authenticity": "UNKNOWN",
+        "image_quality": "good",
+        "similar_products": [],
+        "review_required": True,
+        "provider_mode": "model",
+    }
+
+
+def load_model_settings() -> dict[str, Any]:
+    """读取系统设置中的模型配置。未启用时识别任务回退演示模式。"""
     rows = {
         row.config_key: row.config_value
         for row in db.session.scalars(
             select(SystemConfig).where(SystemConfig.config_key.like("ai.model.%"))
         ).all()
     }
-    if rows.get("ai.model.enabled") is True:
-        provider = str(rows.get("ai.model.provider") or "").strip() or "custom"
-        model_name = str(rows.get("ai.model.name") or "").strip() or "recognition-v0"
-        return provider, model_name
+    enabled = rows.get("ai.model.enabled") is True
+    try:
+        temperature = float(rows.get("ai.model.temperature") if rows.get("ai.model.temperature") is not None else 0.2)
+    except (TypeError, ValueError):
+        temperature = 0.2
+    try:
+        max_tokens = int(rows.get("ai.model.max_tokens") or 2048)
+    except (TypeError, ValueError):
+        max_tokens = 2048
+    return {
+        "enabled": enabled,
+        "provider": str(rows.get("ai.model.provider") or "").strip() or "custom",
+        "name": str(rows.get("ai.model.name") or "").strip() or "recognition-v0",
+        "base_url": str(rows.get("ai.model.base_url") or "").strip().rstrip("/"),
+        "api_key": str(rows.get("ai.model.api_key") or "").strip(),
+        "vision": rows.get("ai.model.vision") is not False,
+        "temperature": min(max(temperature, 0), 2),
+        "max_tokens": min(max(max_tokens, 256), 8192),
+    }
+
+
+def model_runtime() -> tuple[str, str]:
+    settings = load_model_settings()
+    if settings["enabled"]:
+        return settings["provider"], settings["name"]
     return "mock", "recognition-v0"
+
+
+def _post_chat(settings: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    url = f"{settings['base_url']}/chat/completions"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {settings['api_key']}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            raw = response.read(2_000_000)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(500).decode("utf-8", errors="replace")
+        raise ValueError(f"模型接口返回 {exc.code}：{detail[:180]}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        detail = " ".join(str(reason).split())
+        secret = settings.get("api_key") or ""
+        if secret:
+            detail = detail.replace(secret, "")
+        detail = detail[:160]
+        message = "模型识别超时或无法连接"
+        if detail:
+            message = f"{message}：{detail}"
+        raise ValueError(message) from exc
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError("模型接口返回无法解析") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("模型接口返回无法解析")
+    return parsed
+
+
+def recognize_with_model(settings: dict[str, Any], images: list[AiRecognitionImage]) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not settings["base_url"] or not settings["api_key"]:
+        raise ValueError("模型已启用，但未配置 API 地址或密钥")
+    if not settings["vision"]:
+        raise ValueError("模型未开启图片视觉输入")
+    category_names = db.session.scalars(
+        select(ProductCategory.name)
+        .where(ProductCategory.status == "enabled")
+        .order_by(ProductCategory.name)
+    ).all()
+    instruction = "这些图片属于同一件商品。只根据可见内容识别，无法确定的字段返回 UNKNOWN。"
+    if category_names:
+        instruction += " 商品分类必须从以下已有分类中选择最具体的一项，不要自造名称：" + "、".join(category_names) + "。"
+    content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
+    for image in images[:8]:
+        payload = (recognition_media_root() / image.object_key).read_bytes()
+        encoded = base64.b64encode(payload).decode("ascii")
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{image.mime_type};base64,{encoded}"},
+        })
+    body = {
+        "model": settings["name"],
+        "temperature": settings["temperature"],
+        "max_tokens": settings["max_tokens"],
+        "enable_thinking": False,
+        "messages": [
+            {"role": "system", "content": RECOGNITION_PROMPT},
+            {"role": "user", "content": content},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        response = _post_chat(settings, body)
+    except ValueError as exc:
+        if "400" not in str(exc):
+            raise
+        body.pop("response_format", None)
+        response = _post_chat(settings, body)
+    try:
+        message = response["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("模型没有返回识别内容") from exc
+    if isinstance(message, list):
+        message = "".join(str(part.get("text") or "") for part in message if isinstance(part, dict))
+    normalized = parse_recognition_payload(str(message), images[0].id if images else None)
+    usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+    raw = {
+        "mode": "model",
+        "model": settings["name"],
+        "content": str(message)[:4000],
+        "usage": {key: usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens") if key in usage},
+    }
+    return normalized, raw
+
+
+def apply_product_profile(product: Product, profile: dict[str, Any] | None) -> None:
+    """把识别出的基本信息写到商品上。字典里没有的品牌和分类保留原文，不新建字典项。"""
+    if not profile:
+        return
+    brand_name = _clip_text(profile.get("brand"), 128)
+    category_name = _clip_text(profile.get("category"), 128)
+    attributes = dict(product.attributes or {})
+    brand_id = profile.get("brand_id")
+    try:
+        brand_id = int(brand_id) if brand_id not in (None, "") else None
+    except (TypeError, ValueError):
+        brand_id = None
+    if brand_id and db.session.get(ProductBrand, brand_id):
+        product.brand_id = brand_id
+    elif brand_name:
+        matched_brand = _resolve_brand_id(brand_name)
+        if matched_brand:
+            product.brand_id = matched_brand
+        else:
+            attributes["brand_text"] = brand_name
+    category_id = profile.get("category_id")
+    try:
+        category_id = int(category_id) if category_id not in (None, "") else None
+    except (TypeError, ValueError):
+        category_id = None
+    if category_id and db.session.get(ProductCategory, category_id):
+        product.category_id = category_id
+    elif category_name:
+        matched_category = _resolve_category_id(
+            None,
+            category_name,
+            product.title,
+            profile.get("style"),
+            profile.get("structure"),
+        )
+        if matched_category:
+            product.category_id = matched_category
+        else:
+            attributes["category_text"] = category_name
+    for code, limit in (
+        ("series", 128),
+        ("article_no", 128),
+        ("model_name", 128),
+        ("color", 64),
+        ("material", 128),
+        ("specification", 255),
+        ("condition_grade", 32),
+    ):
+        value = _clip_text(profile.get(code), limit)
+        if value:
+            setattr(product, code, value)
+    size_mark = _clip_text(profile.get("size_mark"), 64)
+    structure = _clip_text(profile.get("structure"), 255)
+    if not product.specification:
+        product.specification = size_mark or structure
+    appearance = {
+        code: text
+        for code in ("secondary_color", "pattern", "style", "structure", "size_mark")
+        if (text := _clip_text(profile.get(code), 128))
+    }
+    if appearance:
+        attributes["appearance"] = appearance
+    defect_checks = profile.get("defect_checks")
+    if isinstance(defect_checks, list):
+        attributes["defect_checks"] = defect_checks
+    defects = _clip_text(profile.get("defects"), 1000)
+    description = _clip_text(profile.get("description"), 1000)
+    if defects:
+        product.defects = defects
+    if description:
+        product.description = description
+    if profile.get("recognized"):
+        attributes["recognized"] = True
+        attributes["authenticity"] = "UNKNOWN"
+        product.source_type = "ai"
+    product.attributes = attributes
 
 
 def run_recognition_task(task: AiRecognitionTask, images: list[AiRecognitionImage], user_id: int | None) -> AiRecognitionResult:
     task.status = "running"
     db.session.flush()
-    normalized = build_mock_normalized(images)
-    similar = db.session.execute(
-        select(Product.id, Product.title, Product.product_no)
-        .where(Product.archived_at.is_(None))
-        .order_by(Product.id.desc())
-        .limit(3)
-    ).all()
-    normalized["similar_products"] = [
-        {"id": row.id, "title": row.title, "product_no": row.product_no, "score": None}
-        for row in similar
-    ]
+    settings = load_model_settings()
+    started = time.perf_counter()
+    error = None
+    if settings["enabled"]:
+        try:
+            normalized, raw = recognize_with_model(settings, images)
+            provider, model_name = settings["provider"], settings["name"]
+            status = "succeeded"
+        except ValueError as exc:
+            error = str(exc)[:1000]
+            normalized = build_mock_normalized(images)
+            normalized["provider_mode"] = "error"
+            normalized["fields"]["title"]["value"] = None
+            raw = {"mode": "error", "error": error}
+            provider, model_name = settings["provider"], settings["name"]
+            status = "failed"
+    else:
+        normalized = build_mock_normalized(images)
+        similar = db.session.execute(
+            select(Product.id, Product.title, Product.product_no)
+            .where(Product.archived_at.is_(None))
+            .order_by(Product.id.desc())
+            .limit(3)
+        ).all()
+        normalized["similar_products"] = [
+            {"id": row.id, "title": row.title, "product_no": row.product_no, "score": None}
+            for row in similar
+        ]
+        raw = {"mode": "mock"}
+        provider, model_name = "mock", "recognition-v0"
+        status = "succeeded"
+    latency_ms = max(int((time.perf_counter() - started) * 1000), 1)
 
     attempt_no = (
         db.session.scalar(
@@ -282,29 +731,30 @@ def run_recognition_task(task: AiRecognitionTask, images: list[AiRecognitionImag
     result = AiRecognitionResult(
         task_id=task.id,
         attempt_no=attempt_no,
-        raw_result={"mode": "mock"},
+        raw_result=raw,
         normalized_result=normalized,
         image_quality=normalized["image_quality"],
         cost=Decimal("0"),
-        latency_ms=120,
+        latency_ms=120 if raw.get("mode") == "mock" else latency_ms,
     )
     db.session.add(result)
     db.session.flush()
     create_recognition_fields(result.id, normalized)
 
-    provider, model_name = model_runtime()
-    task.status = "succeeded"
+    task.status = status
     task.provider = provider
     task.model_version = model_name
     task.prompt_version = "prd-v1"
     task.image_count = len(images)
+    task.error = error
     task.input_hash = hashlib.sha256(
         "".join(image.sha256 for image in images).encode("utf-8")
     ).hexdigest()
     if task.job_id:
         job = db.session.get(Job, task.job_id)
         if job:
-            job.status = "succeeded"
+            job.status = status
+            job.error = error
             job.finished_at = utcnow()
     db.session.flush()
     return result
@@ -355,6 +805,7 @@ def serialize_result(result: AiRecognitionResult) -> dict[str, Any]:
         "latency_ms": result.latency_ms,
         "review_required": normalized.get("review_required", True),
         "provider_mode": normalized.get("provider_mode", "mock"),
+        "error": task.error if task else None,
         "images": [
             {
                 "id": image.id,

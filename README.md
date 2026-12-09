@@ -60,7 +60,7 @@ celery -A app.worker:celery worker --loglevel=info
 - `GET /api/v1/health` 不需要登录。
 - 登录、刷新、退出和修改密码已经可用。
 - 其他业务接口需要登录，并按角色权限返回 `403`。
-- 平台回调在签名校验接入前返回 `401`，不会假装处理成功。
+- 平台回调：95分 `POST /api/v1/webhooks/fen95`、微信小程序 `POST /api/v1/webhooks/wechat_mp`，按平台签名校验，未接入或验签失败返回 `401`，不会假装处理成功。
 - 超级管理员的店铺范围是全部店铺。其他角色只看 `user_shop_scopes` 里的店铺，没有记录就没有任何店铺。
 
 ## 配置

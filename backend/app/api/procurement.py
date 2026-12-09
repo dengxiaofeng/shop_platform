@@ -1,0 +1,1230 @@
+"""采购管理：采购单登记、编辑、到货入库与取消。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any
+
+from flask import Blueprint, current_app, g, request
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from app.common.auth import permission_required
+from app.common.response import fail, ok
+from app.common.time import utcnow
+from app.extensions import db
+from app.models.entities import (
+    Inventory,
+    InventoryLog,
+    ProcurementOrder,
+    Product,
+    ProductBrand,
+    ProductCategory,
+    ProductImage,
+    ProductSku,
+    Supplier,
+    Warehouse,
+)
+from app.services.recognition import _clip_text, apply_product_profile
+from app.services.tracing import record_event
+
+PROCUREMENT_STATUS_LABELS = {
+    "draft": "草稿",
+    "ordered": "采购中",
+    "received": "已入库",
+    "cancelled": "已取消",
+}
+EDITABLE_STATUSES = {"draft", "ordered"}
+CREATE_STATUSES = {"draft", "ordered"}
+PAGE_SIZE = 20
+MAX_QUANTITY = 1_000_000
+MAX_UNIT_COST = Decimal("99999999999999")
+MAX_BATCH_ITEMS = 50
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+ALLOWED_IMAGE_MIME = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+
+
+def _actor_id() -> int | None:
+    return getattr(g, "current_user_id", None)
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def _money_text(value: Any) -> str:
+    try:
+        return str(_money(Decimal(str(value))))
+    except (InvalidOperation, ValueError, TypeError):
+        return "0.0000"
+
+
+def _parse_decimal(raw: Any) -> Decimal | None:
+    if raw in (None, ""):
+        return None
+    try:
+        value = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not value.is_finite() or value < 0 or value > MAX_UNIT_COST:
+        return None
+    return _money(value)
+
+
+def _parse_quantity(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if value < 1 or value > MAX_QUANTITY:
+        return None
+    return value
+
+
+def _valid_currency(raw: Any) -> str | None:
+    currency = str(raw or "").strip().upper()
+    if len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+        return None
+    return currency
+
+
+def _parse_expected_at(raw: Any) -> datetime | None:
+    if raw in (None, ""):
+        return None
+    text = str(raw).strip()
+    try:
+        if len(text) == 10:
+            parsed = datetime.strptime(text, "%Y-%m-%d")
+        else:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("预计到货日期格式无效") from exc
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _resolve_product_sku(
+    product_id: int | None, sku_id: int | None = None
+) -> tuple[Product | None, ProductSku | None, str | None]:
+    if product_id is None:
+        return None, None, "请选择采购商品"
+    product = db.session.get(Product, product_id)
+    if product is None or product.archived_at is not None:
+        return None, None, "商品不存在或已归档"
+    if sku_id is not None:
+        sku = db.session.get(ProductSku, sku_id)
+        if sku is None or sku.product_id != product.id:
+            return None, None, "SKU 不属于该商品"
+    else:
+        sku = db.session.scalar(
+            select(ProductSku)
+            .where(ProductSku.product_id == product.id)
+            .order_by(ProductSku.id)
+        )
+    if sku is None:
+        return None, None, "商品缺少 SKU，请先补全商品资料"
+    return product, sku, None
+
+
+def _resolve_warehouse(warehouse_id: int | None) -> tuple[Warehouse | None, str | None]:
+    if warehouse_id is None:
+        warehouse = db.session.scalar(select(Warehouse).where(Warehouse.code == "MAIN"))
+        if warehouse is None or warehouse.status != "enabled":
+            return None, "默认仓不存在或已停用"
+        return warehouse, None
+    warehouse = db.session.get(Warehouse, warehouse_id)
+    if warehouse is None or warehouse.status != "enabled":
+        return None, "仓库不存在或已停用"
+    return warehouse, None
+
+
+def _read_upload_image(file) -> tuple[bytes, str, str] | str:
+    mime = str(getattr(file, "mimetype", "") or "").split(";")[0].strip().lower()
+    suffix = ALLOWED_IMAGE_MIME.get(mime)
+    if suffix is None:
+        filename = str(getattr(file, "filename", "") or "").lower()
+        if filename.endswith(".png"):
+            mime, suffix = "image/png", ".png"
+        elif filename.endswith(".webp"):
+            mime, suffix = "image/webp", ".webp"
+        elif filename.endswith(".jpg") or filename.endswith(".jpeg"):
+            mime, suffix = "image/jpeg", ".jpg"
+        else:
+            return "仅支持 JPG、PNG、WebP 图片"
+    payload = file.read()
+    if not payload:
+        return "图片文件为空"
+    if len(payload) > MAX_IMAGE_BYTES:
+        return "单张图片不能超过 10 MB"
+    return payload, mime, suffix
+
+
+def _store_primary_image(product: Product, payload: bytes, mime: str, suffix: str) -> Path:
+    digest = hashlib.sha256(payload).hexdigest()
+    object_key = f"{product.id}/{digest[:16]}{suffix}"
+    root = Path(current_app.config["PRODUCT_MEDIA_ROOT"]).resolve()
+    absolute = (root / object_key).resolve()
+    if not absolute.is_relative_to(root):
+        raise ValueError("图片路径无效")
+    absolute.parent.mkdir(parents=True, exist_ok=True)
+    absolute.write_bytes(payload)
+    existing_primary = db.session.scalar(
+        select(ProductImage.id).where(ProductImage.product_id == product.id, ProductImage.is_primary.is_(True))
+    )
+    db.session.add(
+        ProductImage(
+            product_id=product.id,
+            object_key=object_key,
+            sha256=digest,
+            mime_type=mime,
+            size_bytes=len(payload),
+            image_role="primary" if existing_primary is None else "detail",
+            sort_order=0 if existing_primary is None else 1,
+            is_primary=existing_primary is None,
+        )
+    )
+    return absolute
+
+
+def _product_profile(payload: dict) -> dict | None:
+    profile = payload.get("profile")
+    return profile if isinstance(profile, dict) else None
+
+
+def _sync_procurement_product(order: ProcurementOrder, payload: dict, image: tuple[bytes, str, str] | None) -> Path | None:
+    """编辑采购单时，把同一套商品资料写回商品。空字段会清掉，不再保留旧值。"""
+    product = db.session.get(Product, order.product_id)
+    if product is None:
+        raise ValueError("采购商品不存在")
+    title = str(payload.get("title") or "").strip()
+    if title:
+        if len(title) > 255:
+            raise ValueError("商品名称过长")
+        product.title = title
+    profile = _product_profile(payload)
+    if profile:
+        apply_product_profile(product, profile)
+        for code, limit in (
+            ("series", 128),
+            ("article_no", 128),
+            ("model_name", 128),
+            ("color", 64),
+            ("material", 128),
+            ("specification", 255),
+            ("condition_grade", 32),
+            ("defects", 1000),
+            ("description", 1000),
+        ):
+            if code in profile:
+                setattr(product, code, _clip_text(profile.get(code), limit))
+        if profile.get("brand_id") in (None, "") and not _clip_text(profile.get("brand"), 128):
+            product.brand_id = None
+        if profile.get("category_id") in (None, "") and not _clip_text(profile.get("category"), 128):
+            product.category_id = None
+    sku = db.session.get(ProductSku, order.sku_id) if order.sku_id else None
+    if sku is not None:
+        sku.cost_price = order.unit_cost
+        sku.currency = order.currency
+        if profile and "sale_price" in profile:
+            raw_sale = profile.get("sale_price")
+            if raw_sale in (None, ""):
+                sku.sale_price = Decimal("0")
+            else:
+                sale_price = _parse_decimal(raw_sale)
+                if sale_price is None:
+                    raise ValueError("参考售价必须为非负数字")
+                sku.sale_price = sale_price
+    written: Path | None = None
+    if image is not None:
+        data, mime, suffix = image
+        for current in db.session.scalars(
+            select(ProductImage).where(ProductImage.product_id == product.id, ProductImage.is_primary.is_(True))
+        ).all():
+            current.is_primary = False
+        db.session.flush()
+        written = _store_primary_image(product, data, mime, suffix)
+    product.updated_by = _actor_id()
+    return written
+
+
+def _create_product_from_image(
+    title: str,
+    *,
+    unit_cost: Decimal,
+    currency: str,
+    user_id: int | None,
+    profile: dict | None = None,
+) -> tuple[Product | None, ProductSku | None, str | None]:
+    title = title.strip()
+    if not title:
+        return None, None, "请填写商品名称"
+    if len(title) > 255:
+        return None, None, "商品名称过长"
+    stamp = date.today().strftime("%Y%m%d")
+    product_no = None
+    for _ in range(12):
+        candidate = f"OWN-{stamp}-{secrets.token_hex(3).upper()}"
+        exists = db.session.scalar(select(Product.id).where(Product.product_no == candidate))
+        if not exists:
+            product_no = candidate
+            break
+    if product_no is None:
+        return None, None, "生成商品编号失败，请重试"
+    product = Product(
+        product_no=product_no,
+        title=title,
+        review_status="draft",
+        lifecycle_status="available",
+        source_type="manual",
+        attributes={"platform_status": "unknown", "origin": "procurement_image"},
+        created_by=user_id,
+        updated_by=user_id,
+    )
+    db.session.add(product)
+    db.session.flush()
+    sku = ProductSku(
+        product_id=product.id,
+        sku_code=product_no,
+        cost_price=unit_cost,
+        sale_price=Decimal("0"),
+        currency=currency,
+    )
+    if profile and profile.get("sale_price") not in (None, ""):
+        sale_price = _parse_decimal(profile.get("sale_price"))
+        if sale_price is None:
+            return None, None, "参考售价必须为非负数字"
+        sku.sale_price = sale_price
+    db.session.add(sku)
+    db.session.flush()
+    apply_product_profile(product, profile)
+    return product, sku, None
+
+
+def _generate_procurement_no() -> str | None:
+    stamp = date.today().strftime("%Y%m%d")
+    for _ in range(12):
+        candidate = f"CG{stamp}{secrets.token_hex(3).upper()}"
+        exists = db.session.scalar(
+            select(ProcurementOrder.id).where(ProcurementOrder.procurement_no == candidate)
+        )
+        if not exists:
+            return candidate
+    return None
+
+
+def _serialize_order(
+    order: ProcurementOrder,
+    product: Product,
+    sku: ProductSku | None,
+    warehouse: Warehouse | None,
+    *,
+    has_image: bool = False,
+    brand_name: str | None = None,
+    category_name: str | None = None,
+) -> dict:
+    return {
+        "id": order.id,
+        "procurement_no": order.procurement_no,
+        "product_id": order.product_id,
+        "product_no": product.product_no,
+        "product_title": product.title,
+        "has_image": has_image,
+        "category_name": category_name,
+        "brand_name": brand_name,
+        "series": product.series,
+        "color": product.color,
+        "material": product.material,
+        "specification": product.specification,
+        "condition_grade": product.condition_grade,
+        "sale_price": _money_text(sku.sale_price) if sku is not None else None,
+        "sku_id": order.sku_id,
+        "sku_code": sku.sku_code if sku else None,
+        "supplier_id": order.supplier_id,
+        "supplier_name": order.supplier_name,
+        "supplier_contact": order.supplier_contact,
+        "quantity": order.quantity,
+        "unit_cost": _money_text(order.unit_cost),
+        "total_cost": _money_text(order.total_cost),
+        "currency": order.currency,
+        "status": order.status,
+        "status_label": PROCUREMENT_STATUS_LABELS.get(order.status, order.status),
+        "warehouse_name": warehouse.name if warehouse else None,
+        "expected_at": order.expected_at.isoformat() if order.expected_at else None,
+        "received_at": order.received_at.isoformat() if order.received_at else None,
+        "remark": order.remark,
+        "created_at": order.created_at.isoformat() if order.created_at else None,
+    }
+
+
+def _load_order_snapshot(order_id: int) -> dict | None:
+    row = db.session.execute(
+        select(ProcurementOrder, Product, ProductSku, Warehouse, ProductBrand.name, ProductCategory.name)
+        .join(Product, Product.id == ProcurementOrder.product_id)
+        .outerjoin(ProductSku, ProductSku.id == ProcurementOrder.sku_id)
+        .outerjoin(Warehouse, Warehouse.id == ProcurementOrder.warehouse_id)
+        .outerjoin(ProductBrand, ProductBrand.id == Product.brand_id)
+        .outerjoin(ProductCategory, ProductCategory.id == Product.category_id)
+        .where(ProcurementOrder.id == order_id)
+    ).first()
+    if row is None:
+        return None
+    has_image = db.session.scalar(
+        select(ProductImage.id).where(ProductImage.product_id == row[1].id).limit(1)
+    ) is not None
+    return _serialize_order(row[0], row[1], row[2], row[3], has_image=has_image, brand_name=row[4], category_name=row[5])
+
+
+def register_procurement_routes(bp: Blueprint) -> None:
+    @bp.get("/procurements")
+    @permission_required("menu.procurement")
+    def list_procurements():
+        try:
+            page = max(1, int(request.args.get("page", "1")))
+        except ValueError:
+            return fail("页码无效", 42201, 422)
+        page = min(page, 100000)
+        query = request.args.get("q", "").strip()[:100]
+        status = request.args.get("status", "all")
+        if status not in {"all", *PROCUREMENT_STATUS_LABELS}:
+            return fail("采购单状态无效", 42201, 422)
+
+        conditions = []
+        if status != "all":
+            conditions.append(ProcurementOrder.status == status)
+        if query:
+            conditions.append(
+                or_(
+                    ProcurementOrder.procurement_no.like(f"%{query}%"),
+                    ProcurementOrder.supplier_name.like(f"%{query}%"),
+                    Product.product_no.like(f"%{query}%"),
+                    Product.title.like(f"%{query}%"),
+                )
+            )
+        total = db.session.scalar(
+            select(func.count(ProcurementOrder.id))
+            .join(Product, Product.id == ProcurementOrder.product_id)
+            .where(*conditions)
+        ) or 0
+        rows = db.session.execute(
+            select(ProcurementOrder, Product, ProductSku, Warehouse, ProductBrand.name, ProductCategory.name)
+            .join(Product, Product.id == ProcurementOrder.product_id)
+            .outerjoin(ProductSku, ProductSku.id == ProcurementOrder.sku_id)
+            .outerjoin(Warehouse, Warehouse.id == ProcurementOrder.warehouse_id)
+            .outerjoin(ProductBrand, ProductBrand.id == Product.brand_id)
+            .outerjoin(ProductCategory, ProductCategory.id == Product.category_id)
+            .where(*conditions)
+            .order_by(ProcurementOrder.created_at.desc(), ProcurementOrder.id.desc())
+            .limit(PAGE_SIZE)
+            .offset((page - 1) * PAGE_SIZE)
+        ).all()
+
+        product_ids = [row[1].id for row in rows]
+        image_product_ids = set(
+            db.session.scalars(
+                select(ProductImage.product_id).where(ProductImage.product_id.in_(product_ids))
+            ).all()
+        ) if product_ids else set()
+
+        summary = {
+            "total": db.session.scalar(select(func.count(ProcurementOrder.id))) or 0,
+            "draft": db.session.scalar(
+                select(func.count(ProcurementOrder.id)).where(ProcurementOrder.status == "draft")
+            ) or 0,
+            "ordered": db.session.scalar(
+                select(func.count(ProcurementOrder.id)).where(ProcurementOrder.status == "ordered")
+            ) or 0,
+            "received": db.session.scalar(
+                select(func.count(ProcurementOrder.id)).where(ProcurementOrder.status == "received")
+            ) or 0,
+            "cancelled": db.session.scalar(
+                select(func.count(ProcurementOrder.id)).where(ProcurementOrder.status == "cancelled")
+            ) or 0,
+            "ordered_amount": _money_text(
+                db.session.scalar(
+                    select(func.sum(ProcurementOrder.total_cost)).where(
+                        ProcurementOrder.status == "ordered",
+                        ProcurementOrder.currency == "CNY",
+                    )
+                )
+                or 0
+            ),
+            "received_amount": _money_text(
+                db.session.scalar(
+                    select(func.sum(ProcurementOrder.total_cost)).where(
+                        ProcurementOrder.status == "received",
+                        ProcurementOrder.currency == "CNY",
+                    )
+                )
+                or 0
+            ),
+        }
+        return ok(
+            {
+                "items": [
+                    _serialize_order(
+                        row[0], row[1], row[2], row[3],
+                        has_image=row[1].id in image_product_ids,
+                        brand_name=row[4],
+                        category_name=row[5],
+                    ) for row in rows
+                ],
+                "total": total,
+                "page": page,
+                "page_size": PAGE_SIZE,
+                "summary": summary,
+            }
+        )
+
+    @bp.get("/procurements/product-options")
+    @permission_required("menu.procurement")
+    def procurement_product_options():
+        """采购单商品选择器：只返回未归档且有 SKU 的商品。"""
+        query = request.args.get("q", "").strip()[:100]
+        first_sku = (
+            select(
+                ProductSku.product_id.label("product_id"),
+                func.min(ProductSku.id).label("sku_id"),
+            )
+            .group_by(ProductSku.product_id)
+            .subquery()
+        )
+        conditions = [Product.archived_at.is_(None)]
+        if query:
+            conditions.append(
+                or_(Product.product_no.like(f"%{query}%"), Product.title.like(f"%{query}%"))
+            )
+        rows = db.session.execute(
+            select(Product, ProductSku)
+            .join(first_sku, first_sku.c.product_id == Product.id)
+            .join(ProductSku, ProductSku.id == first_sku.c.sku_id)
+            .where(*conditions)
+            .order_by(Product.created_at.desc(), Product.id.desc())
+            .limit(20)
+        ).all()
+        return ok(
+            {
+                "items": [
+                    {
+                        "id": product.id,
+                        "product_no": product.product_no,
+                        "title": product.title,
+                        "sku_id": sku.id,
+                        "sku_code": sku.sku_code,
+                        "cost_price": _money_text(sku.cost_price),
+                        "currency": sku.currency,
+                    }
+                    for product, sku in rows
+                ]
+            }
+        )
+
+    @bp.post("/procurements")
+    @permission_required("procurement.create")
+    def create_procurement():
+        upload = None
+        if request.content_type and "multipart/form-data" in request.content_type:
+            try:
+                payload = json.loads(request.form.get("payload") or "{}")
+            except json.JSONDecodeError:
+                return fail("采购单数据格式无效", 42201, 422)
+            upload = request.files.get("image")
+        else:
+            payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return fail("采购单数据格式无效", 42201, 422)
+
+        image = None
+        if upload is not None and getattr(upload, "filename", ""):
+            parsed = _read_upload_image(upload)
+            if isinstance(parsed, str):
+                return fail(parsed, 42201, 422)
+            image = parsed
+
+        product = None
+        sku = None
+        create_title = None
+        if payload.get("product_id") not in (None, ""):
+            try:
+                product_id = int(payload.get("product_id"))
+            except (TypeError, ValueError):
+                return fail("请选择采购商品", 42201, 422)
+            sku_id = None
+            if payload.get("sku_id") not in (None, ""):
+                try:
+                    sku_id = int(payload.get("sku_id"))
+                except (TypeError, ValueError):
+                    return fail("SKU 无效", 42201, 422)
+            product, sku, error = _resolve_product_sku(product_id, sku_id)
+            if error is not None:
+                return fail(error, 42201, 422)
+        else:
+            create_title = str(payload.get("title") or "").strip()
+            if image is None:
+                return fail("请上传商品图片，或选择已有商品", 42201, 422)
+            if not create_title:
+                return fail("请填写商品名称", 42201, 422)
+
+        supplier_id = None
+        supplier_name = str(payload.get("supplier_name") or "").strip()
+        supplier_contact = str(payload.get("supplier_contact") or "").strip() or None
+        if payload.get("supplier_id") not in (None, ""):
+            try:
+                supplier_id = int(payload.get("supplier_id"))
+            except (TypeError, ValueError):
+                return fail("供应商无效", 42201, 422)
+            supplier = db.session.get(Supplier, supplier_id)
+            if supplier is None:
+                return fail("供应商不存在", 42201, 422)
+            if supplier.status != "active":
+                return fail("供应商已停用", 42201, 422)
+            supplier_name = supplier.name
+            if supplier_contact is None:
+                supplier_contact = supplier.contact
+        if not supplier_name:
+            return fail("请选择供应商", 42201, 422)
+        if len(supplier_name) > 128:
+            return fail("供应商名称过长", 42201, 422)
+        if supplier_contact is not None and len(supplier_contact) > 128:
+            return fail("供应商联系人过长", 42201, 422)
+
+        quantity = _parse_quantity(payload.get("quantity", 1))
+        if quantity is None:
+            return fail("采购数量必须为 1 到 1000000 的整数", 42201, 422)
+        default_cost = sku.cost_price if sku is not None else 0
+        unit_cost = _parse_decimal(payload.get("unit_cost", default_cost))
+        if unit_cost is None:
+            return fail("采购单价必须为非负数字", 42201, 422)
+        currency = _valid_currency(payload.get("currency") or (sku.currency if sku is not None else None) or "CNY")
+        if currency is None:
+            return fail("币种无效", 42201, 422)
+        status = str(payload.get("status") or "ordered").strip()
+        if status not in CREATE_STATUSES:
+            return fail("采购单状态无效", 42201, 422)
+
+        warehouse_id = None
+        if payload.get("warehouse_id") not in (None, ""):
+            try:
+                warehouse_id = int(payload.get("warehouse_id"))
+            except (TypeError, ValueError):
+                return fail("仓库无效", 42201, 422)
+        warehouse, error = _resolve_warehouse(warehouse_id)
+        if error is not None:
+            return fail(error, 42201, 422)
+
+        try:
+            expected_at = _parse_expected_at(payload.get("expected_at"))
+        except ValueError as exc:
+            return fail(str(exc), 42201, 422)
+        remark = str(payload.get("remark") or "").strip() or None
+        if remark is not None and len(remark) > 1000:
+            return fail("备注不能超过 1000 字", 42201, 422)
+
+        user_id = _actor_id()
+        written_image: Path | None = None
+        try:
+            if product is None or sku is None:
+                product, sku, error = _create_product_from_image(
+                    create_title or "",
+                    unit_cost=unit_cost,
+                    currency=currency,
+                    user_id=user_id,
+                    profile=_product_profile(payload),
+                )
+                if error is not None or product is None or sku is None:
+                    raise ValueError(error or "创建商品失败")
+            if image is not None:
+                data, mime, suffix = image
+                written_image = _store_primary_image(product, data, mime, suffix)
+            procurement_no = _generate_procurement_no()
+            if procurement_no is None:
+                raise ValueError("生成采购单号失败，请重试")
+            order = ProcurementOrder(
+                procurement_no=procurement_no,
+                product_id=product.id,
+                sku_id=sku.id,
+                supplier_id=supplier_id,
+                supplier_name=supplier_name,
+                supplier_contact=supplier_contact,
+                quantity=quantity,
+                unit_cost=unit_cost,
+                total_cost=_money(unit_cost * quantity),
+                currency=currency,
+                status=status,
+                warehouse_id=warehouse.id,
+                expected_at=expected_at,
+                remark=remark,
+                created_by=user_id,
+                updated_by=user_id,
+            )
+            db.session.add(order)
+            db.session.flush()
+            record_event(
+                "procurement",
+                order.id,
+                "procurement.created",
+                entity_no=order.procurement_no,
+                message=f"采购单登记：{product.title}",
+                detail={
+                    "product_no": product.product_no,
+                    "supplier_name": supplier_name,
+                    "quantity": quantity,
+                    "unit_cost": _money_text(unit_cost),
+                    "status": status,
+                },
+            )
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            if written_image is not None:
+                written_image.unlink(missing_ok=True)
+            return fail(str(exc), 42201, 422)
+        except IntegrityError:
+            db.session.rollback()
+            if written_image is not None:
+                written_image.unlink(missing_ok=True)
+            return fail("采购单号冲突，请重试", 40901, 409)
+        return ok(_load_order_snapshot(order.id))
+
+    @bp.post("/procurements/batch")
+    @permission_required("procurement.create")
+    def create_procurements_batch():
+        """一次登记多件商品：共用供应商、到货与状态，每件商品生成一张采购单。
+
+        可上传多张商品图，一张图对应一件商品。未选择已有商品时，按图片新建草稿商品并写入主图。
+        """
+        uploads: list[Any] = []
+        if request.content_type and "multipart/form-data" in request.content_type:
+            try:
+                payload = json.loads(request.form.get("payload") or "{}")
+            except json.JSONDecodeError:
+                return fail("批量采购数据格式无效", 42201, 422)
+            uploads = request.files.getlist("images")
+        else:
+            payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return fail("批量采购数据格式无效", 42201, 422)
+        items = payload.get("items")
+        if not isinstance(items, list) or not items:
+            return fail("请至少添加一件采购商品", 42201, 422)
+        if len(items) > MAX_BATCH_ITEMS:
+            return fail(f"一次最多登记 {MAX_BATCH_ITEMS} 件商品", 42201, 422)
+
+        supplier_id = None
+        supplier_name = str(payload.get("supplier_name") or "").strip()
+        supplier_contact = str(payload.get("supplier_contact") or "").strip() or None
+        if payload.get("supplier_id") not in (None, ""):
+            try:
+                supplier_id = int(payload.get("supplier_id"))
+            except (TypeError, ValueError):
+                return fail("供应商无效", 42201, 422)
+            supplier = db.session.get(Supplier, supplier_id)
+            if supplier is None:
+                return fail("供应商不存在", 42201, 422)
+            if supplier.status != "active":
+                return fail("供应商已停用", 42201, 422)
+            supplier_name = supplier.name
+            if supplier_contact is None:
+                supplier_contact = supplier.contact
+        if not supplier_name:
+            return fail("请选择供应商", 42201, 422)
+        if len(supplier_name) > 128:
+            return fail("供应商名称过长", 42201, 422)
+        if supplier_contact is not None and len(supplier_contact) > 128:
+            return fail("供应商联系人过长", 42201, 422)
+
+        status = str(payload.get("status") or "ordered").strip()
+        if status not in CREATE_STATUSES:
+            return fail("采购单状态无效", 42201, 422)
+        currency = _valid_currency(payload.get("currency") or "CNY")
+        if currency is None:
+            return fail("币种无效", 42201, 422)
+
+        warehouse_id = None
+        if payload.get("warehouse_id") not in (None, ""):
+            try:
+                warehouse_id = int(payload.get("warehouse_id"))
+            except (TypeError, ValueError):
+                return fail("仓库无效", 42201, 422)
+        warehouse, error = _resolve_warehouse(warehouse_id)
+        if error is not None:
+            return fail(error, 42201, 422)
+
+        try:
+            expected_at = _parse_expected_at(payload.get("expected_at"))
+        except ValueError as exc:
+            return fail(str(exc), 42201, 422)
+        remark = str(payload.get("remark") or "").strip() or None
+        if remark is not None and len(remark) > 1000:
+            return fail("备注不能超过 1000 字", 42201, 422)
+
+        image_payloads: list[tuple[bytes, str, str]] = []
+        for index, upload in enumerate(uploads, start=1):
+            if upload is None or not getattr(upload, "filename", ""):
+                continue
+            parsed = _read_upload_image(upload)
+            if isinstance(parsed, str):
+                return fail(f"第 {index} 张图片：{parsed}", 42201, 422)
+            image_payloads.append(parsed)
+
+        seen_products: set[int] = set()
+        prepared: list[dict[str, Any]] = []
+        for index, item in enumerate(items, start=1):
+            if not isinstance(item, dict):
+                return fail(f"第 {index} 行商品无效", 42201, 422)
+            image = None
+            if item.get("image_index") not in (None, ""):
+                try:
+                    image_index = int(item.get("image_index"))
+                except (TypeError, ValueError):
+                    return fail(f"第 {index} 行图片序号无效", 42201, 422)
+                if image_index < 0 or image_index >= len(image_payloads):
+                    return fail(f"第 {index} 行缺少对应商品图", 42201, 422)
+                image = image_payloads[image_index]
+
+            product = None
+            sku = None
+            create_title = None
+            if item.get("product_id") not in (None, ""):
+                try:
+                    product_id = int(item.get("product_id"))
+                except (TypeError, ValueError):
+                    return fail(f"第 {index} 行请选择采购商品", 42201, 422)
+                sku_id = None
+                if item.get("sku_id") not in (None, ""):
+                    try:
+                        sku_id = int(item.get("sku_id"))
+                    except (TypeError, ValueError):
+                        return fail(f"第 {index} 行 SKU 无效", 42201, 422)
+                product, sku, error = _resolve_product_sku(product_id, sku_id)
+                if error is not None:
+                    return fail(f"第 {index} 行：{error}", 42201, 422)
+                if product.id in seen_products:
+                    return fail(f"商品「{product.title}」重复，请合并数量后提交", 42201, 422)
+                seen_products.add(product.id)
+            else:
+                create_title = str(item.get("title") or "").strip()
+                if image is None:
+                    return fail(f"第 {index} 行请选择已有商品，或上传一张商品图", 42201, 422)
+                if not create_title:
+                    return fail(f"第 {index} 行请填写商品名称", 42201, 422)
+            quantity = _parse_quantity(item.get("quantity", 1))
+            if quantity is None:
+                return fail(f"第 {index} 行采购数量必须为 1 到 1000000 的整数", 42201, 422)
+            default_cost = sku.cost_price if sku is not None else 0
+            unit_cost = _parse_decimal(item.get("unit_cost", default_cost))
+            if unit_cost is None:
+                return fail(f"第 {index} 行采购单价必须为非负数字", 42201, 422)
+            prepared.append(
+                {
+                    "product": product,
+                    "sku": sku,
+                    "create_title": create_title,
+                    "profile": _product_profile(item) if isinstance(item, dict) else None,
+                    "quantity": quantity,
+                    "unit_cost": unit_cost,
+                    "image": image,
+                }
+            )
+
+        user_id = _actor_id()
+        created_ids: list[int] = []
+        written_images: list[Path] = []
+        try:
+            for row in prepared:
+                product = row["product"]
+                sku = row["sku"]
+                quantity = row["quantity"]
+                unit_cost = row["unit_cost"]
+                if product is None:
+                    product, sku, error = _create_product_from_image(
+                        row["create_title"],
+                        unit_cost=unit_cost,
+                        currency=currency,
+                        user_id=user_id,
+                        profile=row["profile"],
+                    )
+                    if error is not None or product is None or sku is None:
+                        raise ValueError(error or "创建商品失败")
+                if row["image"] is not None:
+                    data, mime, suffix = row["image"]
+                    written_images.append(_store_primary_image(product, data, mime, suffix))
+                procurement_no = _generate_procurement_no()
+                if procurement_no is None:
+                    raise ValueError("生成采购单号失败，请重试")
+                order = ProcurementOrder(
+                    procurement_no=procurement_no,
+                    product_id=product.id,
+                    sku_id=sku.id,
+                    supplier_id=supplier_id,
+                    supplier_name=supplier_name,
+                    supplier_contact=supplier_contact,
+                    quantity=quantity,
+                    unit_cost=unit_cost,
+                    total_cost=_money(unit_cost * quantity),
+                    currency=currency,
+                    status=status,
+                    warehouse_id=warehouse.id,
+                    expected_at=expected_at,
+                    remark=remark,
+                    created_by=user_id,
+                    updated_by=user_id,
+                )
+                db.session.add(order)
+                db.session.flush()
+                record_event(
+                    "procurement",
+                    order.id,
+                    "procurement.created",
+                    entity_no=order.procurement_no,
+                    message=f"批量采购登记：{product.title}",
+                    detail={
+                        "product_no": product.product_no,
+                        "supplier_name": supplier_name,
+                        "quantity": quantity,
+                        "unit_cost": _money_text(unit_cost),
+                        "status": status,
+                        "batch": True,
+                    },
+                )
+                created_ids.append(order.id)
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            for path in written_images:
+                path.unlink(missing_ok=True)
+            return fail(str(exc), 42201, 422)
+        except IntegrityError:
+            db.session.rollback()
+            for path in written_images:
+                path.unlink(missing_ok=True)
+            return fail("采购单号冲突，请重试", 40901, 409)
+
+        snapshots = [snapshot for order_id in created_ids if (snapshot := _load_order_snapshot(order_id))]
+        return ok({"created": len(snapshots), "items": snapshots})
+
+    @bp.put("/procurements/<int:order_id>")
+    @permission_required("procurement.update")
+    def update_procurement(order_id: int):
+        order = db.session.scalar(
+            select(ProcurementOrder).where(ProcurementOrder.id == order_id).with_for_update()
+        )
+        if order is None:
+            return fail("采购单不存在", 40400, 404)
+        if order.status not in EDITABLE_STATUSES:
+            return fail("已入库或已取消的采购单不能修改", 42201, 422)
+
+        upload = None
+        if request.content_type and "multipart/form-data" in request.content_type:
+            try:
+                payload = json.loads(request.form.get("payload") or "{}")
+            except json.JSONDecodeError:
+                return fail("采购单数据格式无效", 42201, 422)
+            upload = request.files.get("image")
+        else:
+            payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return fail("采购单数据格式无效", 42201, 422)
+        image = None
+        if upload is not None and getattr(upload, "filename", ""):
+            parsed_image = _read_upload_image(upload)
+            if isinstance(parsed_image, str):
+                return fail(parsed_image, 42201, 422)
+            image = parsed_image
+        changes: dict[str, Any] = {}
+
+        if "product_id" in payload:
+            try:
+                product_id = int(payload.get("product_id"))
+            except (TypeError, ValueError):
+                return fail("请选择采购商品", 42201, 422)
+            sku_id = None
+            if payload.get("sku_id") not in (None, ""):
+                try:
+                    sku_id = int(payload.get("sku_id"))
+                except (TypeError, ValueError):
+                    return fail("SKU 无效", 42201, 422)
+            product, sku, error = _resolve_product_sku(product_id, sku_id)
+            if error is not None:
+                return fail(error, 42201, 422)
+            order.product_id = product.id
+            order.sku_id = sku.id
+            changes["product_id"] = product.id
+
+        if "supplier_id" in payload:
+            raw_supplier_id = payload.get("supplier_id")
+            if raw_supplier_id in (None, ""):
+                if order.supplier_id is not None:
+                    order.supplier_id = None
+                    changes["supplier_id"] = None
+            else:
+                try:
+                    supplier_id = int(raw_supplier_id)
+                except (TypeError, ValueError):
+                    return fail("供应商无效", 42201, 422)
+                supplier = db.session.get(Supplier, supplier_id)
+                if supplier is None:
+                    return fail("供应商不存在", 42201, 422)
+                if supplier.status != "active" and supplier.id != order.supplier_id:
+                    return fail("供应商已停用", 42201, 422)
+                if order.supplier_id != supplier.id:
+                    changes["supplier_id"] = supplier.id
+                order.supplier_id = supplier.id
+                if order.supplier_name != supplier.name:
+                    changes["supplier_name"] = supplier.name
+                order.supplier_name = supplier.name
+                if "supplier_contact" not in payload and supplier.contact:
+                    if order.supplier_contact != supplier.contact:
+                        changes["supplier_contact"] = supplier.contact
+                    order.supplier_contact = supplier.contact
+
+        if "supplier_name" in payload and payload.get("supplier_id") in (None, ""):
+            supplier_name = str(payload.get("supplier_name") or "").strip()
+            if not supplier_name:
+                return fail("请填写供应商名称", 42201, 422)
+            if len(supplier_name) > 128:
+                return fail("供应商名称过长", 42201, 422)
+            if supplier_name != order.supplier_name:
+                changes["supplier_name"] = supplier_name
+            order.supplier_name = supplier_name
+
+        if "supplier_contact" in payload:
+            supplier_contact = str(payload.get("supplier_contact") or "").strip() or None
+            if supplier_contact is not None and len(supplier_contact) > 128:
+                return fail("供应商联系人过长", 42201, 422)
+            if supplier_contact != order.supplier_contact:
+                changes["supplier_contact"] = supplier_contact
+            order.supplier_contact = supplier_contact
+
+        if "quantity" in payload:
+            quantity = _parse_quantity(payload.get("quantity"))
+            if quantity is None:
+                return fail("采购数量必须为 1 到 1000000 的整数", 42201, 422)
+            if quantity != order.quantity:
+                changes["quantity"] = quantity
+            order.quantity = quantity
+
+        if "unit_cost" in payload:
+            unit_cost = _parse_decimal(payload.get("unit_cost"))
+            if unit_cost is None:
+                return fail("采购单价必须为非负数字", 42201, 422)
+            if unit_cost != order.unit_cost:
+                changes["unit_cost"] = _money_text(unit_cost)
+            order.unit_cost = unit_cost
+
+        if "currency" in payload:
+            currency = _valid_currency(payload.get("currency"))
+            if currency is None:
+                return fail("币种无效", 42201, 422)
+            if currency != order.currency:
+                changes["currency"] = currency
+            order.currency = currency
+
+        if "warehouse_id" in payload:
+            warehouse_id = None
+            if payload.get("warehouse_id") not in (None, ""):
+                try:
+                    warehouse_id = int(payload.get("warehouse_id"))
+                except (TypeError, ValueError):
+                    return fail("仓库无效", 42201, 422)
+            warehouse, error = _resolve_warehouse(warehouse_id)
+            if error is not None:
+                return fail(error, 42201, 422)
+            if order.warehouse_id != warehouse.id:
+                changes["warehouse_id"] = warehouse.id
+            order.warehouse_id = warehouse.id
+
+        if "expected_at" in payload:
+            try:
+                expected_at = _parse_expected_at(payload.get("expected_at"))
+            except ValueError as exc:
+                return fail(str(exc), 42201, 422)
+            changes["expected_at"] = expected_at.isoformat() if expected_at else None
+            order.expected_at = expected_at
+
+        if "remark" in payload:
+            remark = str(payload.get("remark") or "").strip() or None
+            if remark is not None and len(remark) > 1000:
+                return fail("备注不能超过 1000 字", 42201, 422)
+            changes["remark"] = remark
+            order.remark = remark
+
+        if "status" in payload:
+            status = str(payload.get("status") or "").strip()
+            if status not in CREATE_STATUSES:
+                return fail("采购单状态无效", 42201, 422)
+            if status != order.status:
+                changes["status"] = status
+            order.status = status
+
+        order.total_cost = _money(order.unit_cost * order.quantity)
+        order.updated_by = _actor_id()
+        written_image: Path | None = None
+        try:
+            written_image = _sync_procurement_product(order, payload, image)
+            if changes or payload.get("title") or _product_profile(payload) or image is not None:
+                record_event(
+                    "procurement",
+                    order.id,
+                    "procurement.updated",
+                    entity_no=order.procurement_no,
+                    message="采购单已更新",
+                    detail=changes or {"product_id": order.product_id},
+                )
+            db.session.commit()
+        except ValueError as exc:
+            db.session.rollback()
+            if written_image is not None:
+                written_image.unlink(missing_ok=True)
+            return fail(str(exc), 42201, 422)
+        except IntegrityError:
+            db.session.rollback()
+            if written_image is not None:
+                written_image.unlink(missing_ok=True)
+            return fail("保存采购单失败", 40901, 409)
+        return ok(_load_order_snapshot(order.id))
+
+    @bp.post("/procurements/<int:order_id>/receive")
+    @permission_required("procurement.receive")
+    def receive_procurement(order_id: int):
+        order = db.session.scalar(
+            select(ProcurementOrder).where(ProcurementOrder.id == order_id).with_for_update()
+        )
+        if order is None:
+            return fail("采购单不存在", 40400, 404)
+        if order.status == "received":
+            return fail("采购单已入库，请勿重复操作", 42201, 422)
+        if order.status == "cancelled":
+            return fail("已取消的采购单不能入库", 42201, 422)
+        if order.status == "draft":
+            return fail("请先确认下单再入库", 42201, 422)
+
+        product, sku, error = _resolve_product_sku(order.product_id, order.sku_id)
+        if error is not None:
+            return fail(error, 42201, 422)
+        warehouse, error = _resolve_warehouse(order.warehouse_id)
+        if error is not None:
+            return fail(error, 42201, 422)
+
+        inventory = db.session.scalar(
+            select(Inventory)
+            .where(Inventory.sku_id == sku.id, Inventory.warehouse_id == warehouse.id)
+            .with_for_update()
+        )
+        if inventory is None:
+            inventory = Inventory(
+                sku_id=sku.id,
+                warehouse_id=warehouse.id,
+                on_hand=0,
+                reserved=0,
+            )
+            db.session.add(inventory)
+            db.session.flush()
+
+        before_on_hand = inventory.on_hand
+        inventory.on_hand = before_on_hand + order.quantity
+        inventory.version += 1
+        db.session.add(
+            InventoryLog(
+                inventory_id=inventory.id,
+                event_key=f"procurement:{order.procurement_no}"[:128],
+                log_type="inbound",
+                qty=order.quantity,
+                before_on_hand=before_on_hand,
+                after_on_hand=inventory.on_hand,
+                before_reserved=inventory.reserved,
+                after_reserved=inventory.reserved,
+                operator_id=_actor_id(),
+                remark=f"采购入库 {order.supplier_name}"[:500],
+            )
+        )
+        if order.unit_cost > 0:
+            sku.cost_price = order.unit_cost
+        order.sku_id = sku.id
+        order.warehouse_id = warehouse.id
+        order.status = "received"
+        order.received_at = utcnow()
+        order.updated_by = _actor_id()
+        record_event(
+            "procurement",
+            order.id,
+            "procurement.received",
+            entity_no=order.procurement_no,
+            message=f"采购入库：{product.title}",
+            detail={
+                "product_no": product.product_no,
+                "sku_code": sku.sku_code,
+                "quantity": order.quantity,
+                "warehouse": warehouse.code,
+                "before_on_hand": before_on_hand,
+                "after_on_hand": inventory.on_hand,
+            },
+        )
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return fail("库存写入冲突，请重试", 40901, 409)
+        snapshot = _load_order_snapshot(order.id) or {}
+        snapshot["inventory_on_hand"] = inventory.on_hand
+        return ok(snapshot)
+
+    @bp.post("/procurements/<int:order_id>/cancel")
+    @permission_required("procurement.cancel")
+    def cancel_procurement(order_id: int):
+        order = db.session.scalar(
+            select(ProcurementOrder).where(ProcurementOrder.id == order_id).with_for_update()
+        )
+        if order is None:
+            return fail("采购单不存在", 40400, 404)
+        if order.status == "received":
+            return fail("已入库的采购单不能取消", 42201, 422)
+        if order.status == "cancelled":
+            return fail("采购单已取消", 42201, 422)
+
+        previous_status = order.status
+        order.status = "cancelled"
+        order.updated_by = _actor_id()
+        record_event(
+            "procurement",
+            order.id,
+            "procurement.cancelled",
+            entity_no=order.procurement_no,
+            message="采购单已取消",
+            detail={"previous_status": previous_status},
+        )
+        db.session.commit()
+        return ok(_load_order_snapshot(order.id))
+
+    @bp.delete("/procurements/<int:order_id>")
+    @permission_required("procurement.cancel")
+    def delete_procurement(order_id: int):
+        order = db.session.scalar(
+            select(ProcurementOrder).where(ProcurementOrder.id == order_id).with_for_update()
+        )
+        if order is None:
+            return fail("采购单不存在", 40400, 404)
+        if order.status != "cancelled":
+            return fail("只能删除已取消的采购单", 42201, 422)
+        procurement_no = order.procurement_no
+        record_event(
+            "procurement",
+            order.id,
+            "procurement.deleted",
+            entity_no=procurement_no,
+            message="已取消的采购单已删除",
+        )
+        db.session.delete(order)
+        db.session.commit()
+        return ok({"id": order_id, "procurement_no": procurement_no})

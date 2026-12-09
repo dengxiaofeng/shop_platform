@@ -16,7 +16,9 @@ export const menuSections: MenuSection[] = [
     title: "商品与录入", icon: Boxes,
     contextPaths: ["/products/new", "/ai/recognition", "/ai/records", "/import"],
     entries: [
-      { title: "商品库", href: "/products", matches: ["/products/archived"] },
+      { title: "商品库", href: "/products", matches: ["/products/selling", "/products/offline"] },
+      { title: "采购管理", href: "/products/procurement" },
+      { title: "供应商", href: "/products/suppliers" },
       { title: "商品分类", href: "/products/categories" },
       { title: "品牌", href: "/products/brands" },
     ],
@@ -32,7 +34,7 @@ export const menuSections: MenuSection[] = [
   {
     title: "订单履约", icon: ClipboardList,
     entries: [
-      { title: "订单", href: "/orders", matches: ["/orders/unpaid", "/orders/pending-shipment", "/orders/shipped", "/orders/completed", "/orders/aftersales"] },
+      { title: "订单", href: "/orders", matches: ["/orders/unpaid", "/orders/pending-shipment", "/orders/shipped", "/orders/completed", "/orders/cancelled", "/orders/aftersales"] },
       { title: "库存", href: "/inventory", matches: ["/inventory/adjust", "/inventory/logs", "/inventory/stocktake", "/inventory/alerts"] },
     ],
   },

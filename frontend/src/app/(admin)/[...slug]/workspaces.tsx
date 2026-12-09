@@ -7,7 +7,9 @@ import { PlatformWorkspace } from "@/components/layout/platform-workspace"
 import { ProductCreateWorkspace } from "@/components/layout/product-create-workspace"
 import { ProductDetailWorkspace } from "@/components/layout/product-detail-workspace"
 import { ProductWorkspace } from "@/components/layout/product-workspace"
+import { ProcurementWorkspace } from "@/components/layout/procurement-workspace"
 import { PublishingWorkspace } from "@/components/layout/publishing-workspace"
+import { SupplierWorkspace } from "@/components/layout/supplier-workspace"
 import { SystemWorkspace } from "@/components/layout/system-workspace"
 import { TasksWorkspace } from "@/components/layout/tasks-workspace"
 import { findPage, type NavItem } from "@/config/navigation"
@@ -25,6 +27,9 @@ const PRODUCT_DETAIL_PATH = /^\/products\/(\d+)$/
 const redirects: Record<string, string> = {
   "/system/permissions": "/system/roles",
   "/orders/conflicts": "/orders",
+  "/products/archived": "/products",
+  "/products/draft": "/products",
+  "/products/pending-review": "/products",
 }
 
 /** 标题与导航目录不一致的页面（其余直接取 findPage） */
@@ -50,6 +55,14 @@ const registrations: WorkspaceRegistration[] = [
   {
     paths: ["/collection", "/collection/records"],
     render: (pathname) => <CollectionWorkspace key={pathname} pathname={pathname} />,
+  },
+  {
+    paths: ["/products/procurement"],
+    render: () => <ProcurementWorkspace />,
+  },
+  {
+    paths: ["/products/suppliers"],
+    render: () => <SupplierWorkspace />,
   },
   {
     paths: ["/products/brands"],

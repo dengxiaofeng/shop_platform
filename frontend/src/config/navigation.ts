@@ -16,6 +16,7 @@ export type NavItem = {
   href: string
   permission: string
   description: string
+  hidden?: boolean
 }
 
 export type NavGroup = {
@@ -48,10 +49,23 @@ export const navigation: NavGroup[] = [
         description: "统一商品库。支持筛选、分页和跨页批选。",
       },
       {
+        title: "采购管理",
+        href: "/products/procurement",
+        permission: "menu.procurement",
+        description: "登记采购单、跟踪到货并一键入库，采购成本写回商品 SKU。",
+      },
+      {
+        title: "供应商",
+        href: "/products/suppliers",
+        permission: "menu.procurement",
+        description: "维护采购供应商档案，采购单选择后自动带出联系人。",
+      },
+      {
         title: "新增商品",
         href: "/products/new",
         permission: "menu.products.create",
-        description: "手工创建商品草稿。识别结果和采集结果不能直接发布。",
+        description: "商品资料在采购管理中登记采购单时创建。",
+        hidden: true,
       },
       {
         title: "商品分类",
@@ -64,12 +78,6 @@ export const navigation: NavGroup[] = [
         href: "/products/brands",
         permission: "menu.brands",
         description: "维护品牌字典。未知品牌需要显式记录。",
-      },
-      {
-        title: "归档商品",
-        href: "/products/archived",
-        permission: "menu.products.archived",
-        description: "归档前确认没有在售刊登和未完成履约。历史数据不物理删除。",
       },
     ],
   },
@@ -202,6 +210,7 @@ export const navigation: NavGroup[] = [
       { title: "待发货", href: "/orders/pending-shipment", permission: "menu.orders", description: "已付款、等待发货的订单。" },
       { title: "已发货", href: "/orders/shipped", permission: "menu.orders", description: "已回传物流的订单。" },
       { title: "已完成", href: "/orders/completed", permission: "menu.orders", description: "履约完成的订单。" },
+      { title: "已取消", href: "/orders/cancelled", permission: "menu.orders", description: "买家或平台取消的订单。" },
       { title: "售后", href: "/orders/aftersales", permission: "menu.orders", description: "部分退款和退货。取消不会自动恢复可售库存。" },
     ],
   },
@@ -247,11 +256,8 @@ export const navigation: NavGroup[] = [
 
 export const productListPages: Record<string, { title: string; description: string; listStatus: string }> = {
   "/products": { title: "全部商品", description: "查看已同步的商品资料与状态。", listStatus: "all" },
-  "/products/archived": { title: "归档商品", description: "已归档商品，确认无在售刊登与未完成履约。", listStatus: "archived" },
   "/products/selling": { title: "已上架", description: "当前在售（平台上架）的商品。", listStatus: "selling" },
   "/products/offline": { title: "已下架", description: "已执行下架、不再在售的商品。", listStatus: "offline" },
-  "/products/draft": { title: "草稿", description: "未完成审核、未提交的商品草稿。", listStatus: "draft" },
-  "/products/pending-review": { title: "待审核", description: "已提交、等待审核的商品。", listStatus: "pending_review" },
 }
 
 export function findPage(pathname: string): { group: string; item: NavItem } | null {
@@ -262,7 +268,7 @@ export function findPage(pathname: string): { group: string; item: NavItem } | n
       item: {
         title: productList.title,
         href: pathname,
-        permission: pathname === "/products/archived" ? "menu.products.archived" : "menu.products",
+        permission: "menu.products",
         description: productList.description,
       },
     }

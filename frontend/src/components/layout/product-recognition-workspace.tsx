@@ -19,7 +19,6 @@ import { toast } from "sonner"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { CategorySearchSelect } from "@/components/layout/category-search-select"
 import {
-  CONDITION_OPTIONS,
   ENTRY_FIELD_CLASS,
   ENTRY_TEXTAREA_CLASS,
   EntryChecklist,
@@ -54,6 +53,7 @@ type RecognitionResult = {
   latency_ms: number | null
   review_required: boolean
   provider_mode: string
+  error: string | null
   images: RecognitionImage[]
   fields: RecognitionField[]
   defects: unknown[]
@@ -69,23 +69,39 @@ type ConfirmProductResult = {
 type LocalImage = { id: string; file: File; preview: string }
 
 const fieldLabels: Record<string, string> = {
-  title: "商品名称",
+  title: "商品标题",
   brand: "品牌",
   category: "分类",
   series: "系列",
   model_name: "型号",
   article_no: "货号",
-  color: "颜色",
+  color: "主颜色",
+  secondary_color: "辅助颜色",
   material: "材质",
+  pattern: "图案",
+  style: "款式",
+  structure: "结构",
+  size_mark: "尺寸标识",
   specification: "规格",
   condition_grade: "成色",
-  defects: "瑕疵",
-  description: "描述",
+  defects: "可见瑕疵",
+  logo_visible: "Logo",
+  brand_features: "品牌特征",
+  description: "可见描述",
 }
 
+const conditionChoices = [
+  { value: "S", label: "S · 全新或未使用" },
+  { value: "A", label: "A · 近全新" },
+  { value: "B", label: "B · 轻微使用痕迹" },
+  { value: "C", label: "C · 明显使用痕迹" },
+  { value: "D", label: "D · 严重磨损或损坏" },
+]
+
 const sourceLabels: Record<string, string> = {
-  vision: "视觉",
-  ocr: "OCR",
+  vision: "视觉观察",
+  inference: "推测",
+  ocr: "标识文字",
   vector: "向量",
   rule: "规则",
   manual: "人工",
@@ -223,7 +239,9 @@ export function ProductRecognitionWorkspace() {
         return
       }
       applyResult(response.data)
-      toast.success("识别完成，请人工确认字段")
+      if (response.data.error) toast.error(response.data.error)
+      else if (response.data.provider_mode === "mock") toast.message("模型未启用，当前为演示识别")
+      else toast.success("识别完成，请人工确认字段")
     } catch {
       toast.error("识别失败，请检查网络连接")
     } finally {
@@ -500,6 +518,22 @@ export function ProductRecognitionWorkspace() {
               </ul>
             </div>
           ) : null}
+          {result.defects.length > 0 ? (
+            <div className="border-t px-5 py-4">
+              <h4 className="text-xs font-medium text-muted-foreground">瑕疵检查</h4>
+              <ul className="mt-3 space-y-1.5 text-sm">
+                {result.defects.map((item) => {
+                  const row = item as { item?: string; status?: string; detail?: string | null }
+                  return (
+                    <li key={row.item || String(item)} className="flex justify-between gap-3">
+                      <span>{row.item || "检查项"}</span>
+                      <span className="text-muted-foreground">{row.detail ? `${row.status} · ${row.detail}` : row.status || "未检查"}</span>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          ) : null}
         </section>
 
         <aside className="xl:sticky xl:top-4 xl:self-start">
@@ -525,7 +559,7 @@ export function ProductRecognitionWorkspace() {
               </div>
             </div>
             <p className="pt-1 text-xs text-muted-foreground">基础与外观</p>
-            {["brand", "series", "model_name", "article_no", "color", "material", "specification"].map((code) => (
+            {["brand", "series", "model_name", "article_no", "color", "secondary_color", "material", "pattern", "style", "structure", "size_mark"].map((code) => (
               <div key={code}>
                 <Label htmlFor={`confirm-${code}`}>{fieldLabels[code]}</Label>
                 <Input
@@ -544,10 +578,10 @@ export function ProductRecognitionWorkspace() {
                 onChange={(event) => setFormValues((current) => ({ ...current, condition_grade: event.target.value }))}
                 className={`mt-1.5 ${ENTRY_FIELD_CLASS}`}
               >
-                <option value="">选择成色</option>
-                {CONDITION_OPTIONS.map((grade) => (
-                  <option key={grade} value={grade}>
-                    {grade}
+                <option value="">无法判断</option>
+                {conditionChoices.map((grade) => (
+                  <option key={grade.value} value={grade.value}>
+                    {grade.label}
                   </option>
                 ))}
               </select>

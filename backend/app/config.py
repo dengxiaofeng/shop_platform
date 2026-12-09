@@ -55,6 +55,10 @@ class Config:
     MINIPROGRAM_BASE_URL = str(_MINIPROGRAM.get("base_url", "")).strip()
     MINIPROGRAM_TOKEN = str(_MINIPROGRAM.get("token", "")).strip()
     MINIPROGRAM_TIMEOUT = float(_MINIPROGRAM.get("timeout", 10))
+    # 小程序事件回调：验签密钥优先取店铺凭据，缺省回落到 webhook_secret
+    MINIPROGRAM_WEBHOOK_VERIFY = bool(_MINIPROGRAM.get("webhook_verify", True))
+    MINIPROGRAM_WEBHOOK_SECRET = str(_MINIPROGRAM.get("webhook_secret", "")).strip()
+    MINIPROGRAM_WEBHOOK_TIMESTAMP_SKEW = int(_MINIPROGRAM.get("webhook_timestamp_skew", 600))
     # 95分商家挂售开放平台（ERP 签名鉴权）
     FEN95_BASE_URL = str(_FEN95.get("base_url", "")).strip()
     FEN95_ERP_SECRET = str(_FEN95.get("erp_secret", "")).strip()

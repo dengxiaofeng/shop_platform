@@ -4,7 +4,7 @@ import Link from "next/link"
 import Image from "next/image"
 import { useSearchParams } from "next/navigation"
 import { useEffect, useState } from "react"
-import { Package, Plus, Search, X } from "lucide-react"
+import { Package, Search, X } from "lucide-react"
 import { toast } from "sonner"
 import { CatalogSubNav } from "@/components/layout/catalog-sub-nav"
 import { usePermissions } from "@/components/layout/permissions-context"
@@ -15,7 +15,31 @@ import { api } from "@/lib/api"
 import { readSession } from "@/lib/session"
 
 type ProductOrigin = "owned" | "share" | "plums" | "zgyp" | "huimai" | "eco"
-type ProductRow = { id: number; has_image: boolean; product_no: string; title: string; brand: string | null; condition: string | null; lifecycle_status: string; review_status?: string; origin: ProductOrigin; platform_status: string | null; cost_price: string | null; sale_price: string | null; currency: string | null; created_at: string | null; can_shelf_up: boolean; can_shelf_down: boolean }
+type ProductRow = {
+  id: number
+  has_image: boolean
+  product_no: string
+  title: string
+  brand: string | null
+  category: string | null
+  series: string | null
+  color: string | null
+  material: string | null
+  specification: string | null
+  condition: string | null
+  lifecycle_status: string
+  review_status?: string
+  origin: ProductOrigin
+  platform_status: string | null
+  sku_code: string | null
+  source_sku: string | null
+  cost_price: string | null
+  sale_price: string | null
+  currency: string | null
+  created_at: string | null
+  can_shelf_up: boolean
+  can_shelf_down: boolean
+}
 type ShelfAction = "up" | "down"
 type ShelfResult = { id: number; platform_status: string | null; lifecycle_status: string; can_shelf_up: boolean; can_shelf_down: boolean }
 type ProductData = { items: ProductRow[]; total: number; page: number; page_size: number; summary: { total: number; available: number; sold: number; archived: number; unknown: number } }
@@ -43,7 +67,17 @@ const productPrice = (item: ProductRow) => {
   return amount == null || (item.origin !== "owned" && Number(amount) === 0) ? "—" : `${item.currency || "CNY"} ${Number(amount).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
-export function ProductThumbnail({ id, hasImage }: { id: number; hasImage: boolean }) {
+function textCell(value: string | null | undefined) {
+  const text = value?.trim()
+  if (!text) return <span className="text-muted-foreground">—</span>
+  return <span className="whitespace-nowrap">{text}</span>
+}
+
+function skuText(item: ProductRow) {
+  return item.source_sku?.trim() || item.sku_code?.trim() || ""
+}
+
+export function ProductThumbnail({ id, hasImage, className }: { id: number; hasImage: boolean; className?: string }) {
   const [url, setUrl] = useState("")
   useEffect(() => {
     if (!hasImage) return
@@ -56,7 +90,7 @@ export function ProductThumbnail({ id, hasImage }: { id: number; hasImage: boole
       .catch(() => {})
     return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl) }
   }, [id, hasImage])
-  return <span className="flex size-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-white">{url ? <Image src={url} alt="" width={80} height={80} unoptimized className="size-full object-contain" /> : <Package className="size-6 text-muted-foreground" />}</span>
+  return <span className={cn("flex size-20 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-white", className)}>{url ? <Image src={url} alt="" width={80} height={80} unoptimized className="size-full object-contain" /> : <Package className="size-6 text-muted-foreground" />}</span>
 }
 
 export function ProductWorkspace({ pathname }: { pathname: string }) {
@@ -185,15 +219,15 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
     { label: "状态待确认", value: summary?.unknown },
   ]
 
-  return <div className="space-y-4">
+  return <div className="min-w-0 space-y-4">
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{metrics.map((metric) => <div key={metric.label} className="rounded-lg border bg-card p-4"><p className="text-xs text-muted-foreground">{metric.label}</p><p className="mt-3 text-2xl font-semibold tabular-nums">{metric.value ?? "—"}</p></div>)}</div>
-    <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b p-5"><div><h1 className="text-xl font-semibold tracking-tight">{title}</h1><p className="mt-1 text-sm text-muted-foreground">{subtitle}</p></div>{isCatalog && permissions.includes("menu.products.create") && <Link href="/products/new" className="inline-flex h-9 items-center gap-2 rounded-md bg-primary px-3.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"><Plus className="size-4" />新增商品</Link>}</div>
+    <section className="min-w-0 w-full max-w-full overflow-hidden rounded-xl border bg-card shadow-xs">
+      <div className="border-b p-5"><h1 className="text-xl font-semibold tracking-tight">{title}</h1><p className="mt-1 text-sm text-muted-foreground">{subtitle}</p></div>
       {isCatalog ? <CatalogSubNav pathname={pathname} /> : null}
       <div className="flex flex-wrap items-center gap-2 border-b p-4">
         <div className="relative min-w-48 flex-1 sm:max-w-xs">
           <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-          <input aria-label={`搜索${title}`} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); setLoading(true) }} placeholder="搜索商品名称或编号..." className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+          <input aria-label={`搜索${title}`} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); setLoading(true) }} placeholder="搜索商品名称、编号或 SKU..." className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" />
         </div>
         {filterLabel ? (
           <Link href="/products" className="inline-flex h-9 items-center gap-1 rounded-md border bg-muted/30 px-3 text-sm text-foreground hover:bg-muted/50">
@@ -206,7 +240,64 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
         {listStatus === "all" ? <select aria-label="商品状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); setLoading(true) }} className="h-9 rounded-md border bg-background px-3 text-sm"><option value="all">全部状态</option><option value="available">可售</option><option value="sold">已售</option></select> : null}
       </div>
       {error ? <p className="p-8 text-center text-sm text-destructive">{error}</p> : loading ? <p className="p-12 text-center text-sm text-muted-foreground">正在加载...</p> : isCatalog ? <>
-        <div className="overflow-x-auto"><table className="w-full min-w-[1020px] text-left text-sm"><thead className="border-b bg-muted/35 text-xs text-muted-foreground"><tr><th className="px-5 py-3 font-medium">商品</th><th className="px-5 py-3 font-medium">来源</th><th className="px-5 py-3 font-medium">品牌</th><th className="px-5 py-3 font-medium">成色</th><th className="px-5 py-3 font-medium">状态</th><th className="px-5 py-3 font-medium">价格</th><th className="px-5 py-3 font-medium">录入时间</th>{showActions ? <th className="sticky right-0 bg-muted/35 px-5 py-3 font-medium">操作</th> : null}</tr></thead><tbody className="divide-y">{products?.items.map((item) => <tr key={item.id}><td className="px-5 py-3"><Link href={`/products/${item.id}`} aria-label={`查看${item.title}详情`} className="flex items-center gap-4 rounded-sm hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"><ProductThumbnail id={item.id} hasImage={item.has_image} /><span className="min-w-0"><span className="block font-medium">{item.title}</span><span className="mt-1 block text-xs text-muted-foreground">{item.product_no}</span></span></Link></td><td className="px-5 py-3"><span className="whitespace-nowrap rounded-md border bg-muted/30 px-2 py-1 text-xs">{sourceLabel[item.origin] ?? "其他"}</span></td><td className="px-5 py-3">{item.brand || "—"}</td><td className="px-5 py-3">{item.condition || "—"}</td><td className="px-5 py-3"><span className="rounded-full border px-2 py-1 text-xs">{productStatusText(item)}</span></td><td className="px-5 py-3 tabular-nums">{productPrice(item)}</td><td className="px-5 py-3 text-muted-foreground">{item.created_at?.slice(0, 10) || "—"}</td>{showActions ? <td className="sticky right-0 bg-card px-5 py-3"><div className="flex flex-wrap gap-2">{canGoPublish && item.lifecycle_status !== "sold" ? <Link href={`/publishing?product_id=${item.id}`} className={cn(buttonVariants({ variant: "outline", size: "sm" }))}>上架</Link> : null}{canShelfDown ? <Button type="button" size="sm" variant="outline" disabled={!item.can_shelf_down || actingProductId === item.id} onClick={() => handleShelfAction(item, "down")}>下架</Button> : null}{canEdit ? <Button size="sm" variant="ghost" render={<Link href={`/products/${item.id}`} />}>编辑</Button> : null}</div></td> : null}</tr>)}</tbody></table></div>
+        <div className="w-full min-w-0 max-w-full overflow-x-auto overscroll-x-contain [scrollbar-width:none] hover:[scrollbar-width:thin] [&::-webkit-scrollbar]:h-0 hover:[&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border">
+          <table className="w-max min-w-full whitespace-nowrap text-left text-sm">
+            <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
+              <tr>
+                <th className="px-5 py-3 font-medium">商品</th>
+                <th className="px-5 py-3 font-medium">SKU</th>
+                <th className="px-5 py-3 font-medium">商品分类</th>
+                <th className="px-5 py-3 font-medium">品牌</th>
+                <th className="px-5 py-3 font-medium">颜色</th>
+                <th className="px-5 py-3 font-medium">材质</th>
+                <th className="px-5 py-3 font-medium">成色</th>
+                <th className="px-5 py-3 font-medium">系列</th>
+                <th className="px-5 py-3 font-medium">规格</th>
+                <th className="px-5 py-3 font-medium">来源</th>
+                <th className="px-5 py-3 font-medium">状态</th>
+                <th className="px-5 py-3 font-medium">价格</th>
+                <th className="px-5 py-3 font-medium">录入时间</th>
+                {showActions ? <th className="sticky right-0 bg-muted/35 px-5 py-3 font-medium">操作</th> : null}
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {products?.items.map((item) => (
+                <tr key={item.id}>
+                  <td className="px-5 py-3">
+                    <Link href={`/products/${item.id}`} aria-label={`查看${item.title}详情`} className="flex items-center gap-4 rounded-sm hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+                      <ProductThumbnail id={item.id} hasImage={item.has_image} />
+                      <span className="min-w-0">
+                        <span className="block font-medium whitespace-nowrap">{item.title}</span>
+                        <span className="mt-1 block text-xs text-muted-foreground">{item.product_no}</span>
+                      </span>
+                    </Link>
+                  </td>
+                  <td className="px-5 py-3 font-mono text-xs">{textCell(skuText(item))}</td>
+                  <td className="px-5 py-3">{textCell(item.category)}</td>
+                  <td className="px-5 py-3">{textCell(item.brand)}</td>
+                  <td className="px-5 py-3">{textCell(item.color)}</td>
+                  <td className="px-5 py-3">{textCell(item.material)}</td>
+                  <td className="px-5 py-3">{textCell(item.condition)}</td>
+                  <td className="px-5 py-3">{textCell(item.series)}</td>
+                  <td className="px-5 py-3">{textCell(item.specification)}</td>
+                  <td className="px-5 py-3"><span className="whitespace-nowrap rounded-md border bg-muted/30 px-2 py-1 text-xs">{sourceLabel[item.origin] ?? "其他"}</span></td>
+                  <td className="px-5 py-3"><span className="rounded-full border px-2 py-1 text-xs">{productStatusText(item)}</span></td>
+                  <td className="px-5 py-3 tabular-nums">{productPrice(item)}</td>
+                  <td className="px-5 py-3 text-muted-foreground">{item.created_at?.slice(0, 10) || "—"}</td>
+                  {showActions ? (
+                    <td className="sticky right-0 bg-card px-5 py-3">
+                      <div className="flex flex-nowrap gap-2">
+                        {canGoPublish && item.lifecycle_status !== "sold" ? <Link href={`/publishing?product_id=${item.id}`} className={cn(buttonVariants({ variant: "outline", size: "sm" }))}>上架</Link> : null}
+                        {canShelfDown ? <Button type="button" size="sm" variant="outline" disabled={!item.can_shelf_down || actingProductId === item.id} onClick={() => handleShelfAction(item, "down")}>下架</Button> : null}
+                        {canEdit ? <Button size="sm" variant="ghost" render={<Link href={`/products/${item.id}`} />}>编辑</Button> : null}
+                      </div>
+                    </td>
+                  ) : null}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
         {!products?.items.length && <div className="flex min-h-48 flex-col items-center justify-center text-center"><Package className="size-6 text-muted-foreground" /><p className="mt-3 text-sm">暂无匹配商品</p></div>}
         {(products?.total ?? 0) > 20 && <div className="flex items-center justify-end gap-3 border-t px-5 py-3 text-sm"><span className="text-muted-foreground">共 {products?.total} 件</span><button disabled={page <= 1} onClick={() => { setPage(page - 1); setLoading(true) }} className="rounded border px-3 py-1 disabled:opacity-40">上一页</button><span>{page}</span><button disabled={page * 20 >= (products?.total ?? 0)} onClick={() => { setPage(page + 1); setLoading(true) }} className="rounded border px-3 py-1 disabled:opacity-40">下一页</button></div>}
       </> : null}

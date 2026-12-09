@@ -424,7 +424,7 @@ CREATE TABLE IF NOT EXISTS ai_recognition_fields (
   UNIQUE KEY uq_ai_fields_result_code (result_id, field_code),
   CONSTRAINT fk_ai_fields_result FOREIGN KEY (result_id) REFERENCES ai_recognition_results (id),
   CONSTRAINT fk_ai_fields_reviewer FOREIGN KEY (reviewer_id) REFERENCES users (id),
-  CONSTRAINT chk_ai_fields_source CHECK (source IN ('vision', 'ocr', 'vector', 'rule', 'manual')),
+  CONSTRAINT chk_ai_fields_source CHECK (source IN ('vision', 'ocr', 'vector', 'rule', 'manual', 'inference')),
   CONSTRAINT chk_ai_fields_confidence CHECK (confidence IS NULL OR (confidence >= 0 AND confidence <= 1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
@@ -750,6 +750,59 @@ CREATE TABLE IF NOT EXISTS inventory_logs (
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS suppliers (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name VARCHAR(128) NOT NULL,
+  contact VARCHAR(64) NULL,
+  phone VARCHAR(64) NULL,
+  status VARCHAR(32) NOT NULL DEFAULT 'active',
+  remark VARCHAR(500) NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_suppliers_name (name),
+  KEY idx_suppliers_status (status, created_at, id),
+  CONSTRAINT chk_suppliers_status CHECK (status IN ('active', 'disabled'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS procurement_orders (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  procurement_no VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  product_id BIGINT UNSIGNED NOT NULL,
+  sku_id BIGINT UNSIGNED NULL,
+  supplier_id BIGINT UNSIGNED NULL,
+  supplier_name VARCHAR(128) NOT NULL,
+  supplier_contact VARCHAR(128) NULL,
+  quantity INT UNSIGNED NOT NULL DEFAULT 1,
+  unit_cost DECIMAL(18, 4) NOT NULL DEFAULT 0,
+  total_cost DECIMAL(18, 4) NOT NULL DEFAULT 0,
+  currency CHAR(3) NOT NULL DEFAULT 'CNY',
+  status VARCHAR(32) NOT NULL DEFAULT 'draft',
+  warehouse_id BIGINT UNSIGNED NULL,
+  expected_at DATETIME(6) NULL,
+  received_at DATETIME(6) NULL,
+  remark VARCHAR(1000) NULL,
+  created_by BIGINT UNSIGNED NULL,
+  updated_by BIGINT UNSIGNED NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_procurement_orders_no (procurement_no),
+  KEY idx_procurement_orders_status (status, created_at, id),
+  KEY idx_procurement_orders_product (product_id),
+  KEY idx_procurement_orders_supplier (supplier_name),
+  KEY idx_procurement_orders_supplier_id (supplier_id),
+  CONSTRAINT fk_procurement_orders_product FOREIGN KEY (product_id) REFERENCES products (id),
+  CONSTRAINT fk_procurement_orders_sku FOREIGN KEY (sku_id) REFERENCES product_skus (id),
+  CONSTRAINT fk_procurement_orders_supplier FOREIGN KEY (supplier_id) REFERENCES suppliers (id),
+  CONSTRAINT fk_procurement_orders_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses (id),
+  CONSTRAINT fk_procurement_orders_created_by FOREIGN KEY (created_by) REFERENCES users (id),
+  CONSTRAINT fk_procurement_orders_updated_by FOREIGN KEY (updated_by) REFERENCES users (id),
+  CONSTRAINT chk_procurement_orders_status CHECK (status IN ('draft', 'ordered', 'received', 'cancelled')),
+  CONSTRAINT chk_procurement_orders_quantity CHECK (quantity > 0),
+  CONSTRAINT chk_procurement_orders_cost CHECK (unit_cost >= 0 AND total_cost >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS job_items (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   job_id BIGINT UNSIGNED NOT NULL,
@@ -933,6 +986,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.brands', '品牌', 'menu'),
   ('menu.reviews', '商品审核', 'menu'),
   ('menu.products.archived', '归档商品', 'menu'),
+  ('menu.procurement', '采购管理', 'menu'),
   ('menu.ai.recognition', '图片识别', 'menu'),
   ('menu.ai.records', '识别记录', 'menu'),
   ('menu.collection', 'Job 爬虫', 'menu'),
@@ -970,6 +1024,10 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('product.cost.view', '查看成本价', 'button'),
   ('product.export', '导出商品', 'button'),
   ('product.import', '导入商品', 'button'),
+  ('procurement.create', '新建采购单', 'button'),
+  ('procurement.update', '编辑采购单', 'button'),
+  ('procurement.receive', '采购入库', 'button'),
+  ('procurement.cancel', '取消采购单', 'button'),
   ('publishing.publish', '发布上架', 'button'),
   ('publishing.unpublish', '下架', 'button'),
   ('publishing.store_unpublish', '整店下架', 'button'),
@@ -1001,7 +1059,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type, sort_order) VALUES
 UPDATE permissions child
 JOIN permissions parent ON parent.code = CASE
   WHEN child.code = 'menu.dashboard' THEN 'group.workspace'
-  WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import') THEN 'group.products'
+  WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import', 'menu.procurement') THEN 'group.products'
   WHEN child.code LIKE 'menu.ai.%' OR child.code LIKE 'menu.collection%' THEN 'group.ai'
   WHEN child.code LIKE 'menu.publishing%' THEN 'group.publishing'
   WHEN child.code LIKE 'menu.platforms%' THEN 'group.platforms'
@@ -1018,6 +1076,7 @@ WHERE child.parent_id IS NULL;
 UPDATE permissions child
 JOIN permissions parent ON parent.code = CASE
   WHEN child.code LIKE 'product.%' THEN 'menu.products'
+  WHEN child.code LIKE 'procurement.%' THEN 'menu.procurement'
   WHEN child.code LIKE 'publishing.%' THEN 'menu.publishing'
   WHEN child.code LIKE 'order.%' THEN 'menu.orders'
   WHEN child.code LIKE 'inventory.%' THEN 'menu.inventory'
@@ -1045,8 +1104,9 @@ FROM roles r
 JOIN permissions p ON p.code IN (
   'menu.dashboard', 'menu.products', 'menu.products.create', 'menu.categories', 'menu.brands',
   'menu.products.archived', 'menu.ai.recognition', 'menu.ai.records', 'menu.collection',
-  'menu.collection.records', 'menu.import', 'menu.tasks',
-  'product.create', 'product.update', 'product.archive', 'product.cost.view', 'product.export', 'product.import'
+  'menu.collection.records', 'menu.import', 'menu.tasks', 'menu.procurement',
+  'product.create', 'product.update', 'product.archive', 'product.cost.view', 'product.export', 'product.import',
+  'procurement.create', 'procurement.update'
 )
 WHERE r.code = 'product_operator';
 
@@ -1082,7 +1142,8 @@ INSERT IGNORE INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id
 FROM roles r
 JOIN permissions p ON p.code IN (
-  'menu.dashboard', 'menu.inventory', 'menu.tasks', 'inventory.adjust', 'inventory.stocktake'
+  'menu.dashboard', 'menu.inventory', 'menu.tasks', 'menu.procurement',
+  'inventory.adjust', 'inventory.stocktake', 'procurement.receive'
 )
 WHERE r.code = 'warehouse_clerk';
 

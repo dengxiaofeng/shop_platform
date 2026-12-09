@@ -281,7 +281,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {items.map((brand) => (
+                  {(items as BrandRow[]).map((brand) => (
                     <tr key={brand.id} className="hover:bg-muted/20">
                       <td className="px-5 py-3">
                         <span className="flex items-center gap-2 font-medium">

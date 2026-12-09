@@ -19,7 +19,7 @@ export function GlobalSearch({ permissions }: { permissions: string[] }) {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [])
   useEffect(() => { if (open) inputRef.current?.focus() }, [open])
-  const items = navigation.flatMap((group) => group.items.map((item) => ({ ...item, group: findMenuSection(item.href)?.title ?? group.title, title: item.href === "/ai/recognition" ? "新增商品 · 图片识别" : item.href === "/import" ? "新增商品 · Excel 导入" : item.title })))
+  const items = navigation.flatMap((group) => group.items.filter((item) => !item.hidden).map((item) => ({ ...item, group: findMenuSection(item.href)?.title ?? group.title, title: item.title })))
     .filter((item) => permissions.includes(item.permission))
     .filter((item) => `${item.title} ${item.group}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
   return <>
