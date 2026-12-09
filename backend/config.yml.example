@@ -53,7 +53,7 @@ admin:
 # `flask --app wsgi miniprogram-bind-webhook --secret <whsec_...>` 加密保存到店铺凭据，
 # 下列 webhook_secret 仅作全局兜底（多店铺请用店铺级密钥）
 miniprogram:
-  base_url: http://127.0.0.1:5010/api/v1
+  base_url: http://127.0.0.1:5001/api/v1
   token: pat_replace_me
   timeout: 10
   webhook_verify: true
@@ -83,3 +83,21 @@ ebay:
   oauth_success_redirect: http://localhost:3000/platforms
   oauth_scope: https://api.ebay.com/oauth/api_scope
   timeout: 15
+  # Inventory API 刊登默认（也可写在 platform_accounts.config JSON）
+  category_id: ""
+  fulfillment_policy_id: ""
+  payment_policy_id: ""
+  return_policy_id: ""
+  marketplace_id: EBAY_US
+  merchant_location_key: default
+  condition: USED_EXCELLENT
+  # 首次刊登前创建发货仓（沙箱示例地址）
+  inventory_location:
+    location:
+      address:
+        city: San Jose
+        stateOrProvince: CA
+        postalCode: "95131"
+        country: US
+    locationTypes:
+      - WAREHOUSE

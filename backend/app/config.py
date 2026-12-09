@@ -76,6 +76,21 @@ class Config:
     EBAY_RU_NAME = str(_EBAY.get("ru_name", "")).strip()
     EBAY_OAUTH_SCOPE = str(_EBAY.get("oauth_scope", "https://api.ebay.com/oauth/api_scope")).strip()
     EBAY_TIMEOUT = float(_EBAY.get("timeout", 15))
+    EBAY_LISTING_DEFAULTS = {
+        key: value
+        for key, value in {
+            "category_id": str(_EBAY.get("category_id", "")).strip(),
+            "fulfillment_policy_id": str(_EBAY.get("fulfillment_policy_id", "")).strip(),
+            "payment_policy_id": str(_EBAY.get("payment_policy_id", "")).strip(),
+            "return_policy_id": str(_EBAY.get("return_policy_id", "")).strip(),
+            "marketplace_id": str(_EBAY.get("marketplace_id", "")).strip(),
+            "merchant_location_key": str(_EBAY.get("merchant_location_key", "")).strip(),
+            "condition": str(_EBAY.get("condition", "")).strip(),
+        }.items()
+        if value
+    }
+    _ebay_location = _EBAY.get("inventory_location")
+    EBAY_INVENTORY_LOCATION = _ebay_location if isinstance(_ebay_location, dict) else None
     _cors = [str(origin).strip() for origin in (_SETTINGS.get("cors") or {}).get("origins") or [] if str(origin).strip()]
     EBAY_OAUTH_SUCCESS_URL = str(_EBAY.get("oauth_success_redirect") or (_cors[0] if _cors else "http://localhost:3000")).rstrip("/")
     _TUNNEL = _SETTINGS.get("cloudflare_tunnel") or {}

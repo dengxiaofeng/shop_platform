@@ -62,6 +62,8 @@ def _register_errors(app: Flask) -> None:
     @app.errorhandler(HTTPException)
     def handle_http(err: HTTPException):
         status = err.code or 500
+        if status == 404:
+            return fail("接口不存在", _HTTP_CODES.get(status, status * 100), status)
         return fail(err.description or "请求错误", _HTTP_CODES.get(status, status * 100), status)
 
     @app.errorhandler(Exception)

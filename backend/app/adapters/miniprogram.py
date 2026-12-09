@@ -8,7 +8,7 @@
 配置见 config.yml：
 
     miniprogram:
-      base_url: http://127.0.0.1:5010/api/v1   # 生产为 https://<api-host>/api/v1
+      base_url: http://127.0.0.1:5001/api/v1   # 生产为 https://<api-host>/api/v1
       token: pat_xxx                            # 小程序后台「系统管理 → 开放接口」签发的令牌
       timeout: 10
 """

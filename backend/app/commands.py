@@ -33,6 +33,8 @@ def register_commands(app) -> None:
     app.cli.add_command(ebay_bind_shop)
     app.cli.add_command(ebay_oauth_url)
     app.cli.add_command(ebay_oauth_exchange)
+    app.cli.add_command(ebay_test_publish)
+    app.cli.add_command(ebay_bootstrap_policies)
 
 
 @click.command("seed-admin")
@@ -580,3 +582,85 @@ def ebay_oauth_exchange(code, state, account_id):
     except EbayOAuthError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"卖家授权完成，account #{data['account_id']}，expires_in={data['expires_in']}")
+
+
+@click.command("ebay-test-publish")
+@click.option("--account-id", default=2, type=int, show_default=True)
+@click.option("--sku-id", required=True, type=int)
+@click.option("--price", default="99.99", show_default=True)
+@click.option("--title-en", required=True)
+@click.option("--description-en", required=True)
+@click.option("--image-url", multiple=True, help="公网 https 商品图，可多次传入")
+@click.option("--dry-run", is_flag=True, help="仅校验载荷，不调用 eBay API")
+@with_appcontext
+def ebay_test_publish(account_id, sku_id, price, title_en, description_en, image_url, dry_run):
+    """端到端测试 eBay 挂售（沙箱）。"""
+    from app.services.publishing import PublishingError, build_ebay_listing_payload, publish_platform_product
+    from app.models.entities import PlatformAccount, Product, ProductSku
+
+    account = db.session.get(PlatformAccount, account_id)
+    if account is None:
+        raise click.ClickException(f"店铺 #{account_id} 不存在")
+    sku = db.session.get(ProductSku, sku_id)
+    if sku is None:
+        raise click.ClickException(f"SKU #{sku_id} 不存在")
+    product = db.session.get(Product, sku.product_id)
+    if product is None:
+        raise click.ClickException("商品不存在")
+    images = [str(url).strip() for url in image_url if str(url).strip().startswith("https://")]
+    account_config = account.config if isinstance(account.config, dict) else {}
+    try:
+        payload = build_ebay_listing_payload(
+            sku,
+            product,
+            price=price,
+            fields={"title_en": title_en, "description_en": description_en, "image_urls": images or None},
+            quantity=1,
+            account_config=account_config,
+        )
+    except PublishingError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("载荷校验通过：")
+    click.echo(f"  sku={payload.get('sku')} category_id={payload.get('category_id')}")
+    click.echo(f"  policies={payload.get('fulfillment_policy_id')}/{payload.get('payment_policy_id')}/{payload.get('return_policy_id')}")
+    click.echo(f"  images={len(payload.get('image_urls') or [])}")
+    if dry_run:
+        return
+    try:
+        listing = publish_platform_product(
+            account_id,
+            sku_id,
+            price=price,
+            platform_payload={"ebay": {"title_en": title_en, "description_en": description_en, "image_urls": payload.get("image_urls")}},
+        )
+    except PublishingError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"挂售完成：listing #{listing.id} offer={listing.external_listing_id} remote={listing.remote_status}")
+
+
+@click.command("ebay-bootstrap-policies")
+@click.option("--account-id", default=2, type=int, show_default=True)
+@with_appcontext
+def ebay_bootstrap_policies(account_id):
+    """创建（或复用）eBay Business Policies 并保存 policy ID 到店铺 config。"""
+    from app.models.entities import PlatformAccount
+    from app.services.ebay_policies import EbayPolicyError, bootstrap_ebay_business_policies
+
+    account = db.session.get(PlatformAccount, account_id)
+    if account is None:
+        raise click.ClickException(f"店铺 #{account_id} 不存在")
+    try:
+        data = bootstrap_ebay_business_policies(account, persist=True)
+    except EbayPolicyError as exc:
+        raise click.ClickException(str(exc)) from exc
+    cfg = data.get("config") or {}
+    click.echo(f"marketplace={data.get('marketplace_id')}")
+    click.echo(
+        "policies: "
+        f"payment={cfg.get('payment_policy_id')} "
+        f"fulfillment={cfg.get('fulfillment_policy_id')} "
+        f"return={cfg.get('return_policy_id')}"
+    )
+    for kind, row in (data.get("policies") or {}).items():
+        created = "新建" if row.get("created") else "复用"
+        click.echo(f"  {kind}: {created} {row.get('name')} ({row.get('id')})")

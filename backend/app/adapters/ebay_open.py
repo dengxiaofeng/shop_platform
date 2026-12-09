@@ -190,3 +190,306 @@ class EbayOpenClient:
             result["user_token_type"] = user_token.get("token_type")
             result["user_expires_in"] = user_token.get("expires_in")
         return result
+
+    def user_access_token(self, refresh_token: str) -> str:
+        payload = self.refresh_user_access_token(refresh_token)
+        token = str(payload.get("access_token") or "").strip()
+        if not token:
+            raise EbayOpenError("eBay 用户 access_token 为空")
+        return token
+
+    def _api_request(
+        self,
+        method: str,
+        path: str,
+        access_token: str,
+        *,
+        json_body: dict[str, Any] | list[Any] | None = None,
+        query: dict[str, str] | None = None,
+    ) -> dict[str, Any] | list[Any] | None:
+        path = path if path.startswith("/") else f"/{path}"
+        url = f"{self.api_base}{path}"
+        if query:
+            clean = {key: value for key, value in query.items() if value not in (None, "")}
+            if clean:
+                url = f"{url}?{urllib.parse.urlencode(clean)}"
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "Content-Language": "en-US",
+        }
+        data: bytes | None = None
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(json_body).encode("utf-8")
+        request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read().decode()
+                if not raw.strip():
+                    return None
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, (dict, list)) else None
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")
+            retryable = exc.code >= 500
+            raise EbayOpenError(
+                f"eBay API 失败 ({exc.code}) {method.upper()} {path}: {detail[:800]}",
+                status=exc.code,
+                retryable=retryable,
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise EbayOpenError(f"无法连接 eBay：{exc.reason}", retryable=True) from exc
+        except json.JSONDecodeError as exc:
+            raise EbayOpenError("eBay API 响应不是合法 JSON") from exc
+
+    def get_inventory_location(self, access_token: str, merchant_location_key: str) -> dict[str, Any] | None:
+        key = urllib.parse.quote(merchant_location_key.strip(), safe="")
+        try:
+            payload = self._api_request(
+                "GET",
+                f"/sell/inventory/v1/location/{key}",
+                access_token,
+            )
+        except EbayOpenError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return payload if isinstance(payload, dict) else {}
+
+    def create_inventory_location(
+        self,
+        access_token: str,
+        merchant_location_key: str,
+        location_body: dict[str, Any],
+    ) -> None:
+        """POST 创建发货仓（eBay 要求 POST；PUT 仅用于部分更新且地址不可改）。"""
+        key = urllib.parse.quote(merchant_location_key.strip(), safe="")
+        body = dict(location_body)
+        body.pop("merchantLocationStatus", None)
+        self._api_request(
+            "POST",
+            f"/sell/inventory/v1/location/{key}",
+            access_token,
+            json_body=body,
+        )
+
+    def put_inventory_location(
+        self,
+        access_token: str,
+        merchant_location_key: str,
+        location_body: dict[str, Any],
+    ) -> None:
+        key = urllib.parse.quote(merchant_location_key.strip(), safe="")
+        self._api_request(
+            "PUT",
+            f"/sell/inventory/v1/location/{key}",
+            access_token,
+            json_body=location_body,
+        )
+
+    def get_default_category_tree_id(self, access_token: str, marketplace_id: str) -> str:
+        payload = self._api_request(
+            "GET",
+            "/commerce/taxonomy/v1/get_default_category_tree_id",
+            access_token,
+            query={"marketplace_id": marketplace_id},
+        )
+        if not isinstance(payload, dict) or not payload.get("categoryTreeId"):
+            raise EbayOpenError("eBay taxonomy 未返回 categoryTreeId")
+        return str(payload["categoryTreeId"])
+
+    def get_item_aspects_for_category(
+        self,
+        access_token: str,
+        category_tree_id: str,
+        category_id: str,
+    ) -> list[dict[str, Any]]:
+        tree = urllib.parse.quote(category_tree_id.strip(), safe="")
+        payload = self._api_request(
+            "GET",
+            f"/commerce/taxonomy/v1/category_tree/{tree}/get_item_aspects_for_category",
+            access_token,
+            query={"category_id": str(category_id).strip()},
+        )
+        if not isinstance(payload, dict):
+            return []
+        aspects = payload.get("aspects")
+        return aspects if isinstance(aspects, list) else []
+
+    def ensure_inventory_location(
+        self,
+        access_token: str,
+        merchant_location_key: str,
+        location_body: dict[str, Any],
+    ) -> None:
+        key = merchant_location_key.strip()
+        if not key:
+            raise EbayOpenError("merchant_location_key 不能为空")
+        if self.get_inventory_location(access_token, key) is not None:
+            return
+        try:
+            self.create_inventory_location(access_token, key, location_body)
+        except EbayOpenError as exc:
+            if exc.status in (400, 409):
+                if self.get_inventory_location(access_token, key) is not None:
+                    return
+            raise
+
+    def put_inventory_item(self, access_token: str, sku: str, item_body: dict[str, Any]) -> None:
+        encoded = urllib.parse.quote(sku.strip(), safe="")
+        self._api_request(
+            "PUT",
+            f"/sell/inventory/v1/inventory_item/{encoded}",
+            access_token,
+            json_body=item_body,
+        )
+
+    def get_offers_for_sku(self, access_token: str, sku: str, marketplace_id: str) -> list[dict[str, Any]]:
+        try:
+            payload = self._api_request(
+                "GET",
+                "/sell/inventory/v1/offer",
+                access_token,
+                query={"sku": sku.strip(), "marketplace_id": marketplace_id},
+            )
+        except EbayOpenError as exc:
+            # 无 offer 时 eBay 常返回 404/25713，按空列表处理以便创建新 offer
+            if exc.status == 404:
+                return []
+            lowered = exc.message.lower()
+            if "not available" in lowered or "25713" in exc.message:
+                return []
+            raise
+        if not isinstance(payload, dict):
+            return []
+        offers = payload.get("offers")
+        return offers if isinstance(offers, list) else []
+
+    def create_offer(self, access_token: str, offer_body: dict[str, Any]) -> dict[str, Any]:
+        payload = self._api_request("POST", "/sell/inventory/v1/offer", access_token, json_body=offer_body)
+        if not isinstance(payload, dict) or not payload.get("offerId"):
+            raise EbayOpenError("eBay createOffer 未返回 offerId")
+        return payload
+
+    def update_offer(self, access_token: str, offer_id: str, offer_body: dict[str, Any]) -> dict[str, Any]:
+        encoded = urllib.parse.quote(offer_id.strip(), safe="")
+        payload = self._api_request(
+            "PUT",
+            f"/sell/inventory/v1/offer/{encoded}",
+            access_token,
+            json_body=offer_body,
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    def publish_offer(self, access_token: str, offer_id: str) -> dict[str, Any]:
+        encoded = urllib.parse.quote(offer_id.strip(), safe="")
+        payload = self._api_request(
+            "POST",
+            f"/sell/inventory/v1/offer/{encoded}/publish",
+            access_token,
+            json_body={},
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    def withdraw_offer(self, access_token: str, offer_id: str) -> dict[str, Any]:
+        encoded = urllib.parse.quote(offer_id.strip(), safe="")
+        payload = self._api_request(
+            "POST",
+            f"/sell/inventory/v1/offer/{encoded}/withdraw",
+            access_token,
+            json_body={},
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    def get_offer(self, access_token: str, offer_id: str) -> dict[str, Any]:
+        encoded = urllib.parse.quote(offer_id.strip(), safe="")
+        payload = self._api_request("GET", f"/sell/inventory/v1/offer/{encoded}", access_token)
+        if not isinstance(payload, dict):
+            raise EbayOpenError("eBay getOffer 响应无效")
+        return payload
+
+    def _policy_rows(self, payload: dict[str, Any] | list[Any] | None, list_key: str, id_key: str) -> list[dict[str, str]]:
+        if not isinstance(payload, dict):
+            return []
+        rows = payload.get(list_key)
+        if not isinstance(rows, list):
+            return []
+        normalized: list[dict[str, str]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            policy_id = str(row.get(id_key) or "").strip()
+            if not policy_id:
+                continue
+            normalized.append({"id": policy_id, "name": str(row.get("name") or policy_id).strip()})
+        return normalized
+
+    def list_fulfillment_policies(self, access_token: str, marketplace_id: str) -> list[dict[str, str]]:
+        payload = self._api_request(
+            "GET",
+            "/sell/account/v1/fulfillment_policy",
+            access_token,
+            query={"marketplace_id": marketplace_id},
+        )
+        return self._policy_rows(payload, "fulfillmentPolicies", "fulfillmentPolicyId")
+
+    def list_payment_policies(self, access_token: str, marketplace_id: str) -> list[dict[str, str]]:
+        payload = self._api_request(
+            "GET",
+            "/sell/account/v1/payment_policy",
+            access_token,
+            query={"marketplace_id": marketplace_id},
+        )
+        return self._policy_rows(payload, "paymentPolicies", "paymentPolicyId")
+
+    def list_return_policies(self, access_token: str, marketplace_id: str) -> list[dict[str, str]]:
+        payload = self._api_request(
+            "GET",
+            "/sell/account/v1/return_policy",
+            access_token,
+            query={"marketplace_id": marketplace_id},
+        )
+        return self._policy_rows(payload, "returnPolicies", "returnPolicyId")
+
+    def create_payment_policy(self, access_token: str, body: dict[str, Any]) -> dict[str, Any]:
+        payload = self._api_request("POST", "/sell/account/v1/payment_policy", access_token, json_body=body)
+        if not isinstance(payload, dict):
+            raise EbayOpenError("eBay createPaymentPolicy 响应无效")
+        return payload
+
+    def create_fulfillment_policy(self, access_token: str, body: dict[str, Any]) -> dict[str, Any]:
+        payload = self._api_request("POST", "/sell/account/v1/fulfillment_policy", access_token, json_body=body)
+        if not isinstance(payload, dict):
+            raise EbayOpenError("eBay createFulfillmentPolicy 响应无效")
+        return payload
+
+    def create_return_policy(self, access_token: str, body: dict[str, Any]) -> dict[str, Any]:
+        payload = self._api_request("POST", "/sell/account/v1/return_policy", access_token, json_body=body)
+        if not isinstance(payload, dict):
+            raise EbayOpenError("eBay createReturnPolicy 响应无效")
+        return payload
+
+    def get_opted_in_programs(self, access_token: str) -> list[str]:
+        payload = self._api_request("GET", "/sell/account/v1/program/get_opted_in_programs", access_token)
+        if not isinstance(payload, dict):
+            return []
+        programs = payload.get("programs")
+        if not isinstance(programs, list):
+            return []
+        types: list[str] = []
+        for item in programs:
+            if isinstance(item, dict):
+                value = str(item.get("programType") or "").strip()
+                if value:
+                    types.append(value)
+        return types
+
+    def opt_in_to_program(self, access_token: str, program_type: str) -> dict[str, Any]:
+        payload = self._api_request(
+            "POST",
+            "/sell/account/v1/program/opt_in",
+            access_token,
+            json_body={"programType": program_type},
+        )
+        return payload if isinstance(payload, dict) else {}

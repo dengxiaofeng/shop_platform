@@ -1,6 +1,6 @@
 # Cloudflare Tunnel 公网映射
 
-用于将本机 **ERP API（5000）**、可选 **前端（3000）** 暴露到 HTTPS 公网，供 eBay OAuth 回调等外部服务访问。
+用于将本机 **ERP API（5001）**、可选 **前端（3000）** 暴露到 HTTPS 公网，供 eBay OAuth 回调等外部服务访问。
 
 ## 方式一：Quick Tunnel（最快，无需自有域名）
 
@@ -12,7 +12,7 @@ brew install cloudflared
 # 或（Homebrew 编译失败时）
 ./scripts/cloudflare/install-cloudflared.sh
 
-# 映射后端 API → 公网（需先启动后端 :5000）
+# 映射后端 API → 公网（需先启动后端 :5001）
 ./scripts/cloudflare/start-quick-api.sh
 ```
 
@@ -53,6 +53,23 @@ cloudflared tunnel --config ~/.cloudflared/shop-platform.yml run shop-platform-d
 ```
 
 `config.yml` 示例见 `scripts/cloudflare/config.example.yml`。
+
+## 方式三：localhost.run SSH 隧道（Cloudflare Quick Tunnel 限流时的替代）
+
+Cloudflare Quick Tunnel 触发 `429`（按出口 IP 限流，切换代理节点也可能无效）时，可用免账号的 SSH 反向隧道：
+
+```bash
+# 需先启动后端 :5001；ssh -n 防止后台进程被 SIGTTIN 挂起
+nohup ssh -T -n -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
+  -o ExitOnForwardFailure=yes -R 80:localhost:5001 nokey@localhost.run \
+  > .lhr-tunnel.log 2>&1 &
+echo $! > .lhr-tunnel.pid
+grep -oE 'https://[a-z0-9]+\.app\.lhr\.life' .lhr-tunnel.log | head -1
+```
+
+- 域名形如 `https://xxxx.app.lhr.life`，写入 `backend/config.yml` 的 `cloudflare_tunnel.public_api_url` 后**重启后端**生效
+- 免费版域名不定期轮换、SSH 断开会失效；进程状态 `SN` 为正常，`TN` 表示被信号挂起需重启
+- 停止：`kill $(cat .lhr-tunnel.pid)`
 
 ## 验证
 

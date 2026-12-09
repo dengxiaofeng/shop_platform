@@ -30,10 +30,10 @@ source .venv/bin/activate
 pip install -r requirements-dev.txt   # 含 PyYAML，读 config.yml 必需
 cp config.yml.example config.yml   # 修改 database 等连接信息
 flask --app wsgi seed-admin
-flask --app wsgi run --port 5000
+flask --app wsgi run --port 5001
 ```
 
-若报 `No module named 'yaml'`，说明当前 Python 未装依赖。请在 `backend` 目录执行 `source .venv/bin/activate` 后重新 `pip install -r requirements-dev.txt`，或用 `.venv/bin/flask --app wsgi run --port 5000` 启动。
+若报 `No module named 'yaml'`，说明当前 Python 未装依赖。请在 `backend` 目录执行 `source .venv/bin/activate` 后重新 `pip install -r requirements-dev.txt`，或用 `.venv/bin/flask --app wsgi run --port 5001` 启动。
 
 另开一个终端：
 

@@ -21,8 +21,6 @@ STUBS = [
     ("POST", "/files/uploads", "product.create|menu.ai.recognition"),
     ("GET", "/ai/tasks", "menu.ai.records"),
     ("POST", "/ai/product-match", "menu.ai.recognition"),
-    ("POST", "/platforms/accounts", "account.authorize"),
-    ("PUT", "/platforms/accounts/<int:account_id>", "account.authorize"),
     ("DELETE", "/platforms/accounts/<int:account_id>", "account.authorize"),
     ("POST", "/platforms/accounts/<int:account_id>/authorize", "account.authorize"),
     ("POST", "/platforms/accounts/<int:account_id>/refresh", "account.authorize"),
@@ -43,6 +41,7 @@ STUBS = [
 def register_blueprints(app: Flask) -> None:
     bp = Blueprint("api_v1", __name__)
     _register_health(bp)
+    _register_public_listing_media(bp)
     _register_auth(bp)
     _register_catalog(bp)
     _register_publishing(bp)
@@ -71,7 +70,67 @@ def register_blueprints(app: Flask) -> None:
 def _register_health(bp: Blueprint) -> None:
     @bp.get("/health")
     def health():
-        return ok({"status": "up", "service": "mall-erp-api"})
+        return ok({
+            "status": "up",
+            "service": "mall-erp-api",
+            "capabilities": {"ebay_policy_detect": True},
+        })
+
+
+def _register_public_listing_media(bp: Blueprint) -> None:
+    """供 eBay 等平台抓图的匿名主图（需配置 public_api_url）。"""
+
+    @bp.get("/public/product-images/<int:product_id>/<int:image_id>.jpg")
+    def public_product_gallery_image(product_id: int, image_id: int):
+        from pathlib import Path
+
+        from flask import current_app, send_file
+        from sqlalchemy import select
+
+        from app.extensions import db
+        from app.models.entities import ProductImage
+
+        if not current_app.config.get("EBAY_PUBLIC_PRODUCT_IMAGES", True):
+            return fail("公网商品图未启用", 40300, 403)
+        image = db.session.scalar(
+            select(ProductImage).where(ProductImage.id == image_id, ProductImage.product_id == product_id)
+        )
+        if image is None:
+            return fail("商品图片不存在", 40400, 404)
+        root = Path(current_app.config["PRODUCT_MEDIA_ROOT"]).resolve()
+        file_path = (root / image.object_key).resolve()
+        if not file_path.is_relative_to(root) or not file_path.is_file():
+            return fail("商品图片文件不存在", 40400, 404)
+        response = send_file(file_path, mimetype=image.mime_type or "image/jpeg", conditional=True)
+        response.headers["Cache-Control"] = "public, max-age=3600"
+        return response
+
+    @bp.get("/public/product-images/<int:product_id>/primary.jpg")
+    def public_product_primary_image(product_id: int):
+        from pathlib import Path
+
+        from flask import current_app, send_file
+        from sqlalchemy import select
+
+        from app.extensions import db
+        from app.models.entities import ProductImage
+
+        if not current_app.config.get("EBAY_PUBLIC_PRODUCT_IMAGES", True):
+            return fail("公网商品图未启用", 40300, 403)
+        image = db.session.scalar(
+            select(ProductImage)
+            .where(ProductImage.product_id == product_id)
+            .order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id)
+        )
+        if image is None:
+            return fail("商品图片不存在", 40400, 404)
+        root = Path(current_app.config["PRODUCT_MEDIA_ROOT"]).resolve()
+        file_path = (root / image.object_key).resolve()
+        if not file_path.is_relative_to(root) or not file_path.is_file():
+            return fail("商品图片文件不存在", 40400, 404)
+        response = send_file(file_path, mimetype=image.mime_type or "image/jpeg", conditional=True)
+        response.headers["Cache-Control"] = "public, max-age=3600"
+        return response
 
 
 def _register_auth(bp: Blueprint) -> None:
@@ -645,6 +704,20 @@ def _register_catalog(bp: Blueprint) -> None:
         image = db.session.scalar(select(ProductImage).where(ProductImage.id == image_id, ProductImage.product_id == product_id))
         return serve_product_image(image)
 
+    @bp.get("/products/<int:product_id>/listing-template")
+    @permission_required("menu.publishing", "menu.products", "publishing.publish", mode="any")
+    def product_listing_template(product_id: int):
+        from flask import request
+
+        from app.services.listing_description_template import build_listing_description_template
+
+        product = db.session.get(Product, product_id)
+        if product is None:
+            return fail("商品不存在", 40400, 404)
+        lang = (request.args.get("lang") or "en").strip().lower()
+        data = build_listing_description_template(product, lang=lang)
+        return ok(data)
+
     @bp.get("/products/<int:product_id>")
     @permission_required("menu.products", "procurement.update", mode="any")
     def product_detail(product_id: int):
@@ -1139,14 +1212,355 @@ def _register_publishing(bp: Blueprint) -> None:
     @bp.get("/platforms/accounts")
     @permission_required("menu.platforms")
     def list_platform_accounts():
-        rows = db.session.execute(select(PlatformAccount, Platform.name)
+        from app.common.credentials import CredentialError, decrypt_credentials
+
+        rows = db.session.execute(select(PlatformAccount, Platform.name, Platform.code)
                                   .join(Platform, Platform.id == PlatformAccount.platform_id)
                                   .order_by(PlatformAccount.id)).all()
+
+        def _user_authorized(account: PlatformAccount) -> bool | None:
+            if not account.credentials_ciphertext:
+                return False
+            try:
+                creds = decrypt_credentials(account.credentials_ciphertext) or {}
+            except CredentialError:
+                return False
+            return bool(creds.get("user_refresh_token"))
+
         return ok({"items": [{"id": account.id, "name": account.shop_name,
-                              "platform": platform_name, "status": account.status,
+                              "platform": platform_name, "platform_code": platform_code,
+                              "status": account.status,
                               "health": account.health_status, "currency": account.currency,
-                              "market": account.market, "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None}
-                             for account, platform_name in rows], "total": len(rows)})
+                              "market": account.market,
+                              "environment": str((account.config or {}).get("environment") or "") or None,
+                              "user_authorized": _user_authorized(account),
+                              "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None}
+                             for account, platform_name, platform_code in rows], "total": len(rows)})
+
+    _ACCOUNT_CONFIG_LABELS = {
+        "environment": "运行环境",
+        "ru_name": "RuName",
+        "base_url": "API 基址",
+        "dev_id": "Dev ID",
+        "oauth_scope": "应用授权 Scope",
+        "user_oauth_scope": "卖家授权 Scope",
+        "timeout": "请求超时（秒）",
+        "category_id": "刊登类目 ID",
+        "fulfillment_policy_id": "配送政策 ID",
+        "payment_policy_id": "付款政策 ID",
+        "return_policy_id": "退货政策 ID",
+        "fulfillment_policy_name": "配送政策名称",
+        "payment_policy_name": "付款政策名称",
+        "return_policy_name": "退货政策名称",
+        "marketplace_id": "Marketplace ID",
+        "merchant_location_key": "发货仓 Key",
+        "condition": "商品成色",
+    }
+
+    def _merge_ebay_account_listing_config(config: dict, body: dict) -> dict:
+        from app.services.ebay_policies import merge_ebay_listing_config
+
+        return merge_ebay_listing_config(config, body)
+    _ACCOUNT_CONFIG_ENV_LABELS = {"sandbox": "沙箱", "production": "生产"}
+    _ACCOUNT_CONFIG_SENSITIVE = ("token", "secret", "password", "cert", "key")
+    _ACCOUNT_CONFIG_INTERNAL = {"oauth_state"}
+
+    @bp.get("/platforms/accounts/<int:account_id>/config")
+    @permission_required("menu.platforms", "account.authorize", mode="any")
+    def get_platform_account_config(account_id):
+        """店铺配置详情（凭据与敏感字段仅回显掩码）。?ebay_listing_setup=1 时附带 eBay 政策检测。"""
+        from flask import request
+
+        from app.common.credentials import CredentialError, decrypt_credentials, mask_secret
+
+        row = db.session.execute(
+            select(PlatformAccount, Platform)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(PlatformAccount.id == account_id)
+        ).first()
+        if row is None:
+            return fail("店铺不存在", 40400, 404)
+        account, platform = row
+        config = account.config if isinstance(account.config, dict) else {}
+        creds: dict = {}
+        creds_error = None
+        if account.credentials_ciphertext:
+            try:
+                creds = decrypt_credentials(account.credentials_ciphertext) or {}
+            except CredentialError as exc:
+                creds_error = str(exc)
+
+        environment = str(config.get("environment") or "").strip()
+        config_items = []
+        for key, value in config.items():
+            if key in _ACCOUNT_CONFIG_INTERNAL or value in (None, ""):
+                continue
+            text = str(value)
+            if key == "environment":
+                text = _ACCOUNT_CONFIG_ENV_LABELS.get(text, text)
+            elif key == "dev_id" or any(word in key.lower() for word in _ACCOUNT_CONFIG_SENSITIVE):
+                text = mask_secret(text)
+            config_items.append({
+                "key": key,
+                "label": _ACCOUNT_CONFIG_LABELS.get(key, key),
+                "value": text,
+            })
+
+        credential_items = []
+        if platform.code == "wechat_mp":
+            for key, label in (("token", "Token"), ("webhook_secret", "Webhook Secret")):
+                value = str(creds.get(key) or "").strip()
+                if value:
+                    credential_items.append({"label": label, "value": mask_secret(value)})
+        else:
+            for key, label in (("app_id", "App ID"), ("cert_id", "Cert ID"), ("dev_id", "Dev ID")):
+                value = str(creds.get(key) or "").strip()
+                if value:
+                    credential_items.append({"label": label, "value": mask_secret(value)})
+
+        payload = {
+            "id": account.id,
+            "shop_name": account.shop_name,
+            "platform": {"code": platform.code, "name": platform.name},
+            "external_shop_id": account.external_shop_id,
+            "status": account.status,
+            "health": account.health_status,
+            "currency": account.currency,
+            "market": account.market,
+            "environment": environment or None,
+            "environment_label": _ACCOUNT_CONFIG_ENV_LABELS.get(environment) if environment else None,
+            "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None,
+            "last_synced_at": account.last_synced_at.isoformat() if account.last_synced_at else None,
+            "created_at": account.created_at.isoformat() if account.created_at else None,
+            "updated_at": account.updated_at.isoformat() if account.updated_at else None,
+            "credentials": {
+                "has_credentials": bool(account.credentials_ciphertext),
+                "hint": account.credentials_hint,
+                "error": creds_error,
+                "user_authorized": bool(creds.get("user_refresh_token")),
+                "items": credential_items,
+            },
+            "config_items": config_items,
+        }
+        include_policies = (
+            str(request.args.get("ebay_listing_setup") or "").lower() in {"1", "true", "yes"}
+            or request.headers.get("X-Ebay-Listing-Setup") == "1"
+        )
+        if include_policies:
+            from app.services.ebay_policies import detect_ebay_listing_setup, empty_ebay_listing_setup
+
+            if platform.code != "ebay":
+                payload["ebay_listing_setup"] = empty_ebay_listing_setup(message="仅 eBay 店铺支持政策检测")
+            else:
+                payload["ebay_listing_setup"] = detect_ebay_listing_setup(account)
+        return ok(payload)
+
+    def _validate_ebay_environment(environment: str, app_id: str, cert_id: str) -> str | None:
+        markers = f"{app_id} {cert_id}".upper()
+        if environment == "sandbox" and "SBX" not in markers:
+            return "沙箱环境需要 SBX 开头的 eBay 凭据（App ID / Cert ID）"
+        if environment == "production" and "SBX" in markers:
+            return "生产环境不能使用 SBX 开头的沙箱凭据"
+        return None
+
+    def _validate_account_status(status: str) -> str | None:
+        if status not in ("enabled", "disabled"):
+            return "status 须为 enabled 或 disabled"
+        return None
+
+    @bp.post("/platforms/accounts")
+    @permission_required("account.authorize")
+    def create_platform_account():
+        """新增店铺（支持 eBay / 微信小程序，凭据加密存储）。"""
+        from flask import request
+
+        from app.common.credentials import encrypt_credentials, mask_secret
+
+        body = request.get_json(silent=True) or {}
+        platform_code = str(body.get("platform_code") or "ebay").strip().lower()
+        if platform_code not in ("ebay", "wechat_mp"):
+            return fail("当前支持新增 eBay / 微信小程序 店铺", 42201, 422)
+        platform = db.session.scalar(select(Platform).where(Platform.code == platform_code))
+        if platform is None:
+            return fail("未找到目标平台", 40400, 404)
+
+        shop_name = str(body.get("shop_name") or "").strip()
+        external_shop_id = str(body.get("external_shop_id") or "").strip()
+        environment = str(body.get("environment") or "").strip().lower()
+        status = str(body.get("status") or "enabled").strip()
+        if not shop_name or not external_shop_id:
+            return fail("店铺名称与外部店铺 ID 必填", 42201, 422)
+        if environment not in ("sandbox", "production"):
+            return fail("environment 须为 sandbox 或 production", 42201, 422)
+        if (status_error := _validate_account_status(status)) is not None:
+            return fail(status_error, 42201, 422)
+
+        exists = db.session.scalar(select(PlatformAccount).where(
+            PlatformAccount.platform_id == platform.id,
+            PlatformAccount.external_shop_id == external_shop_id,
+        ))
+        if exists is not None:
+            return fail("该外部店铺 ID 已存在", 42202, 422)
+
+        if platform_code == "ebay":
+            app_id = str(body.get("app_id") or "").strip()
+            cert_id = str(body.get("cert_id") or "").strip()
+            dev_id = str(body.get("dev_id") or "").strip()
+            if not app_id or not cert_id:
+                return fail("App ID 与 Cert ID 必填", 42201, 422)
+            if (env_error := _validate_ebay_environment(environment, app_id, cert_id)) is not None:
+                return fail(env_error, 42201, 422)
+            config = _merge_ebay_account_listing_config(
+                {
+                    "environment": environment,
+                    "ru_name": str(body.get("ru_name") or "").strip(),
+                },
+                body,
+            )
+            creds = {"app_id": app_id, "cert_id": cert_id, "dev_id": dev_id}
+            credentials_hint = mask_secret(app_id)
+            default_currency, default_market = "USD", "US"
+        else:
+            base_url = str(body.get("base_url") or "").strip().rstrip("/")
+            token = str(body.get("token") or "").strip()
+            webhook_secret = str(body.get("webhook_secret") or "").strip()
+            if not base_url.startswith(("http://", "https://")):
+                return fail("API 基址需以 http:// 或 https:// 开头", 42201, 422)
+            if not token.startswith("pat_"):
+                return fail("Token 格式无效：应以 pat_ 开头", 42201, 422)
+            config = {"environment": environment, "base_url": base_url}
+            creds = {"token": token}
+            if webhook_secret:
+                creds["webhook_secret"] = webhook_secret
+            credentials_hint = mask_secret(token)
+            default_currency, default_market = "CNY", ""
+
+        account = PlatformAccount(
+            platform_id=platform.id,
+            external_shop_id=external_shop_id,
+            shop_name=shop_name,
+            status=status,
+            currency=str(body.get("currency") or default_currency).strip().upper() or default_currency,
+            market=str(body.get("market") or default_market).strip() or None,
+            health_status="unknown",
+            config={key: value for key, value in config.items() if value},
+        )
+        account.credentials_ciphertext = encrypt_credentials(creds)
+        account.credentials_hint = credentials_hint
+        db.session.add(account)
+        db.session.commit()
+        return ok({"id": account.id, "shop_name": account.shop_name, "environment": environment}, message="店铺已创建")
+
+    @bp.put("/platforms/accounts/<int:account_id>")
+    @permission_required("account.authorize")
+    def update_platform_account(account_id):
+        """编辑店铺信息与平台配置（eBay / 微信小程序）；凭据字段留空表示不修改。"""
+        from flask import request
+
+        from app.common.credentials import (
+            CredentialError,
+            decrypt_credentials,
+            encrypt_credentials,
+            mask_secret,
+        )
+
+        account = db.session.get(PlatformAccount, account_id)
+        if account is None:
+            return fail("店铺不存在", 40400, 404)
+        platform = db.session.get(Platform, account.platform_id)
+        if platform is None or platform.code not in ("ebay", "wechat_mp"):
+            return fail("当前支持编辑 eBay / 微信小程序 店铺", 42201, 422)
+
+        body = request.get_json(silent=True) or {}
+        config = dict(account.config or {})
+
+        environment = (
+            str(body.get("environment") or "").strip().lower()
+            if "environment" in body
+            else str(config.get("environment") or "sandbox").strip().lower()
+        )
+        if environment not in ("sandbox", "production"):
+            return fail("environment 须为 sandbox 或 production", 42201, 422)
+
+        creds: dict = {}
+        if account.credentials_ciphertext:
+            try:
+                creds = decrypt_credentials(account.credentials_ciphertext) or {}
+            except CredentialError as exc:
+                return fail(str(exc), 42203, 422)
+
+        if platform.code == "ebay":
+            app_id = str(body.get("app_id") or "").strip() or str(creds.get("app_id") or "")
+            cert_id = str(body.get("cert_id") or "").strip() or str(creds.get("cert_id") or "")
+            dev_id = str(body.get("dev_id") or "").strip() or str(creds.get("dev_id") or "")
+            if not app_id or not cert_id:
+                return fail("App ID 与 Cert ID 必填", 42201, 422)
+            if (env_error := _validate_ebay_environment(environment, app_id, cert_id)) is not None:
+                return fail(env_error, 42201, 422)
+            if "ru_name" in body:
+                config["ru_name"] = str(body.get("ru_name") or "").strip()
+            config = _merge_ebay_account_listing_config(config, body)
+            creds.update({"app_id": app_id, "cert_id": cert_id})
+            if dev_id:
+                creds["dev_id"] = dev_id
+            if environment != str(config.get("environment") or "sandbox").strip().lower():
+                # 卖家 token 与环境绑定，切换环境后需重新授权
+                creds.pop("user_refresh_token", None)
+                account.token_expires_at = None
+                account.health_status = "unknown"
+            credentials_hint = mask_secret(app_id)
+        else:
+            base_url = str(body.get("base_url") or "").strip().rstrip("/")
+            if base_url:
+                if not base_url.startswith(("http://", "https://")):
+                    return fail("API 基址需以 http:// 或 https:// 开头", 42201, 422)
+                config["base_url"] = base_url
+            token = str(body.get("token") or "").strip()
+            if token:
+                if not token.startswith("pat_"):
+                    return fail("Token 格式无效：应以 pat_ 开头", 42201, 422)
+                creds["token"] = token
+            webhook_secret = str(body.get("webhook_secret") or "").strip()
+            if webhook_secret:
+                creds["webhook_secret"] = webhook_secret
+            if not str(creds.get("token") or "").strip():
+                return fail("Token 必填", 42201, 422)
+            credentials_hint = mask_secret(str(creds.get("token") or ""))
+
+        if "shop_name" in body:
+            shop_name = str(body.get("shop_name") or "").strip()
+            if not shop_name:
+                return fail("店铺名称不能为空", 42201, 422)
+            account.shop_name = shop_name
+        if "external_shop_id" in body:
+            external_shop_id = str(body.get("external_shop_id") or "").strip()
+            if not external_shop_id:
+                return fail("外部店铺 ID 不能为空", 42201, 422)
+            if external_shop_id != account.external_shop_id:
+                exists = db.session.scalar(select(PlatformAccount).where(
+                    PlatformAccount.platform_id == account.platform_id,
+                    PlatformAccount.external_shop_id == external_shop_id,
+                    PlatformAccount.id != account.id,
+                ))
+                if exists is not None:
+                    return fail("该外部店铺 ID 已存在", 42202, 422)
+                account.external_shop_id = external_shop_id
+        if "market" in body:
+            account.market = str(body.get("market") or "").strip() or None
+        if "currency" in body:
+            account.currency = str(body.get("currency") or "").strip().upper() or account.currency
+        if "status" in body:
+            status = str(body.get("status") or "").strip()
+            if (status_error := _validate_account_status(status)) is not None:
+                return fail(status_error, 42201, 422)
+            account.status = status
+
+        config["environment"] = environment
+        account.config = {key: value for key, value in config.items() if value}
+        account.credentials_ciphertext = encrypt_credentials(creds)
+        account.credentials_hint = credentials_hint
+        db.session.commit()
+        return ok({"id": account.id, "shop_name": account.shop_name, "environment": environment}, message="店铺配置已更新")
 
     @bp.get("/publishing/overview")
     @permission_required("menu.publishing")
@@ -1210,14 +1624,31 @@ def _register_publishing(bp: Blueprint) -> None:
             .order_by(PlatformProduct.updated_at.desc(), PlatformProduct.id.desc())
             .limit(100)
         ).all()
-        return ok({"items": [{"id": listing.id, "product_id": product.id,
-                              "product_title": product.title, "product_no": product.product_no,
-                              "platform": platform.name, "shop": account.shop_name,
-                              "desired_status": listing.desired_status, "remote_status": listing.remote_status,
-                              "price": str(listing.price), "currency": listing.currency,
-                              "external_listing_id": listing.external_listing_id,
-                              "updated_at": listing.updated_at.isoformat() if listing.updated_at else None}
-                             for listing, product, account, platform in rows], "total": len(rows)})
+        items = []
+        for listing, product, account, platform in rows:
+            payload = listing.payload if isinstance(listing.payload, dict) else {}
+            row = {
+                "id": listing.id,
+                "product_id": product.id,
+                "product_title": product.title,
+                "product_no": product.product_no,
+                "platform": platform.name,
+                "platform_code": platform.code,
+                "shop": account.shop_name,
+                "desired_status": listing.desired_status,
+                "remote_status": listing.remote_status,
+                "price": str(listing.price),
+                "currency": listing.currency,
+                "external_listing_id": listing.external_listing_id,
+                "external_sku": listing.external_sku,
+                "updated_at": listing.updated_at.isoformat() if listing.updated_at else None,
+            }
+            if platform.code == "ebay":
+                row["ebay_offer_id"] = payload.get("ebay_offer_id") or listing.external_listing_id
+                row["ebay_listing_id"] = payload.get("ebay_listing_id")
+                row["ebay_view_item_url"] = payload.get("ebay_view_item_url")
+            items.append(row)
+        return ok({"items": items, "total": len(items)})
 
     @bp.get("/platforms/fen95/health")
     @permission_required("menu.platforms")
@@ -1256,6 +1687,57 @@ def _register_publishing(bp: Blueprint) -> None:
         if not result.get("success"):
             return fail(str(result.get("message")), 50201, 502)
         return ok(result)
+
+    def _ebay_account_for_policies(account_id: int):
+        row = db.session.execute(
+            select(PlatformAccount, Platform)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(PlatformAccount.id == account_id)
+        ).first()
+        if row is None:
+            return None, fail("店铺不存在", 40400, 404)
+        account, platform = row
+        if platform.code != "ebay":
+            return None, fail("仅 eBay 店铺支持政策检测", 42201, 422)
+        return account, None
+
+    def _ebay_listing_setup_payload(account_id: int, *, persist: bool = False):
+        from app.services.ebay_policies import detect_ebay_listing_setup
+
+        account, error = _ebay_account_for_policies(account_id)
+        if error is not None:
+            return error
+        return ok(detect_ebay_listing_setup(account, persist=persist))
+
+    @bp.get("/platforms/accounts/<int:account_id>/ebay/listing-setup")
+    @permission_required("menu.platforms", "account.authorize", mode="any")
+    def ebay_account_listing_setup(account_id: int):
+        """拉取 eBay 付款/配送/退货政策，并与店铺 config 中已保存的 ID 核对。"""
+        return _ebay_listing_setup_payload(account_id)
+
+    @bp.post("/platforms/accounts/<int:account_id>/ebay/policies/detect")
+    @permission_required("menu.platforms", "account.authorize", mode="any")
+    def ebay_account_policies_detect(account_id: int):
+        """POST 检测政策（避免 GET 查询参数被代理丢弃）。"""
+        return _ebay_listing_setup_payload(account_id, persist=True)
+
+    @bp.post("/platforms/accounts/<int:account_id>/ebay/policies/bootstrap")
+    @permission_required("account.authorize")
+    def ebay_account_policies_bootstrap(account_id: int):
+        """沙箱/生产：创建或选用 Business Policies 并写入店铺 config。"""
+        from app.services.ebay_policies import EbayPolicyError, bootstrap_ebay_business_policies
+
+        account, error = _ebay_account_for_policies(account_id)
+        if error is not None:
+            return error
+        try:
+            data = bootstrap_ebay_business_policies(account, persist=True)
+            from app.services.ebay_policies import detect_ebay_listing_setup
+
+            data["ebay_listing_setup"] = detect_ebay_listing_setup(account, persist=True)
+        except EbayPolicyError as exc:
+            return fail(str(exc), 42202, 422)
+        return ok(data, message="Business Policies 已就绪")
 
     @bp.get("/platforms/ebay/oauth/authorize-url")
     @permission_required("account.authorize")
@@ -1342,11 +1824,12 @@ def _register_publishing(bp: Blueprint) -> None:
         )
 
     @bp.get("/platforms/ebay/oauth/setup")
-    @permission_required("menu.platforms")
+    @permission_required("menu.platforms", "account.authorize", mode="any")
     def ebay_oauth_setup():
         from flask import current_app, request as flask_request
 
         from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+        from app.services.ebay_policies import detect_ebay_listing_setup
         from app.services.order_sync import get_ebay_account
 
         account_id = flask_request.args.get("account_id", type=int)
@@ -1363,15 +1846,21 @@ def _register_publishing(bp: Blueprint) -> None:
         else:
             host = (flask_request.host_url or "http://127.0.0.1:5000/").rstrip("/")
             callback = f"{host}/api/v1/platforms/ebay/oauth/callback"
-        return ok(
-            {
-                "account_id": account.id,
-                "ru_name": client.ru_name,
-                "callback_url": callback,
-                "oauth_success_redirect": current_app.config.get("EBAY_OAUTH_SUCCESS_URL"),
-                "hint": "在 eBay Developer → User Tokens 中将 RuName 的 Auth Accepted URL 设为 callback_url（与本地/API 公网一致）。",
-            }
+        payload = {
+            "account_id": account.id,
+            "ru_name": client.ru_name,
+            "environment": client.environment,
+            "callback_url": callback,
+            "oauth_success_redirect": current_app.config.get("EBAY_OAUTH_SUCCESS_URL"),
+            "hint": "在 eBay Developer → User Tokens 中将 RuName 的 Auth Accepted URL 设为 callback_url（与本地/API 公网一致）。",
+        }
+        include_policies = (
+            str(flask_request.args.get("policies") or "").lower() in {"1", "true", "yes"}
+            or flask_request.headers.get("X-Ebay-Listing-Setup") == "1"
         )
+        if include_policies:
+            payload["ebay_listing_setup"] = detect_ebay_listing_setup(account)
+        return ok(payload)
 
     def _publish_body():
         from flask import request

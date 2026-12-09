@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 from app.adapters.ebay import EbayAdapter, contains_cjk
@@ -11,13 +13,27 @@ def test_contains_cjk():
 
 def test_build_ebay_listing_payload_rejects_chinese():
     class _Sku:
+        id = 1
         sku_code = "SKU001"
 
     class _Product:
         title = "测试包"
+        attributes = {}
 
     with pytest.raises(PublishingError):
         build_ebay_listing_payload(_Sku(), _Product(), price="100", fields={"title_en": "手提包", "description_en": "A" * 20})
+
+    with pytest.raises(PublishingError):
+        build_ebay_listing_payload(
+            _Sku(),
+            _Product(),
+            price="100",
+            fields={
+                "title_en": "Chanel Classic Flap Medium",
+                "description_en": "Authentic pre-owned bag in excellent condition with dust bag.",
+            },
+            account_config={"category_id": "169291", "fulfillment_policy_id": "f", "payment_policy_id": "p", "return_policy_id": "r"},
+        )
 
     payload = build_ebay_listing_payload(
         _Sku(),
@@ -26,21 +42,86 @@ def test_build_ebay_listing_payload_rejects_chinese():
         fields={
             "title_en": "Chanel Classic Flap Medium",
             "description_en": "Authentic pre-owned bag in excellent condition with dust bag.",
+            "image_urls": ["https://cdn.example.com/a.jpg"],
+            "brand": "Chanel",
+        },
+        account_config={
+            "category_id": "169291",
+            "fulfillment_policy_id": "6110000000",
+            "payment_policy_id": "6110000001",
+            "return_policy_id": "6110000002",
         },
     )
     assert payload["title_en"].startswith("Chanel")
     assert payload["currency"] == "USD"
+    assert payload["image_urls"][0].startswith("https://")
+    assert payload["aspects"]["Brand"] == ["Chanel"]
 
 
-def test_ebay_adapter_publish_success():
+def test_ebay_adapter_publish_calls_inventory_api():
     adapter = EbayAdapter()
+    account = MagicMock()
+    account.currency = "USD"
+    account.market = "US"
+    account.config = {
+        "category_id": "169291",
+        "fulfillment_policy_id": "f1",
+        "payment_policy_id": "p1",
+        "return_policy_id": "r1",
+    }
+    account.credentials_ciphertext = b"cipher"
+
+    client = MagicMock()
+    client.user_access_token.return_value = "user-token"
+    client.get_offers_for_sku.return_value = []
+    client.create_offer.return_value = {"offerId": "offer-123"}
+    client.publish_offer.return_value = {"listingId": "listing-456"}
+
+    with patch.object(adapter, "client_for", return_value=client), patch(
+        "app.common.credentials.decrypt_credentials",
+        return_value={"user_refresh_token": "refresh-abc"},
+    ):
+        result = adapter.publish_product(
+            account,
+            {
+                "title_en": "Louis Vuitton Speedy 30",
+                "description_en": "Gently used handbag with minor corner wear, includes receipt copy.",
+                "sku": "LV001",
+                "price": "120.00",
+                "currency": "USD",
+                "quantity": 1,
+                "image_urls": ["https://img.example.com/lv.jpg"],
+                "category_id": "169291",
+                "fulfillment_policy_id": "f1",
+                "payment_policy_id": "p1",
+                "return_policy_id": "r1",
+            },
+        )
+    assert result["success"] is True
+    assert result["remote_status"] == "active"
+    assert result["external_id"] == "offer-123"
+    client.put_inventory_item.assert_called_once()
+    client.create_offer.assert_called_once()
+    client.publish_offer.assert_called_once_with("user-token", "offer-123")
+
+
+def test_ebay_adapter_publish_requires_oauth():
+    adapter = EbayAdapter()
+    account = MagicMock()
+    account.config = {}
+    account.credentials_ciphertext = None
     result = adapter.publish_product(
-        None,
+        account,
         {
             "title_en": "Louis Vuitton Speedy 30",
             "description_en": "Gently used handbag with minor corner wear, includes receipt copy.",
             "sku": "LV001",
+            "image_urls": ["https://img.example.com/lv.jpg"],
+            "category_id": "1",
+            "fulfillment_policy_id": "f",
+            "payment_policy_id": "p",
+            "return_policy_id": "r",
         },
     )
-    assert result["success"] is True
-    assert result["remote_status"] == "pending"
+    assert result["success"] is False
+    assert "OAuth" in result["message"]

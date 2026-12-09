@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
-const apiProxyTarget = process.env.API_PROXY_TARGET ?? "http://127.0.0.1:5000";
+// 与 backend/config.yml 中小程序 base_url 默认端口一致；可用 API_PROXY_TARGET 覆盖
+const apiProxyTarget = process.env.API_PROXY_TARGET ?? "http://127.0.0.1:5001";
 
 const nextConfig: NextConfig = {
   cacheComponents: true,

@@ -25,6 +25,7 @@ def test_health(client):
     assert response.status_code == 200
     assert body["code"] == 0
     assert body["data"]["status"] == "up"
+    assert body["data"]["capabilities"]["ebay_policy_detect"] is True
     assert body["request_id"]
     assert response.headers["X-Request-Id"] == body["request_id"]
 

@@ -57,9 +57,10 @@ async function request<T>(path: string, init: RequestInit, retry: boolean): Prom
     headers.set("Authorization", `Bearer ${session.access_token}`)
   }
   const response = await fetch(`/api/v1${path}`, { ...init, headers })
+  const raw = await response.text()
   let body: ApiEnvelope<T> | null = null
   try {
-    body = (await response.json()) as ApiEnvelope<T>
+    body = raw ? (JSON.parse(raw) as ApiEnvelope<T>) : null
   } catch {
     body = null
   }
@@ -71,7 +72,10 @@ async function request<T>(path: string, init: RequestInit, retry: boolean): Prom
     return redirectToLogin()
   }
   if (!body) {
-    throw new Error("响应无法解析")
+    if (response.status === 404 || raw.includes("was not found on the server")) {
+      throw new Error("API 路由未找到 (404)：请确认后端已重启，且 Next 代理指向正确端口")
+    }
+    throw new Error(raw.trim().slice(0, 200) || "响应无法解析")
   }
   return body
 }
@@ -82,6 +86,15 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<ApiE
     headers.set("Content-Type", "application/json")
   }
   return request<T>(path, { ...init, headers }, true)
+}
+
+/** 调用失败时不抛错，便于多路径回退（如政策检测）。 */
+export async function apiTry<T>(path: string, init: RequestInit = {}): Promise<ApiEnvelope<T> | null> {
+  try {
+    return await api<T>(path, init)
+  } catch {
+    return null
+  }
 }
 
 export async function apiForm<T>(path: string, body: FormData, init: RequestInit = {}): Promise<ApiEnvelope<T>> {

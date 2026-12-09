@@ -77,33 +77,155 @@ def build_fen95_listing_payload(
     return payload
 
 
+def _ebay_listing_image_urls(product: Product, extra: dict[str, Any]) -> list[str]:
+    urls = extra.get("image_urls")
+    if isinstance(urls, list) and urls:
+        cleaned = [str(url).strip() for url in urls if str(url).strip().startswith("https://")]
+        if cleaned:
+            return cleaned
+    urls = _https_image_urls(product)
+    if urls:
+        return urls
+    from flask import has_app_context, current_app
+
+    if not has_app_context():
+        return []
+    public_base = str(current_app.config.get("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
+    if not public_base or not current_app.config.get("EBAY_PUBLIC_PRODUCT_IMAGES", True):
+        return []
+    from sqlalchemy import select
+
+    from app.models.entities import ProductImage
+
+    image = db.session.scalar(
+        select(ProductImage)
+        .where(ProductImage.product_id == product.id)
+        .order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id)
+    )
+    if image is None:
+        return []
+    return [f"{public_base}/api/v1/public/product-images/{product.id}/primary.jpg"]
+
+
+def _ebay_item_aspects(product: Product, extra: dict[str, Any]) -> dict[str, list[str]]:
+    from app.adapters.ebay import contains_cjk
+    from app.models.entities import ProductBrand
+
+    aspects: dict[str, list[str]] = {}
+    raw = extra.get("aspects")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            name = str(key or "").strip()
+            if not name:
+                continue
+            if isinstance(value, list):
+                values = [str(item).strip() for item in value if str(item).strip()]
+            else:
+                values = [str(value).strip()] if str(value).strip() else []
+            if values:
+                aspects[name] = values
+
+    brand = str(extra.get("brand") or extra.get("brand_name") or "").strip()
+    if not brand and product.brand_id:
+        row = db.session.get(ProductBrand, product.brand_id)
+        if row and row.name:
+            brand = str(row.name).strip()
+    if not brand:
+        attrs = product.attributes if isinstance(product.attributes, dict) else {}
+        brand = str(attrs.get("brand_text") or "").strip()
+    if brand and not contains_cjk(brand):
+        aspects.setdefault("Brand", [brand])
+    if not aspects.get("Brand"):
+        title_en = str(extra.get("title_en") or "").strip()
+        token = title_en.split()[0] if title_en else ""
+        if token and not contains_cjk(token):
+            aspects["Brand"] = [token]
+    if not aspects.get("Brand"):
+        raise PublishingError("eBay 刊登需要 Brand（请填写 ebay.brand 或绑定商品品牌）")
+    return aspects
+
+
+def _merge_ebay_fields(fields: dict[str, Any] | None, product: Product) -> dict[str, Any]:
+    extra = dict(fields or {})
+    attrs = product.attributes if isinstance(product.attributes, dict) else {}
+    stored = attrs.get("ebay_publish")
+    if isinstance(stored, dict):
+        merged = dict(stored)
+        merged.update(extra)
+        extra = merged
+    return extra
+
+
 def build_ebay_listing_payload(
     sku: ProductSku,
     product: Product,
     *,
     price: str | Decimal | float,
     fields: dict[str, Any] | None = None,
+    quantity: int = 1,
+    account_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from app.adapters.ebay import contains_cjk
 
-    extra = dict(fields or {})
+    from app.services.listing_description_template import strip_html_text
+
+    extra = _merge_ebay_fields(fields, product)
+    config = dict(account_config or {})
     title_en = str(extra.get("title_en") or "").strip()
+    description_html = str(extra.get("description_html") or "").strip()
     description_en = str(extra.get("description_en") or "").strip()
+    if not description_en and description_html:
+        description_en = description_html
+    description_plain = strip_html_text(description_en)
     if len(title_en) < 5:
         raise PublishingError("eBay 标题须为英文且不少于 5 个字符")
     if contains_cjk(title_en):
         raise PublishingError("eBay 标题不能包含中文")
-    if len(description_en) < 20:
+    if len(description_plain) < 20:
         raise PublishingError("eBay 描述须为英文且不少于 20 个字符")
-    if contains_cjk(description_en):
+    if contains_cjk(description_plain):
         raise PublishingError("eBay 描述不能包含中文")
+
+    image_urls = _ebay_listing_image_urls(product, extra)
+    if not image_urls:
+        raise PublishingError(
+            "eBay 上架需要至少 1 张 https 商品图（ebay.image_urls、商品 attributes，或配置 public_api_url 以使用公网主图）"
+        )
+    aspects = _ebay_item_aspects(product, extra)
+
+    def _cfg(key: str) -> Any:
+        for source in (extra, config):
+            if isinstance(source, dict) and source.get(key) not in (None, ""):
+                return source.get(key)
+        return None
+
+    category_id = _cfg("category_id")
+    if category_id in (None, ""):
+        raise PublishingError("eBay 上架需要 category_id（店铺 config 或 ebay.category_id）")
+    for policy_key in ("fulfillment_policy_id", "payment_policy_id", "return_policy_id"):
+        if _cfg(policy_key) in (None, ""):
+            raise PublishingError(f"eBay 上架需要 {policy_key}（店铺 config 或 ebay 字段）")
+
     return {
         "title_en": title_en[:80],
         "description_en": description_en[:5000],
+        "description_html": description_html[:12000] if description_html else description_en[:5000],
         "price": str(price),
         "currency": str(extra.get("currency") or "USD"),
         "sku": sku.sku_code,
+        "sku_id": sku.id,
         "externalId": sku.sku_code,
+        "quantity": max(1, int(quantity)),
+        "image_urls": image_urls[:12],
+        "category_id": str(category_id),
+        "fulfillment_policy_id": str(_cfg("fulfillment_policy_id")),
+        "payment_policy_id": str(_cfg("payment_policy_id")),
+        "return_policy_id": str(_cfg("return_policy_id")),
+        "condition": str(_cfg("condition") or "USED_EXCELLENT"),
+        "marketplace_id": _cfg("marketplace_id"),
+        "merchant_location_key": _cfg("merchant_location_key"),
+        "inventory_location": extra.get("inventory_location") or config.get("inventory_location"),
+        "aspects": aspects,
     }
 
 
@@ -177,7 +299,15 @@ def publish_platform_product(
         ebay_fields = (platform_payload or {}).get("ebay") if isinstance(platform_payload, dict) else {}
         if not isinstance(ebay_fields, dict):
             ebay_fields = {}
-        remote_body = build_ebay_listing_payload(sku, product, price=listing.price, fields=ebay_fields)
+        account_config = account.config if isinstance(account.config, dict) else {}
+        remote_body = build_ebay_listing_payload(
+            sku,
+            product,
+            price=listing.price,
+            fields=ebay_fields,
+            quantity=available,
+            account_config=account_config,
+        )
         listing.title = remote_body["title_en"]
         listing.currency = remote_body.get("currency") or account.currency or "USD"
     elif platform.code == "hongbulin":
@@ -220,10 +350,17 @@ def publish_platform_product(
 
     external_id = str(result.get("external_id") or "").strip() or None
     listing.external_listing_id = external_id
-    listing.external_sku = external_id
+    inventory_sku = str(remote_body.get("sku") or remote_body.get("externalId") or "").strip() or external_id
+    listing.external_sku = inventory_sku
     listing.desired_status = "active"
     listing.remote_status = str(result.get("remote_status") or "pending")
-    listing.payload = remote_body
+    payload_meta = dict(remote_body) if isinstance(remote_body, dict) else {}
+    result_data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    if platform.code == "ebay" and result_data:
+        payload_meta["ebay_offer_id"] = result_data.get("offer_id") or external_id
+        payload_meta["ebay_listing_id"] = result_data.get("listing_id")
+        payload_meta["ebay_view_item_url"] = result_data.get("view_item_url")
+    listing.payload = payload_meta
     listing.last_synced_at = utcnow()
     log.result = "succeeded"
     listing.remote_stock = available
@@ -250,7 +387,10 @@ def unpublish_platform_product(listing_id: int, *, actor_id: int | None = None) 
         raise PublishingError("缺少平台刊登 ID，无法下架")
 
     adapter = get_adapter(platform.code)
-    payload = {"goods_sn": goods_sn, "externalId": goods_sn}
+    if platform.code == "ebay":
+        payload = {"offer_id": goods_sn, "externalId": goods_sn}
+    else:
+        payload = {"goods_sn": goods_sn, "externalId": goods_sn}
     log = PlatformProductLog(
         platform_product_id=listing.id,
         action="unpublish",
@@ -291,6 +431,22 @@ def reconcile_platform_product(listing_id: int) -> PlatformProduct:
     if not result.get("success"):
         raise PublishingError(str(result.get("message") or "核对失败"))
     listing.remote_status = str(result.get("remote_status") or listing.remote_status)
+    if platform.code == "ebay":
+        offer = result.get("data") if isinstance(result.get("data"), dict) else {}
+        listing_block = offer.get("listing") if isinstance(offer.get("listing"), dict) else {}
+        listing_id = str(listing_block.get("listingId") or "").strip() or None
+        payload_meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+        if listing_id:
+            payload_meta["ebay_listing_id"] = listing_id
+            from app.adapters.ebay import ebay_view_item_url
+
+            env = "sandbox"
+            account_cfg = account.config if isinstance(account.config, dict) else {}
+            if str(account_cfg.get("environment") or "").strip().lower() == "production":
+                env = "production"
+            payload_meta["ebay_view_item_url"] = ebay_view_item_url(env, listing_id)
+            payload_meta["ebay_offer_id"] = listing.external_listing_id
+        listing.payload = payload_meta
     listing.last_synced_at = utcnow()
     db.session.commit()
     return listing

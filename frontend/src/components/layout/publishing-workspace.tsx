@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, Languages, Search, Store } from "lucide-react"
 import { api } from "@/lib/api"
+import { stripHtmlText, type ListingTemplatePayload } from "@/lib/listing-template"
 import { parsePublishProductIds } from "@/lib/publishing-nav"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { Button } from "@/components/ui/button"
@@ -35,7 +36,25 @@ type Product = {
   description?: string | null
 }
 type Products = { items: Product[]; total: number; page: number; page_size: number }
-type Listing = { id: number; product_id: number; product_title: string; product_no: string; platform: string; shop: string; desired_status: string; remote_status: string; price: string; currency: string; external_listing_id: string | null; updated_at: string | null }
+type Listing = {
+  id: number
+  product_id: number
+  product_title: string
+  product_no: string
+  platform: string
+  platform_code?: string
+  shop: string
+  desired_status: string
+  remote_status: string
+  price: string
+  currency: string
+  external_listing_id: string | null
+  external_sku?: string | null
+  ebay_offer_id?: string | null
+  ebay_listing_id?: string | null
+  ebay_view_item_url?: string | null
+  updated_at: string | null
+}
 type Listings = { items: Listing[]; total: number }
 type ProductDetail = {
   id: number
@@ -59,6 +78,9 @@ type ListingDraft = {
   titleZh: string
   titleEn: string
   descriptionEn: string
+  descriptionZh: string
+  brandEn: string
+  listingImageUrls: string[]
 }
 
 const CJK_PATTERN = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/
@@ -77,7 +99,7 @@ const statusLabels: Record<string, string> = {
 const PLATFORM_HINT: Record<string, string> = {
   wechat_mp: "中文标题与 CNY 售价，同步至小程序店铺。",
   fen95: "使用商品内 fen95_publish 配置；需 https 图与类目。",
-  ebay: "须填写英文标题与描述，售价通常为 USD。",
+  ebay: "英文标题与描述、USD 售价；店铺须配置类目与 Business Policy ID，图片需公网 https 链接。",
   hongbulin: "中文标题与 CNY 售价，挂售稿保存后待平台同步。",
 }
 
@@ -85,6 +107,19 @@ const SELL_PLATFORM_CODES = ["wechat_mp", "fen95", "ebay", "hongbulin"] as const
 
 function draftKey(productId: number, accountId: number) {
   return `${productId}:${accountId}`
+}
+
+function emptyListingDraft(product: Product, partial?: Partial<ListingDraft>): ListingDraft {
+  return {
+    price: "",
+    titleZh: product.title,
+    titleEn: "",
+    descriptionEn: "",
+    descriptionZh: "",
+    brandEn: product.brand?.trim() || "",
+    listingImageUrls: [],
+    ...partial,
+  }
 }
 
 function hasCjk(text: string) {
@@ -225,6 +260,8 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState("")
+  const [descriptionPreviewKey, setDescriptionPreviewKey] = useState<string | null>(null)
+  const [templateLoadingKey, setTemplateLoadingKey] = useState<string | null>(null)
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), query.trim() ? 300 : 0)
@@ -392,6 +429,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               titleZh: product.title,
               titleEn: "",
               descriptionEn: "",
+              descriptionZh: "",
+              brandEn: product.brand?.trim() || "",
+              listingImageUrls: [],
             }
             changed = true
             continue
@@ -428,13 +468,18 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         }
         if (isEbayPlatform(target.platform.code)) {
           const title = draft.titleEn?.trim() || ""
-          const desc = draft.descriptionEn?.trim() || ""
+          const desc = stripHtmlText(draft.descriptionEn?.trim() || "")
           if (title.length < 5) issues.push(`${label}：英文标题至少 5 个字符`)
           else if (hasCjk(title)) issues.push(`${label}：英文标题不能含中文`)
           if (desc.length < 20) issues.push(`${label}：英文描述至少 20 个字符`)
           else if (hasCjk(desc)) issues.push(`${label}：英文描述不能含中文`)
-        } else if (!draft.titleZh?.trim()) {
-          issues.push(`${label}：请填写中文挂售标题`)
+          const brand = draft.brandEn?.trim() || ""
+          if (!brand) issues.push(`${label}：请填写 Brand（eBay 类目必填）`)
+          else if (hasCjk(brand)) issues.push(`${label}：Brand 不能含中文`)
+        } else {
+          if (!draft.titleZh?.trim()) issues.push(`${label}：请填写中文挂售标题`)
+          const zhDesc = stripHtmlText(draft.descriptionZh?.trim() || "")
+          if (zhDesc.length < 10) issues.push(`${label}：中文详情至少 10 个字符（可套用图文模版）`)
         }
       }
     }
@@ -464,11 +509,55 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   }
   const canSubmit = planCount > 0 && blockers.length === 0
 
+  async function applyListingTemplate(productId: number, accountId: number, lang: "en" | "zh") {
+    const key = draftKey(productId, accountId)
+    setTemplateLoadingKey(key)
+    try {
+      const result = await api<ListingTemplatePayload>(`/products/${productId}/listing-template?lang=${lang}`)
+      if (result.code !== 0 || !result.data) {
+        setError(result.message || "无法生成图文模版")
+        return
+      }
+      const data = result.data
+      if (lang === "en") {
+        updateDraft(productId, accountId, {
+          descriptionEn: data.html,
+          listingImageUrls: data.image_urls,
+          ...(data.suggested_title_en ? { titleEn: data.suggested_title_en } : {}),
+        })
+      } else {
+        updateDraft(productId, accountId, {
+          descriptionZh: data.html,
+          listingImageUrls: data.image_urls,
+        })
+      }
+      if (data.needs_public_images && !data.image_urls.length) {
+        setError("模版已生成，但缺少公网图片链接。请配置 cloudflare_tunnel.public_api_url 或手动补充 https 商品图。")
+      }
+      setDescriptionPreviewKey(key)
+    } catch {
+      setError("无法生成图文模版")
+    } finally {
+      setTemplateLoadingKey(null)
+    }
+  }
+
   function updateDraft(productId: number, accountId: number, patch: Partial<ListingDraft>) {
     const key = draftKey(productId, accountId)
     setDrafts((current) => ({
       ...current,
-      [key]: { ...(current[key] || { price: "", titleZh: "", titleEn: "", descriptionEn: "" }), ...patch },
+      [key]: {
+        ...(current[key] || {
+          price: "",
+          titleZh: "",
+          titleEn: "",
+          descriptionEn: "",
+          descriptionZh: "",
+          brandEn: "",
+          listingImageUrls: [],
+        }),
+        ...patch,
+      },
     }))
   }
 
@@ -502,7 +591,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         const listPrice = defaultProductPrice(product)
         for (const accountId of selectedAccounts) {
           const key = draftKey(product.id, accountId)
-          const row = next[key] || { price: "", titleZh: product.title, titleEn: "", descriptionEn: "" }
+          const row = next[key] || emptyListingDraft(product)
           next[key] = { ...row, price: listPrice || row.price }
         }
       }
@@ -519,7 +608,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           const target = accountMap.get(accountId)
           if (target && isEbayPlatform(target.platform.code)) continue
           const key = draftKey(product.id, accountId)
-          const row = next[key] || { price: "", titleZh: product.title, titleEn: "", descriptionEn: "" }
+          const row = next[key] || emptyListingDraft(product)
           next[key] = { ...row, titleZh: product.title }
         }
       }
@@ -546,11 +635,19 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
             ebay: {
               title_en: draft.titleEn.trim(),
               description_en: draft.descriptionEn.trim(),
+              description_html: draft.descriptionEn.trim(),
+              brand: draft.brandEn.trim(),
+              image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
               currency: target.account.currency || "USD",
             },
           }
         }
-        return { ...base, title: draft.titleZh.trim() }
+        return {
+          ...base,
+          title: draft.titleZh.trim(),
+          description_html: draft.descriptionZh.trim() || undefined,
+          image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
+        }
       }),
     )
     try {
@@ -647,7 +744,30 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                       <td className="px-5 py-3 tabular-nums">
                         {item.currency} {Number(item.price).toFixed(2)}
                       </td>
-                      <td className="px-5 py-3 text-muted-foreground">{item.external_listing_id || "—"}</td>
+                      <td className="px-5 py-3 text-muted-foreground">
+                        {item.platform_code === "ebay" || item.ebay_listing_id || item.ebay_view_item_url ? (
+                          <div className="space-y-1 text-xs">
+                            {item.ebay_listing_id ? (
+                              <p>
+                                Item{" "}
+                                {item.ebay_view_item_url ? (
+                                  <a href={item.ebay_view_item_url} target="_blank" rel="noreferrer" className="font-mono text-sky-700 underline dark:text-sky-400">
+                                    {item.ebay_listing_id}
+                                  </a>
+                                ) : (
+                                  <span className="font-mono">{item.ebay_listing_id}</span>
+                                )}
+                              </p>
+                            ) : null}
+                            {item.ebay_offer_id || item.external_listing_id ? (
+                              <p className="text-muted-foreground">Offer {item.ebay_offer_id || item.external_listing_id}</p>
+                            ) : null}
+                            {item.external_sku ? <p className="text-muted-foreground">SKU {item.external_sku}</p> : null}
+                          </div>
+                        ) : (
+                          item.external_listing_id || "—"
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -888,7 +1008,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                             const target = accountMap.get(accountId)
                             if (!target) return null
                             const key = draftKey(product.id, accountId)
-                            const draft = drafts[key] || { price: "", titleZh: product.title, titleEn: "", descriptionEn: "" }
+                            const draft = drafts[key] || emptyListingDraft(product)
                             const ebay = isEbayPlatform(target.platform.code)
                             return (
                               <div key={accountId} className={cn("p-4", ebay && "bg-sky-50/40 dark:bg-sky-950/15")}>
@@ -912,15 +1032,58 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                       <p className="text-xs text-muted-foreground">至少 5 个字符，勿使用中文。</p>
                                     </div>
                                     <div className="space-y-1.5">
-                                      <Label htmlFor={`${key}-desc-en`}>Item description (English)</Label>
+                                      <Label htmlFor={`${key}-brand-en`}>Brand (item specific)</Label>
+                                      <Input
+                                        id={`${key}-brand-en`}
+                                        value={draft.brandEn}
+                                        onChange={(event) => updateDraft(product.id, accountId, { brandEn: event.target.value })}
+                                        placeholder="e.g. Chanel"
+                                        className="font-mono text-sm"
+                                      />
+                                    </div>
+                                    <div className="space-y-1.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <Label htmlFor={`${key}-desc-en`}>Item description（图文 HTML）</Label>
+                                        <div className="flex flex-wrap gap-2">
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="secondary"
+                                            disabled={templateLoadingKey === key}
+                                            onClick={() => void applyListingTemplate(product.id, accountId, "en")}
+                                          >
+                                            {templateLoadingKey === key ? "生成中…" : "套用英文图文模版"}
+                                          </Button>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            disabled={!draft.descriptionEn}
+                                            onClick={() => setDescriptionPreviewKey(descriptionPreviewKey === key ? null : key)}
+                                          >
+                                            {descriptionPreviewKey === key ? "收起预览" : "预览"}
+                                          </Button>
+                                        </div>
+                                      </div>
                                       <textarea
                                         id={`${key}-desc-en`}
                                         value={draft.descriptionEn}
                                         onChange={(event) => updateDraft(product.id, accountId, { descriptionEn: event.target.value })}
-                                        rows={5}
-                                        placeholder="Condition, accessories, dimensions, and shipping notes in English…"
-                                        className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                        rows={8}
+                                        placeholder="可点击「套用英文图文模版」自动生成规格表 + 图集 HTML…"
+                                        className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                       />
+                                      {draft.listingImageUrls.length ? (
+                                        <p className="text-xs text-muted-foreground">
+                                          图文模版含 {draft.listingImageUrls.length} 张图（至少 5 张展示），将一并提交给 eBay。
+                                        </p>
+                                      ) : null}
+                                      {descriptionPreviewKey === key && draft.descriptionEn ? (
+                                        <div
+                                          className="prose prose-sm max-w-none rounded-md border bg-white p-4 dark:bg-background"
+                                          dangerouslySetInnerHTML={{ __html: draft.descriptionEn }}
+                                        />
+                                      ) : null}
                                     </div>
                                     <div className="max-w-xs space-y-1.5">
                                       <Label htmlFor={`${key}-price`}>Price ({target.account.currency || "USD"})</Label>
@@ -944,6 +1107,45 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                         onChange={(event) => updateDraft(product.id, accountId, { titleZh: event.target.value })}
                                         placeholder={product.title}
                                       />
+                                    </div>
+                                    <div className="space-y-1.5 sm:col-span-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <Label htmlFor={`${key}-desc-zh`}>商品详情（图文 HTML）</Label>
+                                        <div className="flex flex-wrap gap-2">
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="secondary"
+                                            disabled={templateLoadingKey === key}
+                                            onClick={() => void applyListingTemplate(product.id, accountId, "zh")}
+                                          >
+                                            {templateLoadingKey === key ? "生成中…" : "套用中文图文模版"}
+                                          </Button>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            disabled={!draft.descriptionZh}
+                                            onClick={() => setDescriptionPreviewKey(descriptionPreviewKey === key ? null : key)}
+                                          >
+                                            {descriptionPreviewKey === key ? "收起预览" : "预览"}
+                                          </Button>
+                                        </div>
+                                      </div>
+                                      <textarea
+                                        id={`${key}-desc-zh`}
+                                        value={draft.descriptionZh}
+                                        onChange={(event) => updateDraft(product.id, accountId, { descriptionZh: event.target.value })}
+                                        rows={8}
+                                        placeholder="可套用模版，自动带上规格表与商品图…"
+                                        className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                      />
+                                      {descriptionPreviewKey === key && draft.descriptionZh ? (
+                                        <div
+                                          className="prose prose-sm max-w-none rounded-md border bg-white p-4 dark:bg-background"
+                                          dangerouslySetInnerHTML={{ __html: draft.descriptionZh }}
+                                        />
+                                      ) : null}
                                     </div>
                                     <div className="space-y-1.5">
                                       <div className="flex flex-wrap items-baseline justify-between gap-2">

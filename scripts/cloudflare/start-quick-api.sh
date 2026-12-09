@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 URL_FILE="$ROOT/.cloudflare-api-url.txt"
 LOG_FILE="$ROOT/.cloudflare-api-tunnel.log"
-LOCAL_API="${LOCAL_API:-http://127.0.0.1:5000}"
+LOCAL_API="${LOCAL_API:-http://127.0.0.1:5001}"
 
 CLOUDFLARED=""
 if command -v cloudflared >/dev/null 2>&1; then
@@ -18,7 +18,7 @@ else
 fi
 
 if ! curl -sf "${LOCAL_API}/api/v1/health" >/dev/null 2>&1; then
-  echo "本地 API 未响应 ${LOCAL_API}/api/v1/health ，请先启动后端（默认 5000 端口）。"
+  echo "本地 API 未响应 ${LOCAL_API}/api/v1/health ，请先启动后端（默认 5001 端口）。"
   exit 1
 fi
 
