@@ -8,6 +8,7 @@ import { toast } from "sonner"
 import { OrderSubNav, orderViewByPath } from "@/components/layout/order-sub-nav"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { findPage } from "@/config/navigation"
 import { api } from "@/lib/api"
@@ -371,6 +372,26 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
     }
   }
 
+  async function handleLock() {
+    if (detailId == null) return
+    setSubmitting(true)
+    try {
+      const result = await api<{ locked: boolean; fulfillment_status: string }>(`/orders/${detailId}/lock`, { method: "POST" })
+      if (result.code !== 0) {
+        toast.error(result.message)
+        return
+      }
+      if (result.data?.locked) toast.success("已锁定库存")
+      else toast.error(result.message || "可售库存仍不足")
+      await loadDetail(detailId)
+      await load()
+    } catch {
+      toast.error("锁定库存失败")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   async function handleRefund(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (detailId == null) return
@@ -421,7 +442,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   if (event.key === "Enter") applyFilters()
                 }}
                 placeholder="订单号 / 买家 / 手机 / SKU"
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className={cn(toolbarFieldClass, "w-full px-3")}
               />
             </label>
             <div className="space-y-1.5 text-sm">
@@ -432,7 +453,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   aria-label="开始日期"
                   value={filters.createdFrom}
                   onChange={(event) => setFilters((current) => ({ ...current, createdFrom: event.target.value }))}
-                  className="h-9 min-w-36 flex-1 rounded-md border bg-background px-3 text-sm"
+                  className={cn(toolbarFieldClass, "min-w-36 flex-1 px-3")}
                 />
                 <span className="text-muted-foreground">至</span>
                 <input
@@ -440,22 +461,23 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   aria-label="结束日期"
                   value={filters.createdTo}
                   onChange={(event) => setFilters((current) => ({ ...current, createdTo: event.target.value }))}
-                  className="h-9 min-w-36 flex-1 rounded-md border bg-background px-3 text-sm"
+                  className={cn(toolbarFieldClass, "min-w-36 flex-1 px-3")}
                 />
               </div>
             </div>
             <label className="space-y-1.5 text-sm">
               <span className="text-muted-foreground">买家备注</span>
-              <select
-                aria-label="买家备注"
+              <FilterSelect
+                label="买家备注"
                 value={filters.buyerRemark}
-                onChange={(event) => setFilters((current) => ({ ...current, buyerRemark: event.target.value }))}
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm text-foreground"
-              >
-                <option value="all">全部</option>
-                <option value="has">有备注</option>
-                <option value="none">无备注</option>
-              </select>
+                onValueChange={(value) => setFilters((current) => ({ ...current, buyerRemark: value }))}
+                className="w-full"
+                options={[
+                  { value: "all", label: "全部" },
+                  { value: "has", label: "有备注" },
+                  { value: "none", label: "无备注" },
+                ]}
+              />
             </label>
             <div className="flex gap-2">
               <Button type="button" className="gap-1.5" onClick={applyFilters}>
@@ -606,21 +628,17 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   <button type="button" disabled={page >= listTotalPages || loading} onClick={() => setPage(page + 1)} className="rounded border px-3 py-1 disabled:opacity-40">
                     下一页
                   </button>
-                  <select
-                    aria-label="每页条数"
-                    value={pageSize}
-                    onChange={(event) => {
-                      setPageSize(Number(event.target.value))
+                  <FilterSelect
+                    label="每页条数"
+                    value={String(pageSize)}
+                    highlight={false}
+                    onValueChange={(value) => {
+                      setPageSize(Number(value))
                       setPage(1)
                     }}
-                    className="h-8 rounded-md border bg-background px-2 text-sm"
-                  >
-                    {[10, 20, 50].map((size) => (
-                      <option key={size} value={size}>
-                        {size} 条/页
-                      </option>
-                    ))}
-                  </select>
+                    className="h-8 min-w-24 px-2.5"
+                    options={[10, 20, 50].map((size) => ({ value: String(size), label: `${size} 条/页` }))}
+                  />
                 </div>
               </div>
             ) : null}
@@ -717,9 +735,16 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
               </div>
 
               {detail.fulfillment_status === "inventory_conflict" ? (
-                <div className="flex gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
-                  <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                  该订单未能锁定库存，请先处理库存后再发货。
+                <div className="space-y-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
+                  <div className="flex gap-2">
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                    该订单未能锁定库存。入库或盘点后重新锁定，再发货。
+                  </div>
+                  {canShip ? (
+                    <Button type="button" size="sm" variant="outline" disabled={submitting} onClick={() => void handleLock()}>
+                      重新锁定
+                    </Button>
+                  ) : null}
                 </div>
               ) : null}
 

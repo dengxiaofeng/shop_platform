@@ -24,14 +24,12 @@ from app.models.entities import (
     AiRecognitionImage,
     AiRecognitionResult,
     AiRecognitionTask,
-    Inventory,
     Job,
     Product,
     ProductBrand,
     ProductCategory,
     ProductSku,
     SystemConfig,
-    Warehouse,
 )
 
 ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp"}
@@ -124,10 +122,11 @@ RECOGNITION_PROMPT = """你是一名专业的二手奢侈品及服装鞋包商�
 5. 可以识别可见 Logo 和品牌特征。不允许仅凭外观认定商品为正品，不允许编造防伪编码、生产年份或鉴定结果。authenticity 固定返回 UNKNOWN。
 6. title 生成适合二手电商的中文标题，包含品牌、确定时的系列或型号、商品品类，以及有价值的颜色或材质。不得添加图片中没有证据的属性。无法组成标题时返回 UNKNOWN。
 7. confidence 为每个关键字段单独给出 0 到 1 的自评置信度：0.90～1.00 视觉证据充分，0.70～0.89 较可信，0.40～0.69 存在不确定性，0.00～0.39 无法可靠识别。置信度是模型自评，不是经过校准的真实准确率。UNKNOWN 字段的置信度不得高于 0.39。
+8. description 写面向买家阅读的「商品介绍」中文文案（2～4 句，80～220 字），用于采购建档与挂售展示。应概括品牌、品类、系列或型号、颜色材质款式等卖点，以及成色与可见瑕疵。使用第三人称商品介绍语气，禁止写成「图片展示…」「图中可见…」等识图说明，禁止描述拍摄角度、摆放方式或背景。不得编造图片中没有证据的配件、购入渠道、保卡或真伪结论。信息不足时返回 UNKNOWN。
 
 只返回如下结构的 JSON：
 {"title":"UNKNOWN","brand":"UNKNOWN","category":"UNKNOWN","series":"UNKNOWN","model_name":"UNKNOWN","article_no":"UNKNOWN","appearance":{"primary_color":{"value":"UNKNOWN","basis":"visual"},"secondary_color":{"value":"UNKNOWN","basis":"visual"},"material":{"value":"UNKNOWN","basis":"visual"},"pattern":{"value":"UNKNOWN","basis":"visual"},"style":{"value":"UNKNOWN","basis":"visual"},"structure":{"value":"UNKNOWN","basis":"visual"},"size_mark":{"value":"UNKNOWN","basis":"visual"}},"condition_grade":"UNKNOWN","defects":[{"item":"四角磨损","status":"未检查","detail":null}],"brand_evidence":{"logo_visible":false,"features":"UNKNOWN"},"authenticity":"UNKNOWN","description":"UNKNOWN","confidence":{"title":0.0,"brand":0.0,"category":0.0,"series":0.0,"model_name":0.0,"color":0.0,"material":0.0,"condition_grade":0.0}}
-defects 必须包含全部 10 个检查项。description 只写图片中可见的事实，没有则返回 UNKNOWN。"""
+defects 必须包含全部 10 个检查项。"""
 
 
 def recognition_media_root() -> Path:
@@ -339,12 +338,23 @@ def create_product_from_fields(
     db.session.add(sku)
     db.session.flush()
 
-    on_hand = int(fields.get("on_hand") or 1)
-    warehouse = db.session.scalar(select(Warehouse).where(Warehouse.code == "MAIN"))
-    if warehouse and on_hand > 0:
-        db.session.add(
-            Inventory(sku_id=sku.id, warehouse_id=warehouse.id, on_hand=on_hand, reserved=0)
+    raw_on_hand = fields.get("on_hand")
+    try:
+        on_hand = int(1 if raw_on_hand in (None, "") else raw_on_hand)
+    except (TypeError, ValueError):
+        raise ValueError("库存数量无效") from None
+    from app.services.inventory import InventoryError, ensure_opening_stock
+
+    try:
+        ensure_opening_stock(
+            sku.id,
+            on_hand,
+            event_key=f"inbound:product:{product.product_no}",
+            operator_id=user_id,
+            remark="识别确认入库",
         )
+    except InventoryError as exc:
+        raise ValueError(exc.message) from exc
     return product
 
 
@@ -397,6 +407,93 @@ def _normalize_defects(raw: Any) -> list[dict[str, Any]]:
             detail = _clip_text(row.get("detail"), 200) if status == "观察到" else None
             found[item] = {"item": item, "status": status, "detail": detail}
     return [found.get(item) or {"item": item, "status": "未检查", "detail": None} for item in DEFECT_ITEMS]
+
+
+DESCRIPTION_CAPTION_MARKERS = (
+    "图片展示",
+    "图中",
+    "照片显示",
+    "图像中",
+    "从图片",
+    "如图所示",
+    "画面展示",
+    "图片中",
+    "照片中",
+    "可见一条",
+    "可见一只",
+    "可见一款",
+)
+
+CONDITION_INTRO = {
+    "S": "成色接近全新，整体状态优秀。",
+    "A": "成色近新，使用痕迹较少。",
+    "B": "成色良好，有轻微使用痕迹。",
+    "C": "有明显使用痕迹，适合日常搭配。",
+    "D": "磨损较重，细节请结合实拍图确认。",
+}
+
+
+def _is_image_caption_description(text: str | None) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    head = stripped[:32]
+    return any(marker in head for marker in DESCRIPTION_CAPTION_MARKERS)
+
+
+def compose_product_description(values: dict[str, Any]) -> str | None:
+    """根据已识别字段拼装二手商品介绍，避免识图式描述。"""
+    parts: list[str] = []
+    identity: list[str] = []
+    for key in ("brand", "series", "model_name", "category"):
+        value = values.get(key)
+        if value and value not in identity:
+            identity.append(str(value))
+    title = values.get("title")
+    if identity:
+        parts.append(f"{' '.join(identity)}。")
+    elif title:
+        parts.append(f"{title}。")
+
+    traits: list[str] = []
+    if values.get("color"):
+        traits.append(f"{values['color']}配色")
+    if values.get("material"):
+        traits.append(str(values["material"]))
+    if values.get("pattern"):
+        traits.append(str(values["pattern"]))
+    if values.get("structure"):
+        traits.append(str(values["structure"]))
+    if values.get("style"):
+        traits.append(str(values["style"]))
+    if values.get("size_mark"):
+        traits.append(f"规格 {values['size_mark']}")
+    if traits:
+        parts.append("采用" + "、".join(traits) + "。" if len(traits) > 1 else f"{traits[0]}。")
+
+    grade = values.get("condition_grade")
+    if grade in CONDITION_INTRO:
+        parts.append(CONDITION_INTRO[grade])
+    defects = values.get("defects")
+    if defects:
+        parts.append(f"瑕疵情况：{defects}。")
+    elif parts:
+        parts.append("更多细节请参考实拍图。")
+
+    text = "".join(parts).strip()
+    return _clip_text(text, FIELD_LIMITS["description"]) if text else None
+
+
+def _finalize_product_description(values: dict[str, Any]) -> str | None:
+    raw = values.get("description")
+    if raw and not _is_image_caption_description(raw):
+        return _clip_text(raw, FIELD_LIMITS["description"])
+    composed = compose_product_description(values)
+    if composed:
+        return composed
+    if raw and str(raw).strip().upper() != "UNKNOWN":
+        return _clip_text(raw, FIELD_LIMITS["description"])
+    return None
 
 
 def _defect_text(defects: list[dict[str, Any]]) -> str | None:
@@ -454,6 +551,8 @@ def parse_recognition_payload(text: str, evidence_image_id: int | None = None) -
         bases[target] = "inference" if basis == "inference" else bases[target]
         if code == "primary_color" and "color" not in confidence_map and "primary_color" in confidence_map:
             confidence_map["color"] = confidence_map["primary_color"]
+
+    values["description"] = _finalize_product_description(values)
 
     fields: dict[str, Any] = {}
     for code in BASIC_FIELD_CODES:
@@ -744,7 +843,7 @@ def run_recognition_task(task: AiRecognitionTask, images: list[AiRecognitionImag
     task.status = status
     task.provider = provider
     task.model_version = model_name
-    task.prompt_version = "prd-v1"
+    task.prompt_version = "prd-v2"
     task.image_count = len(images)
     task.error = error
     task.input_hash = hashlib.sha256(

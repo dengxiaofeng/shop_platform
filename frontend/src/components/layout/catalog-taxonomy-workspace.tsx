@@ -1,17 +1,26 @@
 "use client"
 
 import Link from "next/link"
-import { useCallback, useEffect, useMemo, useState } from "react"
-import { FolderTree, Loader2, Plus, Search, Tag } from "lucide-react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { FolderTree, Loader2, Pencil, Plus, Search, Tag, Upload } from "lucide-react"
 import { toast } from "sonner"
 
 import { CategorySearchSelect } from "@/components/layout/category-search-select"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import { api } from "@/lib/api"
+import { api, apiForm } from "@/lib/api"
+import { readSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 
 type TaxonomySummary = { enabled: number; disabled: number }
@@ -22,6 +31,7 @@ type BrandRow = {
   normalized_name: string
   status: string
   product_count: number
+  has_logo?: boolean
 }
 
 type CategoryRow = {
@@ -37,10 +47,176 @@ type CategoryRow = {
 
 type BrandList = { items: BrandRow[]; total: number; page?: number | null; page_size?: number | null; summary?: TaxonomySummary }
 
-const BRAND_PAGE_SIZE = 20
-type CategoryList = { items: CategoryRow[]; total: number; summary?: TaxonomySummary }
+const TAXONOMY_PAGE_SIZE = 20
+type CategoryList = {
+  items: CategoryRow[]
+  total: number
+  page?: number | null
+  page_size?: number | null
+  summary?: TaxonomySummary
+}
 
 const statusLabel: Record<string, string> = { enabled: "已启用", disabled: "已停用" }
+
+const statusFilters = [
+  { value: "all", label: "全部状态", dot: "neutral" },
+  { value: "enabled", label: "已启用", dot: "success" },
+  { value: "disabled", label: "已停用", dot: "muted" },
+] as const
+
+function BrandLogo({ id, hasLogo, name, className }: { id: number; hasLogo: boolean; name: string; className?: string }) {
+  const [url, setUrl] = useState("")
+
+  useEffect(() => {
+    if (!hasLogo) {
+      setUrl("")
+      return
+    }
+    const controller = new AbortController()
+    let objectUrl = ""
+    const token = readSession()?.access_token
+    fetch(`/api/v1/brands/${id}/logo`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error("Logo unavailable")
+        return response.blob()
+      })
+      .then((blob) => {
+        if (!controller.signal.aborted) {
+          objectUrl = URL.createObjectURL(blob)
+          setUrl(objectUrl)
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setUrl("")
+      })
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [id, hasLogo])
+
+  if (url) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img src={url} alt={`${name} Logo`} className={cn("size-8 shrink-0 rounded-md border bg-background object-contain", className)} />
+    )
+  }
+  return <Tag className={cn("size-4 shrink-0 text-muted-foreground", className)} />
+}
+
+const BRAND_LOGO_ACCEPT = ["image/jpeg", "image/png", "image/webp"] as const
+
+function BrandLogoUploadField({
+  inputId,
+  logoFile,
+  logoPreviewUrl,
+  editingBrand,
+  showExistingLogo,
+  hasExistingLogo,
+  onSelectFile,
+  onClearNewFile,
+  onRemoveExisting,
+}: {
+  inputId: string
+  logoFile: File | null
+  logoPreviewUrl: string
+  editingBrand: BrandRow | null
+  showExistingLogo: boolean
+  hasExistingLogo: boolean
+  onSelectFile: (file: File) => void
+  onClearNewFile: () => void
+  onRemoveExisting: () => void
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const showPreview = Boolean(logoPreviewUrl || showExistingLogo)
+
+  function acceptFile(files: FileList | null) {
+    const next = files?.[0]
+    if (!next) return
+    const byMime = BRAND_LOGO_ACCEPT.includes(next.type as (typeof BRAND_LOGO_ACCEPT)[number])
+    const byName = /\.(jpe?g|png|webp)$/i.test(next.name)
+    if (!byMime && !byName) {
+      toast.error("仅支持 JPG、PNG、WebP 图片")
+      return
+    }
+    if (next.size > 10 * 1024 * 1024) {
+      toast.error("单张图片不能超过 10 MB")
+      return
+    }
+    onSelectFile(next)
+  }
+
+  const caption = logoFile
+    ? `${logoFile.name} · ${(logoFile.size / 1024).toFixed(logoFile.size >= 1024 * 1024 ? 1 : 0)} ${logoFile.size >= 1024 * 1024 ? "MB" : "KB"}`
+    : showExistingLogo
+      ? "当前品牌 Logo"
+      : ""
+
+  return (
+  <div>
+    <input
+      ref={inputRef}
+      id={inputId}
+      type="file"
+      accept="image/jpeg,image/png,image/webp"
+      className="sr-only"
+      onChange={(event) => {
+        acceptFile(event.target.files)
+        event.target.value = ""
+      }}
+    />
+    {showPreview ? (
+      <div className="flex items-start gap-3 rounded-lg border border-border/80 bg-muted/20 p-3">
+        <div className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-background p-1.5 shadow-xs">
+          {logoPreviewUrl ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={logoPreviewUrl} alt="Logo 预览" className="max-h-full max-w-full object-contain" />
+          ) : editingBrand ? (
+            <BrandLogo id={editingBrand.id} hasLogo name={editingBrand.name} className="size-full max-h-14 max-w-14" />
+          ) : null}
+        </div>
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="truncate text-sm font-medium">{caption}</p>
+          <p className="text-xs text-muted-foreground">建议使用正方形或横向透明底图</p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => inputRef.current?.click()}>
+              更换图片
+            </Button>
+            {logoFile ? (
+              <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={onClearNewFile}>
+                取消选择
+              </Button>
+            ) : hasExistingLogo && showExistingLogo ? (
+              <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={onRemoveExisting}>
+                移除 Logo
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    ) : (
+      <label
+        htmlFor={inputId}
+        className="flex min-h-[7.5rem] cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed border-border/80 bg-muted/15 px-4 py-6 text-center transition-colors hover:border-foreground/30 hover:bg-muted/25"
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => {
+          event.preventDefault()
+          acceptFile(event.dataTransfer.files)
+        }}
+      >
+        <span className="flex size-10 items-center justify-center rounded-full border bg-background/80">
+          <Upload className="size-4 text-muted-foreground" />
+        </span>
+        <span className="mt-3 text-sm font-medium">点击或拖拽上传 Logo</span>
+        <span className="mt-1 text-xs text-muted-foreground">JPG / PNG / WebP · 最大 10 MB</span>
+      </label>
+    )}
+  </div>
+  )
+}
 
 function StatusBadge({ status }: { status: string }) {
   const enabled = status === "enabled"
@@ -105,9 +281,17 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const [error, setError] = useState("")
   const [brands, setBrands] = useState<BrandList | null>(null)
   const [categories, setCategories] = useState<CategoryList | null>(null)
-  const [sheetOpen, setSheetOpen] = useState(false)
+  const [brandDialogOpen, setBrandDialogOpen] = useState(false)
+  const [categoryDialogOpen, setCategoryDialogOpen] = useState(false)
+  const [editingBrand, setEditingBrand] = useState<BrandRow | null>(null)
+  const [editingCategory, setEditingCategory] = useState<CategoryRow | null>(null)
   const [saving, setSaving] = useState(false)
   const [formName, setFormName] = useState("")
+  const [formBrandStatus, setFormBrandStatus] = useState<"enabled" | "disabled">("enabled")
+  const [formCategoryStatus, setFormCategoryStatus] = useState<"enabled" | "disabled">("enabled")
+  const [formLogoFile, setFormLogoFile] = useState<File | null>(null)
+  const [formRemoveLogo, setFormRemoveLogo] = useState(false)
+  const [logoPreviewUrl, setLogoPreviewUrl] = useState("")
   const [formCode, setFormCode] = useState("")
   const [formParentId, setFormParentId] = useState<number | null>(null)
   const [formSort, setFormSort] = useState("0")
@@ -117,12 +301,8 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const load = useCallback(() => {
     setLoading(true)
     const params = new URLSearchParams({ status })
-    if (mode === "brands") {
-      params.set("page", String(page))
-      params.set("page_size", String(BRAND_PAGE_SIZE))
-    } else {
-      params.set("limit", "500")
-    }
+    params.set("page", String(page))
+    params.set("page_size", String(TAXONOMY_PAGE_SIZE))
     if (query.trim()) params.set("q", query.trim())
     const path = mode === "brands" ? `/brands?${params}` : `/categories?${params}`
     return api<BrandList | CategoryList>(path)
@@ -156,68 +336,128 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const total = mode === "brands" ? brands?.total ?? 0 : categories?.total ?? 0
   const summary = mode === "brands" ? brands?.summary : categories?.summary
   const linkedProducts = useMemo(() => items.reduce((sum, row) => sum + row.product_count, 0), [items])
+  const taxonomyTotalPages = useMemo(() => Math.max(1, Math.ceil(total / TAXONOMY_PAGE_SIZE)), [total])
 
-  const depthById = useMemo(() => {
-    if (mode !== "categories") return new Map<number, number>()
-    const rows = categories?.items ?? []
-    const byId = new Map(rows.map((row) => [row.id, row]))
-    const cache = new Map<number, number>()
-    const depth = (id: number): number => {
-      if (cache.has(id)) return cache.get(id)!
-      const row = byId.get(id)
-      if (!row?.parent_id || !byId.has(row.parent_id)) {
-        cache.set(id, 0)
-        return 0
-      }
-      const value = depth(row.parent_id) + 1
-      cache.set(id, value)
-      return value
+  useEffect(() => {
+    if (!formLogoFile) {
+      setLogoPreviewUrl("")
+      return
     }
-    rows.forEach((row) => depth(row.id))
-    return cache
-  }, [categories?.items, mode])
+    const objectUrl = URL.createObjectURL(formLogoFile)
+    setLogoPreviewUrl(objectUrl)
+    return () => URL.revokeObjectURL(objectUrl)
+  }, [formLogoFile])
 
-  function resetForm() {
+  function resetCategoryForm() {
+    setEditingCategory(null)
     setFormName("")
     setFormCode("")
     setFormParentId(null)
     setFormSort("0")
+    setFormCategoryStatus("enabled")
   }
 
-  async function handleCreate(event: React.FormEvent) {
+  function resetBrandForm() {
+    setEditingBrand(null)
+    setFormName("")
+    setFormBrandStatus("enabled")
+    setFormLogoFile(null)
+    setFormRemoveLogo(false)
+  }
+
+  function openBrandDialog(brand?: BrandRow) {
+    resetBrandForm()
+    if (brand) {
+      setEditingBrand(brand)
+      setFormName(brand.name)
+      setFormBrandStatus(brand.status === "disabled" ? "disabled" : "enabled")
+    }
+    setBrandDialogOpen(true)
+  }
+
+  async function handleBrandSubmit(event: React.FormEvent) {
     event.preventDefault()
     if (!formName.trim()) {
-      toast.error(mode === "brands" ? "请填写品牌名称" : "请填写分类名称")
+      toast.error("请填写品牌名称")
       return
     }
     setSaving(true)
     try {
-      const path = mode === "brands" ? "/brands" : "/categories"
-      const body =
-        mode === "brands"
-          ? { name: formName.trim() }
-          : {
-              name: formName.trim(),
-              code: formCode.trim() || undefined,
-              parent_id: formParentId,
-              sort_order: Number(formSort) || 0,
-            }
-      const result = await api<BrandRow | CategoryRow>(path, { method: "POST", body: JSON.stringify(body) })
+      const fd = new FormData()
+      fd.append("name", formName.trim())
+      if (editingBrand) {
+        fd.append("status", formBrandStatus)
+        if (formRemoveLogo) fd.append("remove_logo", "1")
+      }
+      if (formLogoFile) fd.append("logo", formLogoFile)
+      const path = editingBrand ? `/brands/${editingBrand.id}` : "/brands"
+      const result = await apiForm<BrandRow>(path, fd, { method: editingBrand ? "PUT" : "POST" })
       if (result.code !== 0) {
-        toast.error(result.message || "创建失败")
+        toast.error(result.message || "保存失败")
         return
       }
-      toast.success(mode === "brands" ? "品牌已创建" : "分类已创建")
-      setSheetOpen(false)
-      resetForm()
+      toast.success(editingBrand ? "品牌已更新" : "品牌已创建")
+      setBrandDialogOpen(false)
+      resetBrandForm()
       if (page === 1) await load()
       else setPage(1)
     } catch {
-      toast.error("创建失败，请检查网络连接")
+      toast.error("保存失败，请检查网络连接")
     } finally {
       setSaving(false)
     }
   }
+
+  function openCategoryDialog(category?: CategoryRow) {
+    resetCategoryForm()
+    if (category) {
+      setEditingCategory(category)
+      setFormName(category.name)
+      setFormCode(category.code)
+      setFormParentId(category.parent_id)
+      setFormSort(String(category.sort_order))
+      setFormCategoryStatus(category.status === "disabled" ? "disabled" : "enabled")
+    }
+    setCategoryDialogOpen(true)
+  }
+
+  async function handleCategorySubmit(event: React.FormEvent) {
+    event.preventDefault()
+    if (!formName.trim()) {
+      toast.error("请填写分类名称")
+      return
+    }
+    setSaving(true)
+    try {
+      const body = {
+        name: formName.trim(),
+        code: formCode.trim() || undefined,
+        parent_id: formParentId,
+        sort_order: Number(formSort) || 0,
+        ...(editingCategory ? { status: formCategoryStatus } : {}),
+      }
+      const path = editingCategory ? `/categories/${editingCategory.id}` : "/categories"
+      const result = await api<CategoryRow>(path, {
+        method: editingCategory ? "PUT" : "POST",
+        body: JSON.stringify(body),
+      })
+      if (result.code !== 0) {
+        toast.error(result.message || "保存失败")
+        return
+      }
+      toast.success(editingCategory ? "分类已更新" : "分类已创建")
+      setCategoryDialogOpen(false)
+      resetCategoryForm()
+      if (page === 1) await load()
+      else setPage(1)
+    } catch {
+      toast.error("保存失败，请检查网络连接")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const showExistingLogo = Boolean(editingBrand?.has_logo && !formRemoveLogo && !formLogoFile)
 
   return (
     <div className="space-y-4">
@@ -232,26 +472,22 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
               value={query}
               onChange={(event) => { setQuery(event.target.value); setPage(1) }}
               placeholder={mode === "brands" ? "按名称搜索品牌…" : "按名称或编码搜索分类…"}
-              className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={cn(toolbarFieldClass, "w-full pr-3 pl-9")}
             />
           </div>
-          <select
-            aria-label="启用状态"
+          <FilterSelect
+            label="启用状态"
             value={status}
-            onChange={(event) => { setStatus(event.target.value); setPage(1) }}
-            className="h-9 rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="all">全部状态</option>
-            <option value="enabled">已启用</option>
-            <option value="disabled">已停用</option>
-          </select>
+            onValueChange={(value) => { setStatus(value); setPage(1) }}
+            options={statusFilters}
+          />
           {canCreate ? (
             <Button
               type="button"
               className="ml-auto gap-2"
               onClick={() => {
-                resetForm()
-                setSheetOpen(true)
+                if (mode === "brands") openBrandDialog()
+                else openCategoryDialog()
               }}
             >
               <Plus className="size-4" />
@@ -273,6 +509,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
               <table className="w-full min-w-[720px] text-left text-sm">
                 <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
                   <tr>
+                    <th className="px-5 py-3 font-medium">Logo</th>
                     <th className="px-5 py-3 font-medium">品牌</th>
                     <th className="px-5 py-3 font-medium">规范名</th>
                     <th className="px-5 py-3 font-medium">状态</th>
@@ -284,24 +521,30 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                   {(items as BrandRow[]).map((brand) => (
                     <tr key={brand.id} className="hover:bg-muted/20">
                       <td className="px-5 py-3">
-                        <span className="flex items-center gap-2 font-medium">
-                          <Tag className="size-4 shrink-0 text-muted-foreground" />
-                          {brand.name}
-                        </span>
+                        <BrandLogo id={brand.id} hasLogo={Boolean(brand.has_logo)} name={brand.name} />
                       </td>
+                      <td className="px-5 py-3 font-medium">{brand.name}</td>
                       <td className="px-5 py-3 font-mono text-xs text-muted-foreground">{brand.normalized_name}</td>
                       <td className="px-5 py-3">
                         <StatusBadge status={brand.status} />
                       </td>
                       <td className="px-5 py-3 text-right tabular-nums">{brand.product_count}</td>
                       <td className="px-5 py-3">
-                        {brand.product_count > 0 ? (
-                          <Link href={`/products?brand_id=${brand.id}`} className="text-sm text-primary hover:underline">
-                            查看商品
-                          </Link>
-                        ) : (
-                          <span className="text-sm text-muted-foreground">—</span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-3">
+                          {canCreate ? (
+                            <button type="button" className="inline-flex items-center gap-1 text-sm text-primary hover:underline" onClick={() => openBrandDialog(brand)}>
+                              <Pencil className="size-3.5" />
+                              编辑
+                            </button>
+                          ) : null}
+                          {brand.product_count > 0 ? (
+                            <Link href={`/products?brand_id=${brand.id}`} className="text-sm text-primary hover:underline">
+                              查看商品
+                            </Link>
+                          ) : canCreate ? null : (
+                            <span className="text-sm text-muted-foreground">—</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -313,18 +556,25 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                 <Tag className="size-6 text-muted-foreground" />
                 <p className="mt-3 text-sm text-muted-foreground">暂无匹配品牌</p>
                 {canCreate ? (
-                  <Button type="button" variant="outline" size="sm" className="mt-4" onClick={() => setSheetOpen(true)}>
+                  <Button type="button" variant="outline" size="sm" className="mt-4" onClick={() => openBrandDialog()}>
                     新建品牌
                   </Button>
                 ) : null}
               </div>
             ) : null}
-            {total > BRAND_PAGE_SIZE ? (
-              <div className="flex items-center justify-end gap-3 border-t px-5 py-3 text-sm">
-                <span className="text-muted-foreground">共 {total} 个</span>
-                <button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)} className="rounded border px-3 py-1 disabled:opacity-40">上一页</button>
-                <span>{page}</span>
-                <button type="button" disabled={page * BRAND_PAGE_SIZE >= total} onClick={() => setPage(page + 1)} className="rounded border px-3 py-1 disabled:opacity-40">下一页</button>
+            {total > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-sm">
+                <span className="text-muted-foreground">
+                  共 {total} 个 · 第 {page} / {taxonomyTotalPages} 页
+                </span>
+                <div className="flex items-center gap-2">
+                  <button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)} className="rounded border px-3 py-1 disabled:opacity-40">
+                    上一页
+                  </button>
+                  <button type="button" disabled={page >= taxonomyTotalPages} onClick={() => setPage(page + 1)} className="rounded border px-3 py-1 disabled:opacity-40">
+                    下一页
+                  </button>
+                </div>
               </div>
             ) : null}
           </>
@@ -344,13 +594,10 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {(items as CategoryRow[]).map((category) => {
-                    const depth = depthById.get(category.id) ?? 0
-                    return (
+                  {(items as CategoryRow[]).map((category) => (
                       <tr key={category.id} className="hover:bg-muted/20">
                         <td className="px-5 py-3">
-                          <span className="flex items-center gap-2 font-medium" style={{ paddingLeft: depth * 16 }}>
-                            {depth > 0 ? <span className="h-4 w-px shrink-0 bg-border" aria-hidden /> : null}
+                          <span className="flex items-center gap-2 font-medium">
                             <FolderTree className="size-4 shrink-0 text-muted-foreground" />
                             {category.name}
                           </span>
@@ -363,17 +610,28 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                         </td>
                         <td className="px-5 py-3 text-right tabular-nums">{category.product_count}</td>
                         <td className="px-5 py-3">
-                          {category.product_count > 0 ? (
-                            <Link href={`/products?category_id=${category.id}`} className="text-sm text-primary hover:underline">
-                              查看商品
-                            </Link>
-                          ) : (
-                            <span className="text-sm text-muted-foreground">—</span>
-                          )}
+                          <div className="flex flex-wrap items-center gap-3">
+                            {canCreate ? (
+                              <button
+                                type="button"
+                                className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
+                                onClick={() => openCategoryDialog(category)}
+                              >
+                                <Pencil className="size-3.5" />
+                                编辑
+                              </button>
+                            ) : null}
+                            {category.product_count > 0 ? (
+                              <Link href={`/products?category_id=${category.id}`} className="text-sm text-primary hover:underline">
+                                查看商品
+                              </Link>
+                            ) : canCreate ? null : (
+                              <span className="text-sm text-muted-foreground">—</span>
+                            )}
+                          </div>
                         </td>
                       </tr>
-                    )
-                  })}
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -382,59 +640,161 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                 <FolderTree className="size-6 text-muted-foreground" />
                 <p className="mt-3 text-sm text-muted-foreground">暂无匹配分类</p>
                 {canCreate ? (
-                  <Button type="button" variant="outline" size="sm" className="mt-4" onClick={() => setSheetOpen(true)}>
+                  <Button type="button" variant="outline" size="sm" className="mt-4" onClick={() => openCategoryDialog()}>
                     新建分类
                   </Button>
                 ) : null}
+              </div>
+            ) : null}
+            {total > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-sm">
+                <span className="text-muted-foreground">
+                  共 {total} 个 · 第 {page} / {taxonomyTotalPages} 页
+                </span>
+                <div className="flex items-center gap-2">
+                  <button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)} className="rounded border px-3 py-1 disabled:opacity-40">
+                    上一页
+                  </button>
+                  <button type="button" disabled={page >= taxonomyTotalPages} onClick={() => setPage(page + 1)} className="rounded border px-3 py-1 disabled:opacity-40">
+                    下一页
+                  </button>
+                </div>
               </div>
             ) : null}
           </>
         )}
       </section>
 
-      <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-        <SheetContent side="right" className="flex w-full flex-col gap-0 sm:max-w-md">
-          <SheetHeader className="border-b pb-4">
-            <SheetTitle>{mode === "brands" ? "新建品牌" : "新建分类"}</SheetTitle>
-            <SheetDescription>
-              {mode === "brands" ? "名称会用于录入与识别匹配，重复品牌将无法创建。" : "编码需全局唯一；留空将根据名称自动生成。"}
-            </SheetDescription>
-          </SheetHeader>
-          <form onSubmit={handleCreate} className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
+      <Dialog
+        open={brandDialogOpen}
+        onOpenChange={(open) => {
+          setBrandDialogOpen(open)
+          if (!open) resetBrandForm()
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{editingBrand ? "编辑品牌" : "新建品牌"}</DialogTitle>
+            <DialogDescription>名称用于录入与识别匹配；支持 JPG / PNG / WebP Logo，单张不超过 10 MB。</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleBrandSubmit} className="flex flex-col gap-4">
             <div className="space-y-2">
-              <Label htmlFor="taxonomy-name">{mode === "brands" ? "品牌名称" : "分类名称"}</Label>
-              <Input id="taxonomy-name" value={formName} onChange={(event) => setFormName(event.target.value)} placeholder={mode === "brands" ? "例如 Chanel" : "例如 手提包"} autoFocus />
+              <Label htmlFor="brand-name">品牌名称</Label>
+              <Input id="brand-name" value={formName} onChange={(event) => setFormName(event.target.value)} placeholder="例如 Chanel" autoFocus />
             </div>
-            {mode === "categories" ? (
-              <>
-                <div className="space-y-2">
-                  <Label htmlFor="taxonomy-code">分类编码（可选）</Label>
-                  <Input id="taxonomy-code" value={formCode} onChange={(event) => setFormCode(event.target.value)} placeholder="handbag" className="font-mono text-sm" />
-                </div>
-                <div className="space-y-2">
-                  <Label>上级分类（可选）</Label>
-                  <CategorySearchSelect
-                    value={formParentId != null ? String(formParentId) : ""}
-                    onValueChange={(next) => setFormParentId(next ? Number(next) : null)}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="taxonomy-sort">排序</Label>
-                  <Input id="taxonomy-sort" type="number" value={formSort} onChange={(event) => setFormSort(event.target.value)} />
-                </div>
-              </>
+            {editingBrand ? (
+              <div className="space-y-2">
+                <Label htmlFor="brand-status">状态</Label>
+                <FilterSelect
+                  label="启用状态"
+                  value={formBrandStatus}
+                  onValueChange={(value) => setFormBrandStatus(value === "disabled" ? "disabled" : "enabled")}
+                  options={[
+                    { value: "enabled", label: "已启用", dot: "success" },
+                    { value: "disabled", label: "已停用", dot: "muted" },
+                  ]}
+                />
+              </div>
             ) : null}
-            <div className="mt-auto flex gap-2 border-t pt-4">
-              <Button type="button" variant="outline" className="flex-1" onClick={() => setSheetOpen(false)} disabled={saving}>
+            <div className="space-y-2">
+              <Label htmlFor="brand-logo">品牌 Logo（可选）</Label>
+              <BrandLogoUploadField
+                inputId="brand-logo"
+                logoFile={formLogoFile}
+                logoPreviewUrl={logoPreviewUrl}
+                editingBrand={editingBrand}
+                showExistingLogo={showExistingLogo}
+                hasExistingLogo={Boolean(editingBrand?.has_logo)}
+                onSelectFile={(file) => {
+                  setFormLogoFile(file)
+                  setFormRemoveLogo(false)
+                }}
+                onClearNewFile={() => setFormLogoFile(null)}
+                onRemoveExisting={() => {
+                  setFormRemoveLogo(true)
+                  setFormLogoFile(null)
+                }}
+              />
+              {formRemoveLogo && editingBrand?.has_logo && !formLogoFile ? (
+                <p className="text-xs text-amber-600 dark:text-amber-400/90">保存后将移除当前 Logo，可再次上传新图。</p>
+              ) : null}
+            </div>
+            <DialogFooter className="flex-row gap-2 sm:justify-end">
+              <Button type="button" variant="outline" onClick={() => setBrandDialogOpen(false)} disabled={saving}>
                 取消
               </Button>
-              <Button type="submit" className="flex-1" disabled={saving}>
+              <Button type="submit" disabled={saving}>
                 {saving ? <Loader2 className="size-4 animate-spin" /> : "保存"}
               </Button>
-            </div>
+            </DialogFooter>
           </form>
-        </SheetContent>
-      </Sheet>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={categoryDialogOpen}
+        onOpenChange={(open) => {
+          setCategoryDialogOpen(open)
+          if (!open) resetCategoryForm()
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{editingCategory ? "编辑分类" : "新建分类"}</DialogTitle>
+            <DialogDescription>编码需全局唯一；留空新建时将根据名称自动生成。</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleCategorySubmit} className="flex flex-col gap-4">
+            <div className="space-y-2">
+              <Label htmlFor="category-name">分类名称</Label>
+              <Input id="category-name" value={formName} onChange={(event) => setFormName(event.target.value)} placeholder="例如 手提包" autoFocus />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="category-code">分类编码{editingCategory ? "" : "（可选）"}</Label>
+              <Input
+                id="category-code"
+                value={formCode}
+                onChange={(event) => setFormCode(event.target.value)}
+                placeholder="handbag"
+                className="font-mono text-sm"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label>上级分类（可选）</Label>
+              <CategorySearchSelect
+                value={formParentId != null ? String(formParentId) : ""}
+                initialName={editingCategory?.parent_name ?? undefined}
+                onValueChange={(next) => setFormParentId(next ? Number(next) : null)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="category-sort">排序</Label>
+              <Input id="category-sort" type="number" value={formSort} onChange={(event) => setFormSort(event.target.value)} />
+            </div>
+            {editingCategory ? (
+              <div className="space-y-2">
+                <Label htmlFor="category-status">状态</Label>
+                <FilterSelect
+                  label="启用状态"
+                  value={formCategoryStatus}
+                  onValueChange={(value) => setFormCategoryStatus(value === "disabled" ? "disabled" : "enabled")}
+                  options={[
+                    { value: "enabled", label: "已启用", dot: "success" },
+                    { value: "disabled", label: "已停用", dot: "muted" },
+                  ]}
+                />
+              </div>
+            ) : null}
+            <DialogFooter className="flex-row gap-2 sm:justify-end">
+              <Button type="button" variant="outline" onClick={() => setCategoryDialogOpen(false)} disabled={saving}>
+                取消
+              </Button>
+              <Button type="submit" disabled={saving}>
+                {saving ? <Loader2 className="size-4 animate-spin" /> : "保存"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

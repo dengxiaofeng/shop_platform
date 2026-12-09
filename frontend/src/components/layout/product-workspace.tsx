@@ -3,18 +3,31 @@
 import Link from "next/link"
 import Image from "next/image"
 import { useSearchParams } from "next/navigation"
-import { useEffect, useState } from "react"
-import { Package, Search, X } from "lucide-react"
+import { useEffect, useMemo, useState } from "react"
+import { useRouter } from "next/navigation"
+import { ChevronDown, Package, Search, X } from "lucide-react"
 import { toast } from "sonner"
 import { CatalogSubNav } from "@/components/layout/catalog-sub-nav"
 import { usePermissions } from "@/components/layout/permissions-context"
-import { Button, buttonVariants } from "@/components/ui/button"
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { cn } from "@/lib/utils"
 import { productListPages } from "@/config/navigation"
 import { api } from "@/lib/api"
+import { publishingBatchHref } from "@/lib/publishing-nav"
 import { readSession } from "@/lib/session"
 
 type ProductOrigin = "owned" | "share" | "plums" | "zgyp" | "huimai" | "eco"
+type ChannelListingStatus = "none" | "active" | "sold" | "pending" | "failed" | "inactive"
+type ChannelListing = { code: string; name: string; status: ChannelListingStatus }
 type ProductRow = {
   id: number
   has_image: boolean
@@ -36,9 +49,14 @@ type ProductRow = {
   cost_price: string | null
   sale_price: string | null
   currency: string | null
+  on_hand?: number
+  reserved?: number
+  available?: number
   created_at: string | null
   can_shelf_up: boolean
   can_shelf_down: boolean
+  channel_listings?: ChannelListing[]
+  sku_id?: number | null
 }
 type ShelfAction = "up" | "down"
 type ShelfResult = { id: number; platform_status: string | null; lifecycle_status: string; can_shelf_up: boolean; can_shelf_down: boolean }
@@ -46,7 +64,7 @@ type ProductData = { items: ProductRow[]; total: number; page: number; page_size
 const statusLabel: Record<string, string> = { available: "可售", sold: "已售", archived: "已归档" }
 function productStatusText(item: ProductRow) {
   if (item.platform_status === "offline") return "已下架"
-  if (item.platform_status === "selling") return "已上架"
+  if (item.platform_status === "selling") return "已挂售"
   if (item.review_status === "pending_review") return "待审核"
   if (item.review_status === "draft") return "草稿"
   if (item.platform_status === "unknown") return "待确认"
@@ -77,6 +95,115 @@ function skuText(item: ProductRow) {
   return item.source_sku?.trim() || item.sku_code?.trim() || ""
 }
 
+const CHANNEL_SHORT_LABELS: Record<string, string> = {
+  wechat_mp: "小程序",
+  fen95: "95分",
+  ebay: "eBay",
+  hongbulin: "红布林",
+}
+
+const PUBLISH_PLATFORM_OPTIONS = [
+  { code: "wechat_mp", label: "微信小程序" },
+  { code: "fen95", label: "95分" },
+  { code: "ebay", label: "eBay" },
+  { code: "hongbulin", label: "红布林" },
+] as const
+
+const channelStatusClass: Record<ChannelListingStatus, string> = {
+  none: "border-dashed border-border/70 bg-transparent text-muted-foreground",
+  active: "border-emerald-200/80 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200",
+  sold: "border-sky-200/80 bg-sky-50 text-sky-800 dark:border-sky-900/50 dark:bg-sky-950/40 dark:text-sky-200",
+  pending: "border-amber-200/80 bg-amber-50 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-100",
+  failed: "border-destructive/30 bg-destructive/10 text-destructive",
+  inactive: "border-muted bg-muted/40 text-muted-foreground",
+}
+
+const channelStatusTitle: Record<ChannelListingStatus, string> = {
+  none: "未挂售",
+  active: "挂售中",
+  sold: "已售出",
+  pending: "处理中",
+  failed: "挂售失败",
+  inactive: "已下架",
+}
+
+function publishMenuStatusHint(status: ChannelListingStatus | undefined) {
+  if (!status || status === "none") return null
+  const short = channelStatusTitle[status]
+  return (
+    <span className={cn("text-xs", status === "active" ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground")}>
+      {short}
+    </span>
+  )
+}
+
+function canBatchPublishProduct(item: ProductRow) {
+  return item.origin === "owned" && item.lifecycle_status === "available" && item.sku_id != null
+}
+
+function ProductPublishMenu({ productId, listings }: { productId: number; listings?: ChannelListing[] }) {
+  const router = useRouter()
+  const byCode = new Map(listings?.map((row) => [row.code, row.status]) ?? [])
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button type="button" variant="outline" size="sm" className="gap-1 pr-2" />}>
+        挂售
+        <ChevronDown className="size-3.5 opacity-60" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-52">
+        <DropdownMenuLabel>选择挂售平台</DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        {PUBLISH_PLATFORM_OPTIONS.map((platform) => {
+          const status = byCode.get(platform.code) as ChannelListingStatus | undefined
+          return (
+            <DropdownMenuItem
+              key={platform.code}
+              closeOnClick
+              onClick={() => router.push(publishingBatchHref([productId], platform.code))}
+            >
+              <span className="flex w-full items-center justify-between gap-3">
+                <span>{platform.label}</span>
+                {publishMenuStatusHint(status)}
+              </span>
+            </DropdownMenuItem>
+          )
+        })}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+function ProductChannelListings({ listings }: { listings?: ChannelListing[] }) {
+  const rows = listings?.length
+    ? listings
+    : (Object.keys(CHANNEL_SHORT_LABELS) as string[]).map((code) => ({
+        code,
+        name: CHANNEL_SHORT_LABELS[code] ?? code,
+        status: "none" as const,
+      }))
+  return (
+    <div className="flex max-w-44 flex-wrap gap-1.5">
+      {rows.map((channel) => {
+        const status = (channel.status ?? "none") as ChannelListingStatus
+        const short = CHANNEL_SHORT_LABELS[channel.code] ?? channel.name
+        return (
+          <span
+            key={channel.code}
+            title={`${channel.name}：${channelStatusTitle[status]}`}
+            className={cn(
+              "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] font-medium leading-none",
+              channelStatusClass[status],
+            )}
+          >
+            {short}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
 export function ProductThumbnail({ id, hasImage, className }: { id: number; hasImage: boolean; className?: string }) {
   const [url, setUrl] = useState("")
   useEffect(() => {
@@ -95,6 +222,7 @@ export function ProductThumbnail({ id, hasImage, className }: { id: number; hasI
 
 export function ProductWorkspace({ pathname }: { pathname: string }) {
   const permissions = usePermissions()
+  const router = useRouter()
   const searchParams = useSearchParams()
   const brandFilterId = searchParams.get("brand_id")
   const categoryFilterId = searchParams.get("category_id")
@@ -106,6 +234,7 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [actingProductId, setActingProductId] = useState<number | null>(null)
+  const [batchSelectedIds, setBatchSelectedIds] = useState<number[]>([])
   const [filterLabel, setFilterLabel] = useState("")
   const listPage = productListPages[pathname]
   const isCatalog = Boolean(listPage)
@@ -114,6 +243,14 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
   const canGoPublish = permissions.includes("menu.publishing") || permissions.includes("publishing.publish")
   const canShelfDown = permissions.includes("publishing.unpublish")
   const showActions = isCatalog && (canEdit || canGoPublish || canShelfDown)
+  const showBatchPublish = isCatalog && canGoPublish && listStatus !== "archived"
+
+  const batchSelectableOnPage = useMemo(
+    () => (products?.items ?? []).filter(canBatchPublishProduct),
+    [products?.items],
+  )
+  const allBatchPageSelected =
+    batchSelectableOnPage.length > 0 && batchSelectableOnPage.every((item) => batchSelectedIds.includes(item.id))
   const title = listPage?.title ?? "全部商品"
   const subtitle = listPage?.description ?? "查看已同步的商品资料与状态。"
 
@@ -183,7 +320,7 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
     try {
       const result = await api<ShelfResult>(path, { method: "POST" })
       if (result.code !== 0 || !result.data) {
-        toast.error(result.message || (action === "up" ? "上架失败" : "下架失败"))
+        toast.error(result.message || (action === "up" ? "挂售失败" : "下架失败"))
         return
       }
       setProducts((current) => {
@@ -203,7 +340,7 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
           .filter((row) => rowMatchesListView(row, listStatus))
         return { ...current, items: nextItems }
       })
-      toast.success(action === "up" ? "商品已上架" : "商品已下架")
+      toast.success(action === "up" ? "商品已挂售" : "商品已下架")
     } catch {
       toast.error("操作失败，请检查网络连接")
     } finally {
@@ -227,23 +364,104 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
       <div className="flex flex-wrap items-center gap-2 border-b p-4">
         <div className="relative min-w-48 flex-1 sm:max-w-xs">
           <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-          <input aria-label={`搜索${title}`} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); setLoading(true) }} placeholder="搜索商品名称、编号或 SKU..." className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+          <input aria-label={`搜索${title}`} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); setLoading(true) }} placeholder="搜索商品名称、编号或 SKU..." className={cn(toolbarFieldClass, "w-full pr-3 pl-9")} />
         </div>
         {filterLabel ? (
-          <Link href="/products" className="inline-flex h-9 items-center gap-1 rounded-md border bg-muted/30 px-3 text-sm text-foreground hover:bg-muted/50">
+          <Link href="/products" className="inline-flex h-9 items-center gap-1 rounded-lg border border-input bg-muted/30 px-3 text-sm text-foreground hover:bg-muted/50">
             {filterLabel}
             <X className="size-3.5 text-muted-foreground" aria-hidden />
             <span className="sr-only">清除筛选</span>
           </Link>
         ) : null}
-        {isCatalog && <select aria-label="商品来源" value={origin} onChange={(event) => { setOrigin(event.target.value); setPage(1); setLoading(true) }} className="h-9 rounded-md border bg-background px-3 text-sm"><option value="all">全部来源</option><option value="owned">自有采购</option><option value="share">只二</option><option value="plums">红布林</option><option value="zgyp">中古优品</option><option value="huimai">会麦</option><option value="eco">ECO</option></select>}
-        {listStatus === "all" ? <select aria-label="商品状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); setLoading(true) }} className="h-9 rounded-md border bg-background px-3 text-sm"><option value="all">全部状态</option><option value="available">可售</option><option value="sold">已售</option></select> : null}
+        {isCatalog ? (
+          <FilterSelect
+            label="商品来源"
+            value={origin}
+            onValueChange={(value) => { setOrigin(value); setPage(1); setLoading(true) }}
+            options={[
+              { value: "all", label: "全部来源" },
+              { value: "owned", label: "自有采购" },
+              { value: "share", label: "只二" },
+              { value: "plums", label: "红布林" },
+              { value: "zgyp", label: "中古优品" },
+              { value: "huimai", label: "会麦" },
+              { value: "eco", label: "ECO" },
+            ]}
+          />
+        ) : null}
+        {listStatus === "all" ? (
+          <FilterSelect
+            label="商品状态"
+            value={status}
+            onValueChange={(value) => { setStatus(value); setPage(1); setLoading(true) }}
+            options={[
+              { value: "all", label: "全部状态", dot: "neutral" },
+              { value: "available", label: "可售", dot: "success" },
+              { value: "sold", label: "已售", dot: "muted" },
+            ]}
+          />
+        ) : null}
       </div>
+      {showBatchPublish && batchSelectedIds.length ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/30 bg-primary/5 px-4 py-3 text-sm">
+          <span>
+            已选 <span className="font-semibold">{batchSelectedIds.length}</span> 件商品
+            <button
+              type="button"
+              className="ml-2 text-muted-foreground underline underline-offset-2"
+              onClick={() => setBatchSelectedIds([])}
+            >
+              清空
+            </button>
+          </span>
+          <DropdownMenu>
+            <DropdownMenuTrigger render={<Button type="button" size="sm" className="gap-1 pr-2" />}>
+              批量挂售
+              <ChevronDown className="size-3.5 opacity-60" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuLabel>选择挂售平台</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              {PUBLISH_PLATFORM_OPTIONS.map((platform) => (
+                <DropdownMenuItem
+                  key={platform.code}
+                  closeOnClick
+                  onClick={() => router.push(publishingBatchHref(batchSelectedIds, platform.code))}
+                >
+                  {platform.label}
+                </DropdownMenuItem>
+              ))}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem closeOnClick onClick={() => router.push(publishingBatchHref(batchSelectedIds))}>
+                进入挂售页再选平台
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      ) : null}
       {error ? <p className="p-8 text-center text-sm text-destructive">{error}</p> : loading ? <p className="p-12 text-center text-sm text-muted-foreground">正在加载...</p> : isCatalog ? <>
         <div className="w-full min-w-0 max-w-full overflow-x-auto overscroll-x-contain [scrollbar-width:none] hover:[scrollbar-width:thin] [&::-webkit-scrollbar]:h-0 hover:[&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border">
           <table className="w-max min-w-full whitespace-nowrap text-left text-sm">
             <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
               <tr>
+                {showBatchPublish ? (
+                  <th className="px-3 py-3 font-medium">
+                    <input
+                      type="checkbox"
+                      aria-label="本页全选可批量挂售商品"
+                      checked={allBatchPageSelected}
+                      onChange={() => {
+                        if (allBatchPageSelected) {
+                          const pageIds = new Set(batchSelectableOnPage.map((item) => item.id))
+                          setBatchSelectedIds((current) => current.filter((id) => !pageIds.has(id)))
+                          return
+                        }
+                        setBatchSelectedIds((current) => [...new Set([...current, ...batchSelectableOnPage.map((item) => item.id)])])
+                      }}
+                      className="size-4 accent-foreground"
+                    />
+                  </th>
+                ) : null}
                 <th className="px-5 py-3 font-medium">商品</th>
                 <th className="px-5 py-3 font-medium">SKU</th>
                 <th className="px-5 py-3 font-medium">商品分类</th>
@@ -254,7 +472,9 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
                 <th className="px-5 py-3 font-medium">系列</th>
                 <th className="px-5 py-3 font-medium">规格</th>
                 <th className="px-5 py-3 font-medium">来源</th>
+                <th className="px-5 py-3 font-medium">渠道挂售</th>
                 <th className="px-5 py-3 font-medium">状态</th>
+                <th className="px-5 py-3 font-medium">库存</th>
                 <th className="px-5 py-3 font-medium">价格</th>
                 <th className="px-5 py-3 font-medium">录入时间</th>
                 {showActions ? <th className="sticky right-0 bg-muted/35 px-5 py-3 font-medium">操作</th> : null}
@@ -263,6 +483,23 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
             <tbody className="divide-y">
               {products?.items.map((item) => (
                 <tr key={item.id}>
+                  {showBatchPublish ? (
+                    <td className="px-3 py-3">
+                      {canBatchPublishProduct(item) ? (
+                        <input
+                          type="checkbox"
+                          checked={batchSelectedIds.includes(item.id)}
+                          onChange={(event) =>
+                            setBatchSelectedIds((current) =>
+                              event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id),
+                            )
+                          }
+                          aria-label={`选择 ${item.title}`}
+                          className="size-4 accent-foreground"
+                        />
+                      ) : null}
+                    </td>
+                  ) : null}
                   <td className="px-5 py-3">
                     <Link href={`/products/${item.id}`} aria-label={`查看${item.title}详情`} className="flex items-center gap-4 rounded-sm hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
                       <ProductThumbnail id={item.id} hasImage={item.has_image} />
@@ -281,13 +518,22 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
                   <td className="px-5 py-3">{textCell(item.series)}</td>
                   <td className="px-5 py-3">{textCell(item.specification)}</td>
                   <td className="px-5 py-3"><span className="whitespace-nowrap rounded-md border bg-muted/30 px-2 py-1 text-xs">{sourceLabel[item.origin] ?? "其他"}</span></td>
+                  <td className="px-5 py-3">
+                    <ProductChannelListings listings={item.channel_listings} />
+                  </td>
                   <td className="px-5 py-3"><span className="rounded-full border px-2 py-1 text-xs">{productStatusText(item)}</span></td>
+                  <td className="px-5 py-3">
+                    <span className="tabular-nums">{item.available ?? 0}</span>
+                    {(item.reserved ?? 0) > 0 ? <span className="mt-1 block text-xs text-muted-foreground">锁定 {item.reserved}</span> : null}
+                  </td>
                   <td className="px-5 py-3 tabular-nums">{productPrice(item)}</td>
                   <td className="px-5 py-3 text-muted-foreground">{item.created_at?.slice(0, 10) || "—"}</td>
                   {showActions ? (
                     <td className="sticky right-0 bg-card px-5 py-3">
                       <div className="flex flex-nowrap gap-2">
-                        {canGoPublish && item.lifecycle_status !== "sold" ? <Link href={`/publishing?product_id=${item.id}`} className={cn(buttonVariants({ variant: "outline", size: "sm" }))}>上架</Link> : null}
+                        {canGoPublish && item.lifecycle_status !== "sold" ? (
+                          <ProductPublishMenu productId={item.id} listings={item.channel_listings} />
+                        ) : null}
                         {canShelfDown ? <Button type="button" size="sm" variant="outline" disabled={!item.can_shelf_down || actingProductId === item.id} onClick={() => handleShelfAction(item, "down")}>下架</Button> : null}
                         {canEdit ? <Button size="sm" variant="ghost" render={<Link href={`/products/${item.id}`} />}>编辑</Button> : null}
                       </div>

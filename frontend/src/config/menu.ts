@@ -13,7 +13,7 @@ export const menuSections: MenuSection[] = [
     ],
   },
   {
-    title: "商品与录入", icon: Boxes,
+    title: "商品管理", icon: Boxes,
     contextPaths: ["/products/new", "/ai/recognition", "/ai/records", "/import"],
     entries: [
       { title: "商品库", href: "/products", matches: ["/products/selling", "/products/offline"] },
@@ -21,21 +21,21 @@ export const menuSections: MenuSection[] = [
       { title: "供应商", href: "/products/suppliers" },
       { title: "商品分类", href: "/products/categories" },
       { title: "品牌", href: "/products/brands" },
+      { title: "库存", href: "/inventory", matches: ["/inventory/adjust", "/inventory/logs", "/inventory/stocktake", "/inventory/alerts"] },
     ],
   },
   {
     title: "渠道与刊登", icon: Store,
     entries: [
       { title: "店铺账号", href: "/platforms", matches: ["/platforms/wechat", "/platforms/fen95", "/platforms/ebay", "/platforms/hongbulin", "/platforms/mappings", "/platforms/auth"] },
-      { title: "多平台上架", href: "/publishing", matches: ["/publishing/batch", "/publishing/unpublish", "/publishing/store"] },
-      { title: "发布记录", href: "/publishing/records" },
+      { title: "多平台挂售", href: "/publishing", matches: ["/publishing/batch", "/publishing/unpublish", "/publishing/store"] },
+      { title: "挂售记录", href: "/publishing/records" },
     ],
   },
   {
-    title: "订单履约", icon: ClipboardList,
+    title: "订单管理", icon: ClipboardList,
     entries: [
       { title: "订单", href: "/orders", matches: ["/orders/unpaid", "/orders/pending-shipment", "/orders/shipped", "/orders/completed", "/orders/cancelled", "/orders/aftersales"] },
-      { title: "库存", href: "/inventory", matches: ["/inventory/adjust", "/inventory/logs", "/inventory/stocktake", "/inventory/alerts"] },
     ],
   },
   {

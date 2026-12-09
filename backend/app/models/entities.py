@@ -138,6 +138,10 @@ class ProductBrand(TimestampMixin, db.Model):
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     normalized_name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="enabled")
+    logo_object_key: Mapped[str | None] = mapped_column(String(512))
+    logo_mime_type: Mapped[str | None] = mapped_column(String(64))
+    logo_sha256: Mapped[str | None] = mapped_column(String(64))
+    logo_size_bytes: Mapped[int | None] = mapped_column(Integer)
 
 
 class Product(TimestampMixin, db.Model):

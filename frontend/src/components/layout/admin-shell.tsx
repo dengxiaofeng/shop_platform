@@ -163,7 +163,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
                 <>
                   <BreadcrumbSeparator />
                   <BreadcrumbItem>
-                    <BreadcrumbPage>{isProductDetail ? "商品与录入 / 商品详情" : `${menuSection?.title ?? current?.group} / ${["/products/new", "/ai/recognition", "/import"].includes(pathname) ? "新增商品" : current?.item.title}`}</BreadcrumbPage>
+                    <BreadcrumbPage>{isProductDetail ? "商品管理 / 商品详情" : `${menuSection?.title ?? current?.group} / ${["/products/new", "/ai/recognition", "/import"].includes(pathname) ? "新增商品" : current?.item.title}`}</BreadcrumbPage>
                   </BreadcrumbItem>
                 </>
               ) : null}

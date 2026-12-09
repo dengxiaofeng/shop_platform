@@ -29,6 +29,10 @@ def register_commands(app) -> None:
     app.cli.add_command(fen95_check)
     app.cli.add_command(fen95_sync_orders)
     app.cli.add_command(fen95_bind_shop)
+    app.cli.add_command(ebay_check)
+    app.cli.add_command(ebay_bind_shop)
+    app.cli.add_command(ebay_oauth_url)
+    app.cli.add_command(ebay_oauth_exchange)
 
 
 @click.command("seed-admin")
@@ -443,3 +447,136 @@ def fen95_bind_shop(
             raise click.ClickException("校验失败")
     else:
         db.session.commit()
+
+
+@click.command("ebay-check")
+@click.option("--account-id", default=0, type=int, help="店铺 ID，默认第一个已启用的 eBay 店铺")
+@with_appcontext
+def ebay_check(account_id):
+    """校验 eBay 应用凭据（Sandbox/Production OAuth client_credentials）。"""
+    from app.adapters import get_adapter
+    from app.services.order_sync import get_ebay_account
+
+    account = get_ebay_account(account_id or None)
+    result = get_adapter("ebay").authorize(account)
+    if not result.get("success"):
+        raise click.ClickException(str(result.get("message")))
+    source = f"店铺 #{account.id} {account.shop_name}" if account else "config.yml 全局配置"
+    click.echo(f"eBay 凭据有效（来源：{source}）")
+
+
+@click.command("ebay-bind-shop")
+@click.option("--app-id", default="", envvar="EBAY_APP_ID")
+@click.option("--dev-id", default="", envvar="EBAY_DEV_ID")
+@click.option("--cert-id", default="", envvar="EBAY_CERT_ID")
+@click.option("--shop-name", default="eBay 沙箱店铺")
+@click.option("--external-shop-id", default="sandbox-main")
+@click.option("--environment", default="sandbox", type=click.Choice(["sandbox", "production"]))
+@click.option("--ru-name", default="", envvar="EBAY_RU_NAME")
+@click.option("--verify/--no-verify", default=True)
+@with_appcontext
+def ebay_bind_shop(app_id, dev_id, cert_id, shop_name, external_shop_id, environment, ru_name, verify):
+    """绑定 eBay Developer 凭据到 ebay 平台店铺（加密存储）。"""
+    from app.adapters import get_adapter
+    from app.common.credentials import encrypt_credentials, mask_secret
+
+    app_id = (app_id or "").strip()
+    dev_id = (dev_id or "").strip()
+    cert_id = (cert_id or "").strip()
+    if not app_id or not cert_id:
+        raise click.ClickException("需提供 app_id 与 cert_id（可用环境变量 EBAY_APP_ID / EBAY_CERT_ID）")
+
+    platform = db.session.scalar(select(Platform).where(Platform.code == "ebay"))
+    if platform is None:
+        raise click.ClickException("未找到 ebay 平台")
+
+    external_shop_id = (external_shop_id or "sandbox-main").strip()
+    account = db.session.scalar(
+        select(PlatformAccount).where(
+            PlatformAccount.platform_id == platform.id,
+            PlatformAccount.external_shop_id == external_shop_id,
+        )
+    )
+    created = account is None
+    if created:
+        account = PlatformAccount(
+            platform_id=platform.id,
+            external_shop_id=external_shop_id,
+            shop_name=shop_name,
+            status="enabled",
+            currency="USD",
+            market="US",
+            health_status="unknown",
+        )
+        db.session.add(account)
+    account.shop_name = shop_name
+    account.status = "enabled"
+    config = dict(account.config or {})
+    config["environment"] = environment
+    if dev_id:
+        config["dev_id"] = dev_id
+    if ru_name.strip():
+        config["ru_name"] = ru_name.strip()
+    account.config = config
+    account.credentials_ciphertext = encrypt_credentials(
+        {"app_id": app_id, "cert_id": cert_id, "dev_id": dev_id}
+    )
+    account.credentials_hint = mask_secret(app_id)
+    db.session.flush()
+    click.echo(f"{'已创建' if created else '已更新'} eBay 店铺 #{account.id}「{account.shop_name}」({environment})")
+    if verify:
+        result = get_adapter("ebay").authorize(account)
+        account.health_status = "healthy" if result.get("success") else "down"
+        click.echo(f"连通性：{result.get('message')}")
+        db.session.commit()
+        if not result.get("success"):
+            raise click.ClickException("校验失败")
+    else:
+        db.session.commit()
+
+
+@click.command("ebay-oauth-url")
+@click.option("--account-id", default=0, type=int)
+@with_appcontext
+def ebay_oauth_url(account_id):
+    """输出卖家 OAuth 登录链接（需已配置 ru_name）。"""
+    import secrets
+
+    from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+    from app.services.order_sync import get_ebay_account
+
+    account = get_ebay_account(account_id or None)
+    if account is None:
+        raise click.ClickException("未找到 eBay 店铺")
+    try:
+        client = EbayOpenClient.from_account(account)
+        state = secrets.token_urlsafe(24)
+        config = dict(account.config or {})
+        config["oauth_state"] = state
+        account.config = config
+        db.session.commit()
+        url = client.build_user_authorize_url(state=state)
+    except EbayOpenError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(url)
+    click.echo(f"state={state}")
+
+
+@click.command("ebay-oauth-exchange")
+@click.option("--code", required=True)
+@click.option("--state", default="")
+@click.option("--account-id", default=0, type=int)
+@with_appcontext
+def ebay_oauth_exchange(code, state, account_id):
+    """用授权码换取卖家 refresh_token。"""
+    from app.services.ebay_oauth import EbayOAuthError, complete_ebay_user_oauth
+
+    try:
+        data = complete_ebay_user_oauth(
+            code=code,
+            state=state,
+            account_id=account_id or None,
+        )
+    except EbayOAuthError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"卖家授权完成，account #{data['account_id']}，expires_in={data['expires_in']}")

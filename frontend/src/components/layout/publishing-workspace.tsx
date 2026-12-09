@@ -2,16 +2,39 @@
 
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
-import { useEffect, useMemo, useState } from "react"
-import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Search, Store } from "lucide-react"
+import { useCallback, useEffect, useMemo, useState } from "react"
+import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, Languages, Search, Store } from "lucide-react"
 import { api } from "@/lib/api"
+import { parsePublishProductIds } from "@/lib/publishing-nav"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { cn } from "@/lib/utils"
 
 type Account = { id: number; name: string; status: string; health: string; currency: string; market: string | null }
 type Platform = { id: number; code: string; name: string; enabled: boolean; mode: string; automation_enabled: boolean; accounts: Account[] }
 type Overview = { platforms: Platform[]; summary: { available_owned: number; image_ready_owned: number; connected_accounts: number; draft_listings: number; active_listings: number } }
-type Product = { id: number; sku_id: number | null; title: string; product_no: string; brand: string | null; has_image: boolean; cost_price: string | null; sale_price: string | null; lifecycle_status: string }
-type Products = { items: Product[]; total: number }
+type Product = {
+  id: number
+  sku_id: number | null
+  title: string
+  product_no: string
+  brand: string | null
+  category?: string | null
+  series?: string | null
+  color?: string | null
+  material?: string | null
+  specification?: string | null
+  condition?: string | null
+  sku_code?: string | null
+  has_image: boolean
+  cost_price: string | null
+  sale_price: string | null
+  lifecycle_status: string
+  description?: string | null
+}
+type Products = { items: Product[]; total: number; page: number; page_size: number }
 type Listing = { id: number; product_id: number; product_title: string; product_no: string; platform: string; shop: string; desired_status: string; remote_status: string; price: string; currency: string; external_listing_id: string | null; updated_at: string | null }
 type Listings = { items: Listing[]; total: number }
 type ProductDetail = {
@@ -19,118 +42,516 @@ type ProductDetail = {
   title: string
   product_no: string
   brand: string | null
+  category?: string | null
+  series?: string | null
+  color?: string | null
+  material?: string | null
+  specification?: string | null
+  condition?: string | null
+  description?: string | null
   lifecycle_status: string
   images?: { id: number }[]
-  skus?: { id: number; sale_price: string; cost_price: string }[]
-  attributes?: { fen95_publish?: Record<string, unknown> }
+  skus?: { id: number; sale_price: string; cost_price: string; code?: string }[]
 }
 
-const statusLabels: Record<string, string> = { draft: "草稿", publishing: "发布中", active: "已上架", sold: "已售", inactive: "已下架", failed: "失败", unknown: "待核对" }
+type ListingDraft = {
+  price: string
+  titleZh: string
+  titleEn: string
+  descriptionEn: string
+}
+
+const CJK_PATTERN = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/
+
+const statusLabels: Record<string, string> = {
+  draft: "草稿",
+  publishing: "挂售中",
+  active: "已挂售",
+  sold: "已售",
+  inactive: "已下架",
+  failed: "失败",
+  unknown: "待核对",
+  pending: "待同步",
+}
+
+const PLATFORM_HINT: Record<string, string> = {
+  wechat_mp: "中文标题与 CNY 售价，同步至小程序店铺。",
+  fen95: "使用商品内 fen95_publish 配置；需 https 图与类目。",
+  ebay: "须填写英文标题与描述，售价通常为 USD。",
+  hongbulin: "中文标题与 CNY 售价，挂售稿保存后待平台同步。",
+}
+
+const SELL_PLATFORM_CODES = ["wechat_mp", "fen95", "ebay", "hongbulin"] as const
+
+function draftKey(productId: number, accountId: number) {
+  return `${productId}:${accountId}`
+}
+
+function hasCjk(text: string) {
+  return CJK_PATTERN.test(text)
+}
+
+function isEbayPlatform(code: string | undefined) {
+  return code === "ebay"
+}
+
+function defaultProductPrice(product: Product) {
+  for (const raw of [product.sale_price, product.cost_price]) {
+    const text = raw?.trim()
+    if (!text) continue
+    const amount = Number(text)
+    if (Number.isFinite(amount) && amount > 0) return text
+  }
+  return ""
+}
+
+function formatProductReferencePrice(product: Product) {
+  const price = defaultProductPrice(product)
+  if (!price) return null
+  const amount = Number(price)
+  if (!Number.isFinite(amount)) return null
+  return `CNY ${amount.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`
+}
+
+function productFromDetail(detail: ProductDetail): Product {
+  const sku = detail.skus?.[0]
+  return {
+    id: detail.id,
+    sku_id: sku?.id ?? null,
+    title: detail.title,
+    product_no: detail.product_no,
+    brand: detail.brand,
+    category: detail.category ?? null,
+    series: detail.series ?? null,
+    color: detail.color ?? null,
+    material: detail.material ?? null,
+    specification: detail.specification ?? null,
+    condition: detail.condition ?? null,
+    sku_code: sku?.code ?? null,
+    description: detail.description ?? null,
+    has_image: Boolean(detail.images?.length),
+    cost_price: sku?.cost_price ?? null,
+    sale_price: sku?.sale_price ?? null,
+    lifecycle_status: detail.lifecycle_status,
+  }
+}
+
+function productAttributeEntries(product: Product) {
+  return [
+    { label: "分类", value: product.category },
+    { label: "品牌", value: product.brand },
+    { label: "系列", value: product.series },
+    { label: "颜色", value: product.color },
+    { label: "材质", value: product.material },
+    { label: "规格", value: product.specification },
+    { label: "成色", value: product.condition },
+    { label: "SKU", value: product.sku_code },
+  ].filter((row): row is { label: string; value: string } => Boolean(row.value?.trim()))
+}
+
+function ProductAttributeChips({ product, className }: { product: Product; className?: string }) {
+  const entries = productAttributeEntries(product)
+  if (!entries.length) return null
+  return (
+    <div className={cn("flex flex-wrap gap-1.5", className)}>
+      {entries.map((entry) => (
+        <span
+          key={entry.label}
+          className="inline-flex max-w-full items-baseline gap-1 rounded-md border border-border/70 bg-muted/25 px-1.5 py-0.5 text-[11px] leading-snug"
+        >
+          <span className="shrink-0 text-muted-foreground">{entry.label}</span>
+          <span className="wrap-break-word text-foreground">{entry.value}</span>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+const PRODUCT_PAGE_SIZE = 20
 
 function Step({ number, title, hint, children }: { number: number; title: string; hint: string; children: React.ReactNode }) {
-  return <section className="overflow-hidden rounded-xl border bg-card"><div className="flex items-center gap-3 border-b px-5 py-4"><span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-foreground text-xs font-semibold text-background">{number}</span><div><h2 className="text-sm font-semibold">{title}</h2><p className="mt-0.5 text-xs text-muted-foreground">{hint}</p></div></div><div className="p-5">{children}</div></section>
+  return (
+    <section className="rounded-xl border bg-card shadow-xs">
+      <div className="flex items-center gap-3 border-b bg-muted/20 px-5 py-4">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-foreground text-sm font-semibold text-background">{number}</span>
+        <div>
+          <h2 className="text-sm font-semibold">{title}</h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">{hint}</p>
+        </div>
+      </div>
+      <div className="p-5">{children}</div>
+    </section>
+  )
+}
+
+function PlatformLangBadge({ code }: { code: string }) {
+  if (isEbayPlatform(code)) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-md border border-sky-200/80 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-900 dark:border-sky-900/50 dark:bg-sky-950/50 dark:text-sky-100">
+        <Globe className="size-3" />
+        English
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+      <Languages className="size-3" />
+      中文
+    </span>
+  )
 }
 
 export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const searchParams = useSearchParams()
   const presetProductId = Number(searchParams.get("product_id") || "") || null
+  const presetProductIds = useMemo(
+    () => parsePublishProductIds(searchParams, presetProductId),
+    [searchParams, presetProductId],
+  )
+  const presetPlatform = (searchParams.get("platform") || searchParams.get("platform_code") || "").trim()
   const isRecords = pathname === "/publishing/records"
   const [overview, setOverview] = useState<Overview | null>(null)
   const [products, setProducts] = useState<Products | null>(null)
-  const [pinnedProduct, setPinnedProduct] = useState<Product | null>(null)
   const [listings, setListings] = useState<Listings | null>(null)
   const [query, setQuery] = useState("")
-  const [selectedProducts, setSelectedProducts] = useState<number[]>([])
+  const [debouncedQuery, setDebouncedQuery] = useState("")
+  const [productPage, setProductPage] = useState(1)
+  const [selectedPlatformCodes, setSelectedPlatformCodes] = useState<string[]>(() =>
+    presetPlatform ? [presetPlatform] : [],
+  )
+  const [selectedProductMap, setSelectedProductMap] = useState<Record<number, Product>>({})
   const [selectedAccounts, setSelectedAccounts] = useState<number[]>([])
-  const [prices, setPrices] = useState<Record<string, string>>({})
+  const [drafts, setDrafts] = useState<Record<string, ListingDraft>>({})
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState("")
 
   useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), query.trim() ? 300 : 0)
+    return () => window.clearTimeout(timer)
+  }, [query])
+
+  useEffect(() => {
+    setProductPage(1)
+  }, [debouncedQuery])
+
+  const presetIdsKey = presetProductIds.join(",")
+
+  useEffect(() => {
     let cancelled = false
     const requests = isRecords
       ? [api<Listings>("/platform-products")]
-      : [api<Overview>("/publishing/overview"), api<Products>(`/products?status=available&origin=owned&q=${encodeURIComponent(query)}`)]
-    Promise.all(requests).then((results) => {
-      if (cancelled) return
-      const failure = results.find((result) => result.code !== 0)
-      if (failure) { setError(failure.message); return }
-      if (isRecords) setListings(results[0].data as Listings)
-      else { setOverview(results[0].data as Overview); setProducts(results[1].data as Products) }
-      setError("")
-    }).catch(() => { if (!cancelled) setError("无法加载刊登数据，请检查服务连接。") })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
-  }, [isRecords, query])
+      : [
+          api<Overview>("/publishing/overview"),
+          api<Products>(
+            `/products?status=available&origin=owned&page=${productPage}&q=${encodeURIComponent(debouncedQuery)}`,
+          ),
+        ]
+    Promise.all(requests)
+      .then((results) => {
+        if (cancelled) return
+        const failure = results.find((result) => result.code !== 0)
+        if (failure) {
+          setError(failure.message)
+          return
+        }
+        if (isRecords) setListings(results[0].data as Listings)
+        else {
+          setOverview(results[0].data as Overview)
+          setProducts(results[1].data as Products)
+        }
+        setError("")
+      })
+      .catch(() => {
+        if (!cancelled) setError("无法加载挂售数据，请检查服务连接。")
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isRecords, debouncedQuery, productPage])
 
   useEffect(() => {
-    if (isRecords || !presetProductId) return
+    if (isRecords || !presetProductIds.length) return
     let cancelled = false
-    api<ProductDetail>(`/products/${presetProductId}`)
-      .then((result) => {
-        if (cancelled || result.code !== 0 || !result.data) return
-        const detail = result.data
-        const sku = detail.skus?.[0]
-        const row: Product = {
-          id: detail.id,
-          sku_id: sku?.id ?? null,
-          title: detail.title,
-          product_no: detail.product_no,
-          brand: detail.brand,
-          has_image: Boolean(detail.images?.length),
-          cost_price: sku?.cost_price ?? null,
-          sale_price: sku?.sale_price ?? null,
-          lifecycle_status: detail.lifecycle_status,
+    Promise.all(presetProductIds.map((id) => api<ProductDetail>(`/products/${id}`)))
+      .then((results) => {
+        if (cancelled) return
+        const preset: Record<number, Product> = {}
+        for (const result of results) {
+          if (result.code !== 0 || !result.data) continue
+          const row = productFromDetail(result.data)
+          preset[row.id] = row
         }
-        setPinnedProduct(row)
-        setSelectedProducts([presetProductId])
+        if (!Object.keys(preset).length) return
+        setSelectedProductMap((current) => ({ ...current, ...preset }))
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [isRecords, presetProductId])
+  }, [isRecords, presetIdsKey])
+
+  useEffect(() => {
+    if (presetPlatform) {
+      setSelectedPlatformCodes((current) => (current.includes(presetPlatform) ? current : [...current, presetPlatform]))
+    }
+  }, [presetPlatform])
+
+  const activePlatforms = useMemo(() => {
+    if (!overview) return []
+    return overview.platforms.filter((platform) => SELL_PLATFORM_CODES.includes(platform.code as (typeof SELL_PLATFORM_CODES)[number]))
+  }, [overview])
+
+  useEffect(() => {
+    if (!overview) return
+    const rows = overview.platforms.filter((platform) => selectedPlatformCodes.includes(platform.code))
+    const allowed = new Set(rows.flatMap((platform) => platform.accounts.map((account) => account.id)))
+    const enabledIds = rows.flatMap((platform) =>
+      platform.accounts.filter((account) => account.status === "enabled").map((account) => account.id),
+    )
+    setSelectedAccounts((current) => {
+      const pruned = current.filter((id) => allowed.has(id))
+      const next = [...new Set([...pruned, ...enabledIds])]
+      if (next.length === current.length && next.every((id) => current.includes(id))) return current
+      return next
+    })
+  }, [overview, selectedPlatformCodes])
+
+  useEffect(() => {
+    const items = products?.items
+    if (!items?.length) return
+    setSelectedProductMap((current) => {
+      let changed = false
+      const next = { ...current }
+      for (const row of items) {
+        if (!(row.id in next)) continue
+        next[row.id] = { ...next[row.id], ...row }
+        changed = true
+      }
+      return changed ? next : current
+    })
+  }, [products?.items])
+
+  const selectedProductIds = useMemo(() => Object.keys(selectedProductMap).map((id) => Number(id)), [selectedProductMap])
+
+  const setProductSelected = useCallback((product: Product, selected: boolean) => {
+    setSelectedProductMap((current) => {
+      if (selected) return { ...current, [product.id]: product }
+      if (!(product.id in current)) return current
+      const next = { ...current }
+      delete next[product.id]
+      return next
+    })
+  }, [])
 
   const productItems = useMemo(() => {
     const items = products?.items ?? []
-    if (!pinnedProduct) return items
-    if (items.some((product) => product.id === pinnedProduct.id)) return items
-    return [pinnedProduct, ...items]
-  }, [pinnedProduct, products?.items])
+    const listed = new Set(items.map((product) => product.id))
+    const pinned = selectedProductIds
+      .map((id) => selectedProductMap[id])
+      .filter((product): product is Product => Boolean(product) && !listed.has(product.id))
+    return [...pinned, ...items]
+  }, [products?.items, selectedProductIds, selectedProductMap])
 
-  const accountMap = useMemo(() => new Map((overview?.platforms || []).flatMap((platform) => platform.accounts.map((account) => [account.id, { account, platform }] as const))), [overview])
-  const chosen = productItems.filter((product) => selectedProducts.includes(product.id))
-  const missingImages = chosen.filter((product) => !product.has_image).length
-  const missingPrices = chosen.flatMap((product) => selectedAccounts.filter((accountId) => Number(prices[`${product.id}:${accountId}`] || 0) <= 0)).length
-  const blockers = [
-    selectedProducts.length === 0 ? "选择至少一件商品" : null,
-    selectedAccounts.length === 0 ? "连接并选择至少一个店铺" : null,
-    missingImages ? `${missingImages} 件商品缺少主图` : null,
-    missingPrices ? `${missingPrices} 个商品与店铺组合尚未设置售价` : null,
-    chosen.some((product) => !product.sku_id) ? "部分商品缺少 SKU，无法上架" : null,
-  ].filter(Boolean)
+  const selectableOnPage = useMemo(() => productItems.filter((product) => (products?.items ?? []).some((row) => row.id === product.id)), [productItems, products?.items])
 
-  const remoteReadyAccounts = useMemo(
+  const allPageSelected =
+    selectableOnPage.length > 0 && selectableOnPage.every((product) => selectedProductIds.includes(product.id))
+
+  const accountMap = useMemo(
     () =>
-      selectedAccounts.filter((accountId) => {
-        const target = accountMap.get(accountId)
-        return target?.platform.code === "fen95" || target?.platform.code === "wechat_mp"
-      }),
-    [accountMap, selectedAccounts],
+      new Map(
+        (overview?.platforms || []).flatMap((platform) =>
+          platform.accounts.map((account) => [account.id, { account, platform }] as const),
+        ),
+      ),
+    [overview],
   )
-  const canSubmitRemote = remoteReadyAccounts.length > 0 && blockers.length === 0
+
+  const chosen = useMemo(
+    () => selectedProductIds.map((id) => selectedProductMap[id]).filter((product): product is Product => Boolean(product)),
+    [selectedProductIds, selectedProductMap],
+  )
+
+  useEffect(() => {
+    if (!chosen.length || !selectedAccounts.length) return
+    setDrafts((current) => {
+      let changed = false
+      const next = { ...current }
+      for (const product of chosen) {
+        for (const accountId of selectedAccounts) {
+          const key = draftKey(product.id, accountId)
+          const fallbackPrice = defaultProductPrice(product)
+          const existing = next[key]
+          if (!existing) {
+            next[key] = {
+              price: fallbackPrice,
+              titleZh: product.title,
+              titleEn: "",
+              descriptionEn: "",
+            }
+            changed = true
+            continue
+          }
+          if ((!existing.price || Number(existing.price) <= 0) && fallbackPrice) {
+            next[key] = { ...existing, price: fallbackPrice }
+            changed = true
+          }
+        }
+      }
+      return changed ? next : current
+    })
+  }, [accountMap, chosen, selectedAccounts])
+
+  const listingIssues = useMemo(() => {
+    const issues: string[] = []
+    for (const product of chosen) {
+      if (!product.sku_id) {
+        issues.push(`「${product.title}」缺少 SKU`)
+        continue
+      }
+      if (!product.has_image) {
+        issues.push(`「${product.title}」缺少主图`)
+      }
+      for (const accountId of selectedAccounts) {
+        const target = accountMap.get(accountId)
+        if (!target) continue
+        const key = draftKey(product.id, accountId)
+        const draft = drafts[key]
+        const label = `${target.platform.name} · ${target.account.name}`
+        if (!draft?.price || Number(draft.price) <= 0) {
+          issues.push(`${label}：请填写售价`)
+          continue
+        }
+        if (isEbayPlatform(target.platform.code)) {
+          const title = draft.titleEn?.trim() || ""
+          const desc = draft.descriptionEn?.trim() || ""
+          if (title.length < 5) issues.push(`${label}：英文标题至少 5 个字符`)
+          else if (hasCjk(title)) issues.push(`${label}：英文标题不能含中文`)
+          if (desc.length < 20) issues.push(`${label}：英文描述至少 20 个字符`)
+          else if (hasCjk(desc)) issues.push(`${label}：英文描述不能含中文`)
+        } else if (!draft.titleZh?.trim()) {
+          issues.push(`${label}：请填写中文挂售标题`)
+        }
+      }
+    }
+    return [...new Set(issues)]
+  }, [accountMap, chosen, drafts, selectedAccounts])
+
+  const blockers = [
+    selectedPlatformCodes.length === 0 ? "选择至少一个挂售平台" : null,
+    selectedProductIds.length === 0 ? "选择至少一件商品" : null,
+    selectedAccounts.length === 0 ? "所选平台需至少有一个已启用店铺" : null,
+    ...listingIssues,
+  ].filter(Boolean) as string[]
+
+  const planCount = selectedProductIds.length * selectedAccounts.length
+  const productTotal = products?.total ?? 0
+  const productPageCount = Math.max(1, Math.ceil(productTotal / PRODUCT_PAGE_SIZE))
+
+  function togglePlatform(code: string) {
+    setSelectedPlatformCodes((current) => {
+      if (current.includes(code)) return current.filter((item) => item !== code)
+      return [...current, code]
+    })
+  }
+
+  function toggleAccount(accountId: number, checked: boolean) {
+    setSelectedAccounts((current) => (checked ? [...current, accountId] : current.filter((id) => id !== accountId)))
+  }
+  const canSubmit = planCount > 0 && blockers.length === 0
+
+  function updateDraft(productId: number, accountId: number, patch: Partial<ListingDraft>) {
+    const key = draftKey(productId, accountId)
+    setDrafts((current) => ({
+      ...current,
+      [key]: { ...(current[key] || { price: "", titleZh: "", titleEn: "", descriptionEn: "" }), ...patch },
+    }))
+  }
+
+  function toggleAllOnPage() {
+    if (!selectableOnPage.length) return
+    if (allPageSelected) {
+      setSelectedProductMap((current) => {
+        const next = { ...current }
+        for (const product of selectableOnPage) delete next[product.id]
+        return next
+      })
+      return
+    }
+    setSelectedProductMap((current) => {
+      const next = { ...current }
+      for (const product of selectableOnPage) next[product.id] = product
+      return next
+    })
+  }
+
+  function clearSelectedProducts() {
+    setSelectedProductMap({})
+    setDrafts({})
+  }
+
+  function applyBulkListPrices() {
+    if (!chosen.length || !selectedAccounts.length) return
+    setDrafts((current) => {
+      const next = { ...current }
+      for (const product of chosen) {
+        const listPrice = defaultProductPrice(product)
+        for (const accountId of selectedAccounts) {
+          const key = draftKey(product.id, accountId)
+          const row = next[key] || { price: "", titleZh: product.title, titleEn: "", descriptionEn: "" }
+          next[key] = { ...row, price: listPrice || row.price }
+        }
+      }
+      return next
+    })
+  }
+
+  function applyBulkZhTitles() {
+    if (!chosen.length || !selectedAccounts.length) return
+    setDrafts((current) => {
+      const next = { ...current }
+      for (const product of chosen) {
+        for (const accountId of selectedAccounts) {
+          const target = accountMap.get(accountId)
+          if (target && isEbayPlatform(target.platform.code)) continue
+          const key = draftKey(product.id, accountId)
+          const row = next[key] || { price: "", titleZh: product.title, titleEn: "", descriptionEn: "" }
+          next[key] = { ...row, titleZh: product.title }
+        }
+      }
+      return next
+    })
+  }
 
   async function submitPublishing() {
-    if (!canSubmitRemote) return
+    if (!canSubmit) return
     setSubmitting(true)
     setError("")
     const items = chosen.flatMap((product) =>
-      remoteReadyAccounts.map((accountId) => ({
-        account_id: accountId,
-        sku_id: product.sku_id,
-        price: prices[`${product.id}:${accountId}`],
-      })),
+      selectedAccounts.map((accountId) => {
+        const target = accountMap.get(accountId)!
+        const draft = drafts[draftKey(product.id, accountId)]!
+        const base = {
+          account_id: accountId,
+          sku_id: product.sku_id,
+          price: draft.price,
+        }
+        if (isEbayPlatform(target.platform.code)) {
+          return {
+            ...base,
+            ebay: {
+              title_en: draft.titleEn.trim(),
+              description_en: draft.descriptionEn.trim(),
+              currency: target.account.currency || "USD",
+            },
+          }
+        }
+        return { ...base, title: draft.titleZh.trim() }
+      }),
     )
     try {
       const result = await api<{ results?: { ok: boolean; error?: string }[] }>("/publishing/tasks", {
@@ -138,34 +559,470 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         body: JSON.stringify({ items }),
       })
       if (result.code !== 0) {
-        setError(result.message || "上架失败")
+        setError(result.message || "挂售提交失败")
         return
       }
-      const failed = (result.data?.results || []).filter((row) => !row.ok)
+      const results = result.data?.results || []
+      const failed = results.filter((row) => !row.ok)
+      const succeeded = results.length - failed.length
       if (failed.length) {
-        setError(`部分上架失败：${failed[0]?.error || "请检查 95 分类目/图片配置"}`)
+        setError(
+          succeeded
+            ? `已成功 ${succeeded} 条，失败 ${failed.length} 条：${failed[0]?.error || "请检查各平台必填项"}`
+            : `挂售失败：${failed[0]?.error || "请检查各平台必填项"}`,
+        )
+        if (succeeded) {
+          setSelectedProductMap({})
+          setDrafts({})
+        }
         return
       }
-      setSelectedProducts([])
-      setSelectedAccounts([])
-      setPrices({})
+      setSelectedProductMap({})
+      setDrafts({})
     } catch {
-      setError("无法提交上架任务")
+      setError("无法提交挂售任务")
     } finally {
       setSubmitting(false)
     }
   }
 
-  return <div className="space-y-5">
-    <div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-medium text-muted-foreground">渠道与刊登</p><h1 className="mt-1 text-2xl font-semibold tracking-tight">{isRecords ? "发布记录" : "多平台上架"}</h1><p className="mt-2 text-sm text-muted-foreground">{isRecords ? "按店铺查看刊登状态和远端结果。" : "从自有商品选择货品，为不同店铺分别配置售价和刊登内容。"}</p></div><Link href={isRecords ? "/publishing" : "/publishing/records"} className="inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm hover:bg-muted">{isRecords ? "返回上架工作台" : "查看发布记录"}<ChevronRight className="size-4" /></Link></div>
-    {error && <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">{error}</div>}
-    {loading ? <p className="rounded-xl border bg-card p-10 text-center text-sm text-muted-foreground">正在加载...</p> : isRecords ? <section className="overflow-hidden rounded-xl border bg-card"><div className="border-b px-5 py-4"><h2 className="text-sm font-semibold">全部刊登</h2><p className="mt-1 text-xs text-muted-foreground">期望状态和平台实际状态分别显示，便于核对。</p></div>{listings?.items.length ? <div className="overflow-x-auto"><table className="w-full min-w-[780px] text-left text-sm"><thead className="border-b bg-muted/30 text-xs text-muted-foreground"><tr>{["商品", "平台 / 店铺", "期望状态", "平台状态", "价格", "平台刊登 ID"].map((name) => <th key={name} className="px-5 py-3 font-medium">{name}</th>)}</tr></thead><tbody className="divide-y">{listings.items.map((item) => <tr key={item.id}><td className="px-5 py-3"><Link href={`/products/${item.product_id}`} className="font-medium hover:underline">{item.product_title}</Link><p className="text-xs text-muted-foreground">{item.product_no}</p></td><td className="px-5 py-3">{item.platform}<p className="text-xs text-muted-foreground">{item.shop}</p></td><td className="px-5 py-3">{statusLabels[item.desired_status] || item.desired_status}</td><td className="px-5 py-3">{statusLabels[item.remote_status] || item.remote_status}</td><td className="px-5 py-3 tabular-nums">{item.currency} {Number(item.price).toFixed(2)}</td><td className="px-5 py-3 text-muted-foreground">{item.external_listing_id || "—"}</td></tr>)}</tbody></table></div> : <div className="flex min-h-56 flex-col items-center justify-center text-center"><Store className="size-7 text-muted-foreground" /><p className="mt-3 text-sm font-medium">暂无发布记录</p><p className="mt-1 text-xs text-muted-foreground">完成店铺接入后，可以在上架工作台准备刊登。</p></div>}</section> : <>
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{[{ label: "可选自有商品", value: overview?.summary.available_owned }, { label: "有主图商品", value: overview?.summary.image_ready_owned }, { label: "已连接店铺", value: overview?.summary.connected_accounts }, { label: "已上架刊登", value: overview?.summary.active_listings }].map((item) => <div key={item.label} className="rounded-xl border bg-card p-4"><p className="text-xs text-muted-foreground">{item.label}</p><p className="mt-3 text-2xl font-semibold tabular-nums">{item.value ?? "—"}</p></div>)}</div>
-      <div className="grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(350px,0.75fr)]"><div className="space-y-5">
-        <Step number={1} title="选择商品" hint="一次可以选择多件商品；只有自有且可售的商品进入上架准备。"><div className="relative max-w-md"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><input value={query} onChange={(event) => { setQuery(event.target.value); setSelectedProducts([]); setPrices({}); setLoading(true) }} placeholder="搜索商品名称或编号" aria-label="搜索待上架商品" className="h-9 w-full rounded-md border bg-background pl-9 pr-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" /></div><div className="mt-4 divide-y rounded-lg border">{productItems.length ? productItems.map((product) => <label key={product.id} className="flex cursor-pointer items-center gap-3 px-3 py-3 hover:bg-muted/40"><input type="checkbox" checked={selectedProducts.includes(product.id)} onChange={(event) => setSelectedProducts((current) => event.target.checked ? [...current, product.id] : current.filter((id) => id !== product.id))} className="size-4 accent-foreground" /><ProductThumbnail id={product.id} hasImage={product.has_image} /><span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{product.title}</span><span className="mt-1 block text-xs text-muted-foreground">{product.product_no} · {product.brand || "未标品牌"}</span></span><span className={`shrink-0 rounded-md border px-2 py-1 text-xs ${product.has_image ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`}>{product.has_image ? "图片齐全" : "缺少主图"}</span></label>) : <p className="p-8 text-center text-sm text-muted-foreground">暂无符合条件的自有可售商品</p>}</div><p className="mt-3 text-xs text-muted-foreground">已选择 {selectedProducts.length} 件。只二、红布林等来源商品是采集资料，不会自动作为自有库存上架。</p></Step>
-        <Step number={2} title="选择目标店铺" hint="一个商品可同时准备多个平台的刊登；每个店铺独立设置价格。"><div className="grid gap-3 sm:grid-cols-2">{overview?.platforms.map((platform) => <div key={platform.id} className="rounded-lg border p-4"><div className="flex items-center justify-between gap-2"><p className="font-medium">{platform.name}</p><span className="rounded border px-2 py-0.5 text-[11px] text-muted-foreground">{platform.mode === "manual" ? "人工模式" : "接口模式"}</span></div><p className="mt-1 text-xs text-muted-foreground">{platform.accounts.length} 个店铺</p><div className="mt-3 space-y-2">{platform.accounts.length ? platform.accounts.map((account) => <label key={account.id} className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm"><input type="checkbox" disabled={account.status !== "enabled"} checked={selectedAccounts.includes(account.id)} onChange={(event) => setSelectedAccounts((current) => event.target.checked ? [...current, account.id] : current.filter((id) => id !== account.id))} className="size-4 accent-foreground" /><span className="flex-1">{account.name}</span><span className="text-xs text-muted-foreground">{account.status === "enabled" ? "已连接" : "未启用"}</span></label>) : <p className="rounded-md bg-muted/50 px-3 py-3 text-xs text-muted-foreground">尚未连接店铺</p>}</div></div>)}</div><Link href="/platforms" className="mt-4 inline-flex items-center gap-1.5 text-sm font-medium underline underline-offset-4">查看店铺接入状态<ExternalLink className="size-3.5" /></Link></Step>
-        <Step number={3} title="配置各店铺刊登内容" hint="默认采用商品名称；售价按店铺单独设置，刊登前再核对分类与成色映射。">{chosen.length && selectedAccounts.length ? <div className="space-y-4">{chosen.map((product) => <div key={product.id} className="rounded-lg border p-4"><p className="text-sm font-medium">{product.title}</p><div className="mt-3 grid gap-3 sm:grid-cols-2">{selectedAccounts.map((accountId) => { const target = accountMap.get(accountId); return <label key={accountId} className="text-xs text-muted-foreground">{target?.platform.name} · {target?.account.name} 售价<input type="number" min="0.01" step="0.01" value={prices[`${product.id}:${accountId}`] || ""} onChange={(event) => setPrices((current) => ({ ...current, [`${product.id}:${accountId}`]: event.target.value }))} placeholder="输入售价" className="mt-1 h-9 w-full rounded-md border bg-background px-3 text-sm text-foreground" /></label> })}</div></div>)}</div> : <div className="flex min-h-32 items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">选择商品和目标店铺后，设置各店铺售价</div>}</Step>
-      </div><div className="space-y-5"><section className="rounded-xl border bg-card p-5 xl:sticky xl:top-5"><div className="flex items-center gap-2"><CircleHelp className="size-4 text-muted-foreground" /><h2 className="text-sm font-semibold">上架前核对</h2></div><p className="mt-2 text-xs text-muted-foreground">{selectedProducts.length} 件商品 × {selectedAccounts.length} 个店铺，共 {selectedProducts.length * selectedAccounts.length} 条刊登计划</p><div className="mt-5 space-y-3">{blockers.length ? blockers.map((blocker) => <div key={blocker} className="flex gap-2 text-sm text-amber-700 dark:text-amber-400"><AlertCircle className="mt-0.5 size-4 shrink-0" />{blocker}</div>) : <div className="flex gap-2 text-sm text-emerald-700 dark:text-emerald-400"><Check className="size-4" />商品、图片、店铺与售价已填写</div>}</div><div className="mt-5 border-t pt-5"><p className="text-xs leading-5 text-muted-foreground">95分 / 小程序支持远端上架。95分需在商品 attributes.fen95_publish 中配置 brand_id、类目与 https 图片。</p><button type="button" disabled={!canSubmitRemote || submitting} onClick={() => void submitPublishing()} className="mt-4 h-10 w-full rounded-md bg-primary text-sm font-medium text-primary-foreground disabled:opacity-50">{submitting ? "提交中…" : "创建上架任务"}</button></div></section></div></div>
-    </>}
-  </div>
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">渠道挂售</p>
+          <h1 className="mt-1 font-serif text-2xl font-medium tracking-tight">{isRecords ? "挂售记录" : "多平台挂售"}</h1>
+          <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
+            {isRecords
+              ? "按店铺查看各渠道挂售状态与远端结果。"
+              : "为每件商品按店铺分别配置文案与售价。国内渠道使用中文，eBay 须使用英文标题与描述。"}
+          </p>
+        </div>
+        <Link
+          href={isRecords ? "/publishing" : "/publishing/records"}
+          className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-2 text-sm hover:bg-muted"
+        >
+          {isRecords ? "返回多平台挂售" : "查看挂售记录"}
+          <ChevronRight className="size-4" />
+        </Link>
+      </div>
+
+      {error ? <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">{error}</div> : null}
+
+      {loading ? (
+        <p className="rounded-xl border bg-card p-10 text-center text-sm text-muted-foreground">正在加载…</p>
+      ) : isRecords ? (
+        <section className="overflow-hidden rounded-xl border bg-card">
+          <div className="border-b px-5 py-4">
+            <h2 className="text-sm font-semibold">全部挂售</h2>
+            <p className="mt-1 text-xs text-muted-foreground">期望状态与平台实际状态分列展示。</p>
+          </div>
+          {listings?.items.length ? (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[780px] text-left text-sm">
+                <thead className="border-b bg-muted/30 text-xs text-muted-foreground">
+                  <tr>
+                    {["商品", "平台 / 店铺", "期望状态", "平台状态", "价格", "平台刊登 ID"].map((name) => (
+                      <th key={name} className="px-5 py-3 font-medium">
+                        {name}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {listings.items.map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-5 py-3">
+                        <Link href={`/products/${item.product_id}`} className="font-medium hover:underline">
+                          {item.product_title}
+                        </Link>
+                        <p className="text-xs text-muted-foreground">{item.product_no}</p>
+                      </td>
+                      <td className="px-5 py-3">
+                        {item.platform}
+                        <p className="text-xs text-muted-foreground">{item.shop}</p>
+                      </td>
+                      <td className="px-5 py-3">{statusLabels[item.desired_status] || item.desired_status}</td>
+                      <td className="px-5 py-3">{statusLabels[item.remote_status] || item.remote_status}</td>
+                      <td className="px-5 py-3 tabular-nums">
+                        {item.currency} {Number(item.price).toFixed(2)}
+                      </td>
+                      <td className="px-5 py-3 text-muted-foreground">{item.external_listing_id || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="flex min-h-56 flex-col items-center justify-center text-center">
+              <Store className="size-7 text-muted-foreground" />
+              <p className="mt-3 text-sm font-medium">暂无挂售记录</p>
+              <p className="mt-1 text-xs text-muted-foreground">完成店铺接入后，可在多平台挂售工作台提交挂售。</p>
+            </div>
+          )}
+        </section>
+      ) : (
+        <>
+          <div className="grid gap-5 xl:grid-cols-[minmax(0,1.2fr)_minmax(320px,0.8fr)] xl:items-start">
+            <div className="min-w-0 space-y-5">
+              <Step
+                number={1}
+                title="选择挂售平台与店铺"
+                hint="勾选平台后默认选中其下已启用店铺；多店铺时可单独取消。eBay 使用英文刊登。"
+              >
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {activePlatforms.map((platform) => {
+                    const selected = selectedPlatformCodes.includes(platform.code)
+                    const enabledAccounts = platform.accounts.filter((account) => account.status === "enabled")
+                    return (
+                      <div
+                        key={platform.id}
+                        className={cn(
+                          "rounded-xl border p-4 transition-colors",
+                          selected ? "border-foreground/30 bg-muted/30 ring-1 ring-foreground/10" : "",
+                          presetPlatform === platform.code && selected && "border-primary/40",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => togglePlatform(platform.code)}
+                          className={cn("w-full text-left", !selected && "hover:opacity-90")}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="font-medium">{platform.name}</p>
+                            <PlatformLangBadge code={platform.code} />
+                          </div>
+                          <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{PLATFORM_HINT[platform.code]}</p>
+                          {!selected && (
+                            <p className="mt-3 text-xs text-muted-foreground">
+                              {enabledAccounts.length ? `${enabledAccounts.length} 个可用店铺` : "暂无已启用店铺"}
+                            </p>
+                          )}
+                        </button>
+                        {selected && (
+                          <div className="mt-3 space-y-2 border-t border-border/60 pt-3">
+                            {platform.accounts.length ? (
+                              platform.accounts.map((account) => (
+                                <label
+                                  key={account.id}
+                                  className="flex cursor-pointer items-center gap-2 rounded-md border bg-background/60 px-3 py-2 text-sm"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={account.status !== "enabled"}
+                                    checked={selectedAccounts.includes(account.id)}
+                                    onChange={(event) => toggleAccount(account.id, event.target.checked)}
+                                    className="size-4 accent-foreground"
+                                  />
+                                  <span className="flex-1">{account.name}</span>
+                                  <span className="text-xs text-muted-foreground">
+                                    {account.status === "enabled" ? account.currency || "已连接" : "未启用"}
+                                  </span>
+                                </label>
+                              ))
+                            ) : (
+                              <p className="rounded-md bg-muted/50 px-3 py-3 text-xs text-muted-foreground">尚未连接店铺</p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+                <Link href="/platforms" className="mt-4 inline-flex items-center gap-1.5 text-sm font-medium underline underline-offset-4">
+                  店铺接入与授权
+                  <ExternalLink className="size-3.5" />
+                </Link>
+              </Step>
+
+              <Step
+                number={2}
+                title="选择商品"
+                hint="可多选、跨页保留已选；支持从商品库批量带入。仅自有可售商品可挂售。"
+              >
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="relative min-w-[240px] flex-1 max-w-md">
+                    <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+                    <input
+                      value={query}
+                      onChange={(event) => {
+                        setQuery(event.target.value)
+                        setLoading(true)
+                      }}
+                      placeholder="搜索商品名称或编号"
+                      aria-label="搜索待挂售商品"
+                      className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    已选 <span className="font-medium text-foreground">{selectedProductIds.length}</span> 件
+                    {selectedProductIds.length ? (
+                      <button type="button" onClick={clearSelectedProducts} className="ml-2 underline underline-offset-2">
+                        清空
+                      </button>
+                    ) : null}
+                  </span>
+                </div>
+                {selectableOnPage.length ? (
+                  <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={toggleAllOnPage}
+                      className="size-4 accent-foreground"
+                    />
+                    本页全选（{selectableOnPage.length} 件）
+                  </label>
+                ) : null}
+                <div className="mt-3 max-h-[min(28rem,55vh)] overflow-y-auto overscroll-y-contain rounded-lg border [scrollbar-gutter:stable]">
+                  {productItems.length ? (
+                    <div className="divide-y">
+                      {productItems.map((product) => (
+                        <label
+                          key={product.id}
+                          className="flex cursor-pointer items-start gap-3 px-3 py-3 hover:bg-muted/40"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selectedProductIds.includes(product.id)}
+                            onChange={(event) => setProductSelected(product, event.target.checked)}
+                            className="mt-4 size-4 shrink-0 accent-foreground"
+                          />
+                          <ProductThumbnail id={product.id} hasImage={product.has_image} className="size-14" />
+                          <span className="min-w-0 flex-1 py-0.5">
+                            <span className="block text-sm font-medium leading-snug wrap-break-word line-clamp-3">
+                              {product.title?.trim() || "（无标题）"}
+                            </span>
+                            <span className="mt-1.5 block font-mono text-xs text-muted-foreground wrap-break-word">
+                              {product.product_no}
+                            </span>
+                            <ProductAttributeChips product={product} className="mt-2" />
+                          </span>
+                          <span
+                            className={cn(
+                              "mt-0.5 shrink-0 self-start rounded-md border px-2 py-1 text-xs",
+                              product.has_image ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400",
+                            )}
+                          >
+                            {product.has_image ? "主图齐全" : "缺少主图"}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="p-8 text-center text-sm text-muted-foreground">暂无符合条件的自有可售商品</p>
+                  )}
+                </div>
+                {productTotal > PRODUCT_PAGE_SIZE ? (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+                    <span className="text-muted-foreground">
+                      共 {productTotal} 件 · 第 {productPage} / {productPageCount} 页
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={productPage <= 1 || loading}
+                        onClick={() => {
+                          setProductPage((page) => Math.max(1, page - 1))
+                          setLoading(true)
+                        }}
+                      >
+                        上一页
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={productPage >= productPageCount || loading}
+                        onClick={() => {
+                          setProductPage((page) => page + 1)
+                          setLoading(true)
+                        }}
+                      >
+                        下一页
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </Step>
+
+              <Step
+                number={3}
+                title="渠道文案与售价"
+                hint="售价按每件商品分别填写（默认取自商品库标价）。批量操作仅同步标题，不会对所有商品使用同一价格。"
+              >
+                {chosen.length && selectedAccounts.length ? (
+                  <div className="space-y-6">
+                    {chosen.length > 1 ? (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/15 px-4 py-3">
+                        <p className="text-xs text-muted-foreground">
+                          已选 {chosen.length} 件商品，各件标价不同；挂售售价在下方按商品单独维护。
+                        </p>
+                        <Button type="button" variant="secondary" size="sm" onClick={applyBulkListPrices}>
+                          按商品标价刷新售价
+                        </Button>
+                        <Button type="button" variant="secondary" size="sm" onClick={applyBulkZhTitles}>
+                          中文标题用商品名
+                        </Button>
+                      </div>
+                    ) : null}
+                    {chosen.map((product) => {
+                      const referencePrice = formatProductReferencePrice(product)
+                      return (
+                      <div key={product.id} className="overflow-hidden rounded-lg border">
+                        <div className="flex items-center gap-3 border-b bg-muted/15 px-4 py-3">
+                          <ProductThumbnail id={product.id} hasImage={product.has_image} className="size-12" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium leading-snug wrap-break-word line-clamp-2">{product.title}</p>
+                            <p className="mt-1 font-mono text-xs text-muted-foreground wrap-break-word">{product.product_no}</p>
+                            <ProductAttributeChips product={product} className="mt-2" />
+                            {referencePrice ? (
+                              <p className="mt-2 text-xs tabular-nums text-muted-foreground">商品标价 {referencePrice}</p>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="divide-y">
+                          {selectedAccounts.map((accountId) => {
+                            const target = accountMap.get(accountId)
+                            if (!target) return null
+                            const key = draftKey(product.id, accountId)
+                            const draft = drafts[key] || { price: "", titleZh: product.title, titleEn: "", descriptionEn: "" }
+                            const ebay = isEbayPlatform(target.platform.code)
+                            return (
+                              <div key={accountId} className={cn("p-4", ebay && "bg-sky-50/40 dark:bg-sky-950/15")}>
+                                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                                  <p className="text-sm font-medium">
+                                    {target.platform.name} · {target.account.name}
+                                  </p>
+                                  <PlatformLangBadge code={target.platform.code} />
+                                </div>
+                                {ebay ? (
+                                  <div className="grid gap-3">
+                                    <div className="space-y-1.5">
+                                      <Label htmlFor={`${key}-title-en`}>Listing title (English)</Label>
+                                      <Input
+                                        id={`${key}-title-en`}
+                                        value={draft.titleEn}
+                                        onChange={(event) => updateDraft(product.id, accountId, { titleEn: event.target.value })}
+                                        placeholder="e.g. Chanel Classic Flap Bag Medium Black Caviar"
+                                        className="font-mono text-sm"
+                                      />
+                                      <p className="text-xs text-muted-foreground">至少 5 个字符，勿使用中文。</p>
+                                    </div>
+                                    <div className="space-y-1.5">
+                                      <Label htmlFor={`${key}-desc-en`}>Item description (English)</Label>
+                                      <textarea
+                                        id={`${key}-desc-en`}
+                                        value={draft.descriptionEn}
+                                        onChange={(event) => updateDraft(product.id, accountId, { descriptionEn: event.target.value })}
+                                        rows={5}
+                                        placeholder="Condition, accessories, dimensions, and shipping notes in English…"
+                                        className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                      />
+                                    </div>
+                                    <div className="max-w-xs space-y-1.5">
+                                      <Label htmlFor={`${key}-price`}>Price ({target.account.currency || "USD"})</Label>
+                                      <Input
+                                        id={`${key}-price`}
+                                        type="number"
+                                        min="0.01"
+                                        step="0.01"
+                                        value={draft.price}
+                                        onChange={(event) => updateDraft(product.id, accountId, { price: event.target.value })}
+                                      />
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="grid gap-3 sm:grid-cols-2">
+                                    <div className="space-y-1.5 sm:col-span-2">
+                                      <Label htmlFor={`${key}-title-zh`}>挂售标题（中文）</Label>
+                                      <Input
+                                        id={`${key}-title-zh`}
+                                        value={draft.titleZh}
+                                        onChange={(event) => updateDraft(product.id, accountId, { titleZh: event.target.value })}
+                                        placeholder={product.title}
+                                      />
+                                    </div>
+                                    <div className="space-y-1.5">
+                                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                        <Label htmlFor={`${key}-price-zh`}>售价 ({target.account.currency || "CNY"})</Label>
+                                        {referencePrice ? (
+                                          <button
+                                            type="button"
+                                            className="text-xs text-muted-foreground underline underline-offset-2"
+                                            onClick={() =>
+                                              updateDraft(product.id, accountId, { price: defaultProductPrice(product) })
+                                            }
+                                          >
+                                            填入商品标价
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                      <Input
+                                        id={`${key}-price-zh`}
+                                        type="number"
+                                        min="0.01"
+                                        step="0.01"
+                                        value={draft.price}
+                                        onChange={(event) => updateDraft(product.id, accountId, { price: event.target.value })}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )})}
+                  </div>
+                ) : (
+                  <div className="flex min-h-32 items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground">
+                    选择平台、商品与店铺后，在此填写各渠道文案与售价
+                  </div>
+                )}
+              </Step>
+            </div>
+
+            <div className="space-y-5">
+              <section className="rounded-xl border bg-card p-5 xl:sticky xl:top-5">
+                <div className="flex items-center gap-2">
+                  <CircleHelp className="size-4 text-muted-foreground" />
+                  <h2 className="text-sm font-semibold">挂售前核对</h2>
+                </div>
+                <p className="mt-2 text-xs text-muted-foreground">
+                  {selectedProductIds.length} 件商品 × {selectedAccounts.length} 个店铺 = {planCount} 条挂售计划
+                </p>
+                <div className="mt-5 max-h-64 space-y-3 overflow-y-auto">
+                  {blockers.length ? (
+                    blockers.map((blocker) => (
+                      <div key={blocker} className="flex gap-2 text-sm text-amber-800 dark:text-amber-300">
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                        <span>{blocker}</span>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="flex gap-2 text-sm text-emerald-700 dark:text-emerald-400">
+                      <Check className="size-4 shrink-0" />
+                      文案、售价与店铺已就绪，可以提交
+                    </div>
+                  )}
+                </div>
+                <div className="mt-5 border-t pt-5 text-xs leading-relaxed text-muted-foreground">
+                  <p>小程序 / 95分：走接口挂售；95分 类目与图片请在商品属性 fen95_publish 中维护。</p>
+                  <p className="mt-2">eBay：仅接受英文标题与描述，提交后状态为「待同步」直至正式 API 对接完成。</p>
+                  <p className="mt-2">红布林：保存中文挂售稿，待人工或后续接口同步。</p>
+                </div>
+                <Button type="button" className="mt-4 w-full" disabled={!canSubmit || submitting} onClick={() => void submitPublishing()}>
+                  {submitting ? "提交中…" : `提交 ${planCount || ""} 条挂售`}
+                </Button>
+              </section>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  )
 }

@@ -1,5 +1,11 @@
 app:
   secret_key: change-me
+  # 使用 Cloudflare Tunnel 时填写公网 API 根地址（无末尾斜杠），供 eBay 回调等生成正确 URL
+  # public_api_url: https://erp-api.yourdomain.com
+
+# Cloudflare Quick Tunnel 脚本会提示写入 public_api_url
+cloudflare_tunnel:
+  public_api_url: ""
 
 database:
   host: 127.0.0.1
@@ -62,3 +68,18 @@ fen95:
   timeout: 15
   webhook_verify: true
   webhook_timestamp_skew: 600
+
+# eBay Developer Program（沙箱 app_id 通常含 SBX）
+# 也可用 flask ebay-bind-shop 绑定到 platform_accounts，密钥加密存储
+ebay:
+  app_id: replace_with_sandbox_app_id
+  dev_id: replace_with_dev_id
+  cert_id: replace_with_cert_id
+  environment: sandbox
+  # 用户授权回调 RuName，完成 OAuth 授权码流程时需要
+  ru_name: ""
+  # eBay RuName 的 Auth Accepted URL 填：{API 公网}/api/v1/platforms/ebay/oauth/callback
+  # 授权成功后浏览器跳回前端的地址（默认取 cors.origins 第一项）
+  oauth_success_redirect: http://localhost:3000/platforms
+  oauth_scope: https://api.ebay.com/oauth/api_scope
+  timeout: 15

@@ -24,6 +24,7 @@ import { toast } from "sonner"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { FilterSelect } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { api } from "@/lib/api"
 import { readSession } from "@/lib/session"
@@ -386,33 +387,25 @@ function SettingField({
             onChange={onChange}
           />
         ) : item.key === "fx.quote_currency" ? (
-          <select
-            aria-label={item.key}
+          <FilterSelect
+            label={item.key}
             value={String(draft)}
             disabled={disabled}
-            onChange={(event) => onChange(event.target.value)}
-            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-          >
-            {CURRENCY_OPTIONS.map((code) => (
-              <option key={code} value={code}>
-                {code}
-              </option>
-            ))}
-          </select>
+            highlight={false}
+            onValueChange={onChange}
+            className="w-full"
+            options={CURRENCY_OPTIONS.map((code) => ({ value: code, label: code }))}
+          />
         ) : item.key === "ai.model.provider" ? (
-          <select
-            aria-label={item.key}
+          <FilterSelect
+            label={item.key}
             value={String(draft)}
             disabled={disabled}
-            onChange={(event) => onChange(event.target.value)}
-            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-          >
-            {PROVIDER_OPTIONS.map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
+            highlight={false}
+            onValueChange={onChange}
+            className="w-full"
+            options={PROVIDER_OPTIONS.map(([value, label]) => ({ value, label }))}
+          />
         ) : item.secret ? (
           <SecretInput value={String(draft)} disabled={disabled} onChange={onChange} />
         ) : typeof item.value === "object" && item.value !== null ? (

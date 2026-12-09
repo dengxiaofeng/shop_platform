@@ -33,11 +33,6 @@ STUBS = [
     ("GET", "/publishing/tasks", "menu.publishing.records"),
     ("GET", "/publishing/tasks/<int:task_id>", "menu.publishing.records"),
     ("GET", "/platform-products/<int:listing_id>", "menu.publishing.records"),
-    ("GET", "/inventory", "menu.inventory"),
-    ("GET", "/inventory/logs", "menu.inventory"),
-    ("POST", "/inventory/adjust", "inventory.adjust"),
-    ("POST", "/inventory/sync", "menu.inventory"),
-    ("POST", "/inventory/stocktake", "inventory.stocktake"),
     ("GET", "/tasks/<int:task_id>", "menu.tasks"),
     ("POST", "/tasks/<int:task_id>/retry", "menu.tasks"),
     ("POST", "/tasks/<int:task_id>/cancel", "menu.tasks"),
@@ -65,6 +60,9 @@ def register_blueprints(app: Flask) -> None:
     from app.api.suppliers import register_supplier_routes
 
     register_supplier_routes(bp)
+    from app.api.inventory import register_inventory_routes
+
+    register_inventory_routes(bp)
     _register_stubs(bp)
     _register_webhooks(bp)
     app.register_blueprint(bp, url_prefix="/api/v1")
@@ -193,7 +191,7 @@ def _register_catalog(bp: Blueprint) -> None:
 
     from app.common.auth import permission_required
     from app.extensions import db
-    from app.models.entities import Inventory, Product, ProductBrand, ProductCategory, ProductImage, ProductSku, Warehouse
+    from app.models.entities import Product, ProductBrand, ProductCategory, ProductImage, ProductSku
 
     @bp.post("/products")
     @permission_required("product.create")
@@ -294,16 +292,19 @@ def _register_catalog(bp: Blueprint) -> None:
         db.session.add(sku)
         db.session.flush()
 
-        warehouse = db.session.scalar(select(Warehouse).where(Warehouse.code == "MAIN"))
-        if warehouse is not None and on_hand > 0:
-            db.session.add(
-                Inventory(
-                    sku_id=sku.id,
-                    warehouse_id=warehouse.id,
-                    on_hand=on_hand,
-                    reserved=0,
-                )
+        from app.services.inventory import InventoryError, ensure_opening_stock
+
+        try:
+            ensure_opening_stock(
+                sku.id,
+                on_hand,
+                event_key=f"inbound:product:{product.product_no}",
+                operator_id=user_id,
+                remark="建档期初入库",
             )
+        except InventoryError as exc:
+            db.session.rollback()
+            return fail(exc.message, 42201, 422)
 
         db.session.commit()
         return ok({
@@ -312,6 +313,73 @@ def _register_catalog(bp: Blueprint) -> None:
             "title": product.title,
             "review_status": product.review_status,
         })
+
+    CATALOG_SALES_CHANNELS = ("wechat_mp", "fen95", "ebay", "hongbulin")
+    LISTING_STATUS_PRIORITY = {"active": 5, "sold": 4, "pending": 3, "failed": 2, "inactive": 1, "none": 0}
+
+    def _listing_display_status(remote_status: str | None, desired_status: str | None) -> str:
+        remote = (remote_status or "unknown").lower()
+        desired = (desired_status or "draft").lower()
+        if remote == "active":
+            return "active"
+        if remote == "sold":
+            return "sold"
+        if remote == "failed" or desired == "failed":
+            return "failed"
+        if remote == "inactive" or desired == "inactive":
+            return "inactive"
+        return "pending"
+
+    def _product_channel_listings(skus_by_product: dict[int, ProductSku]) -> tuple[dict[int, dict[str, str]], dict[str, str]]:
+        from app.models.entities import Platform, PlatformAccount, PlatformProduct
+
+        product_ids = list(skus_by_product.keys())
+        if not product_ids:
+            return {}, {}
+        sku_to_product = {sku.id: product_id for product_id, sku in skus_by_product.items()}
+        platform_names = {
+            row.code: row.name
+            for row in db.session.scalars(select(Platform).where(Platform.code.in_(CATALOG_SALES_CHANNELS))).all()
+        }
+        listing_rows = db.session.execute(
+            select(
+                PlatformProduct.sku_id,
+                Platform.code,
+                PlatformProduct.remote_status,
+                PlatformProduct.desired_status,
+            )
+            .join(PlatformAccount, PlatformAccount.id == PlatformProduct.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(
+                PlatformProduct.sku_id.in_(sku_to_product.keys()),
+                Platform.code.in_(CATALOG_SALES_CHANNELS),
+            )
+        ).all()
+        by_product: dict[int, dict[str, str]] = {product_id: {} for product_id in product_ids}
+        for sku_id, code, remote, desired in listing_rows:
+            product_id = sku_to_product.get(sku_id)
+            if product_id is None:
+                continue
+            bucket = _listing_display_status(remote, desired)
+            current = by_product[product_id].get(code, "none")
+            if LISTING_STATUS_PRIORITY[bucket] > LISTING_STATUS_PRIORITY[current]:
+                by_product[product_id][code] = bucket
+        return by_product, platform_names
+
+    def _serialize_product_channel_listings(
+        product_id: int,
+        by_product: dict[int, dict[str, str]],
+        platform_names: dict[str, str],
+    ) -> list[dict]:
+        channels = by_product.get(product_id, {})
+        return [
+            {
+                "code": code,
+                "name": platform_names.get(code, code),
+                "status": channels.get(code, "none"),
+            }
+            for code in CATALOG_SALES_CHANNELS
+        ]
 
     @bp.get("/products")
     @permission_required("menu.products")
@@ -376,11 +444,15 @@ def _register_catalog(bp: Blueprint) -> None:
         ids = [product.id for product, _, _ in rows]
         skus = {}
         images = {}
+        from app.services.inventory import empty_stock, stock_totals
+
         if ids:
             for sku in db.session.scalars(select(ProductSku).where(ProductSku.product_id.in_(ids)).order_by(ProductSku.id)):
                 skus.setdefault(sku.product_id, sku)
             for image in db.session.scalars(select(ProductImage).where(ProductImage.product_id.in_(ids)).order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id)):
                 images.setdefault(image.product_id, image)
+        stock_by_sku = stock_totals([sku.id for sku in skus.values()])
+        channel_by_product, channel_platform_names = _product_channel_listings(skus)
         summary = {
             "total": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), *origin_conditions)) or 0,
             "available": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), Product.lifecycle_status == "available", confirmed_status, *origin_conditions)) or 0,
@@ -395,6 +467,7 @@ def _register_catalog(bp: Blueprint) -> None:
             platform_status = attributes.get("platform_status")
             platform_sku = attributes.get("platform_sku") or source_record.get("sku")
             sku = skus.get(product.id)
+            stock = stock_by_sku.get(sku.id, empty_stock()) if sku is not None else empty_stock()
             can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
             items.append({
                 "id": product.id, "product_no": product.product_no, "title": product.title,
@@ -413,9 +486,15 @@ def _register_catalog(bp: Blueprint) -> None:
                 "cost_price": str(sku.cost_price) if sku is not None else None,
                 "sale_price": str(sku.sale_price) if sku is not None else None,
                 "currency": sku.currency if sku is not None else None,
+                "on_hand": stock["on_hand"],
+                "reserved": stock["reserved"],
+                "available": stock["available"],
                 "created_at": product.created_at.isoformat() if product.created_at else None,
                 "can_shelf_up": can_shelf_up,
                 "can_shelf_down": can_shelf_down,
+                "channel_listings": _serialize_product_channel_listings(
+                    product.id, channel_by_product, channel_platform_names
+                ),
             })
         return ok({
             "items": items,
@@ -439,8 +518,6 @@ def _register_catalog(bp: Blueprint) -> None:
         return False, False
 
     def _apply_product_shelf(product: Product, action: str):
-        from app.common.time import utcnow
-
         if product.lifecycle_status == "sold":
             return fail("已售商品不能变更上下架状态", 42201, 422)
         attributes = dict(product.attributes or {})
@@ -448,15 +525,17 @@ def _register_catalog(bp: Blueprint) -> None:
         if action == "up":
             if product.archived_at is None and platform_status == "selling" and product.lifecycle_status == "available":
                 return fail("商品已在售", 42201, 422)
+            from app.services.inventory import available_for_product
+
+            if available_for_product(product.id) <= 0:
+                return fail("可售库存不足，不能挂售", 42201, 422)
             attributes["platform_status"] = "selling"
             product.lifecycle_status = "available"
             product.archived_at = None
         elif action == "down":
-            if product.archived_at is not None or platform_status == "offline":
+            if platform_status == "offline":
                 return fail("商品已下架", 42201, 422)
             attributes["platform_status"] = "offline"
-            product.lifecycle_status = "archived"
-            product.archived_at = utcnow()
         else:
             return fail("操作无效", 42201, 422)
         product.attributes = attributes
@@ -482,7 +561,7 @@ def _register_catalog(bp: Blueprint) -> None:
             product.id,
             "product.shelf_up",
             entity_no=product.product_no,
-            message=f"商品上架：{product.title}",
+            message=f"商品挂售：{product.title}",
             detail={
                 "before": before,
                 "after": {
@@ -606,6 +685,14 @@ def _register_catalog(bp: Blueprint) -> None:
         detail_images = safe_image_urls(source_images)
         flaw_images = safe_image_urls(attributes.get("flaw_image_urls") or source_detail.get("flaw_images") or [])
         primary_sku = skus[0] if skus else None
+        from app.services.inventory import empty_stock, stock_totals
+
+        sku_stock = stock_totals([sku.id for sku in skus])
+        stock = empty_stock()
+        for row in sku_stock.values():
+            stock["on_hand"] += row["on_hand"]
+            stock["reserved"] += row["reserved"]
+            stock["available"] += row["available"]
         return ok({
             "id": product.id, "product_no": product.product_no, "title": product.title,
             "brand_id": product.brand_id, "category_id": product.category_id,
@@ -633,8 +720,10 @@ def _register_catalog(bp: Blueprint) -> None:
             "maintenance": source_detail.get("maintenance"),
             "inspection_details": source_detail.get("inspection_details"),
             "inspected_at": source_detail.get("inspected_at"),
+            "stock": stock,
             "skus": [{"id": sku.id, "code": sku.sku_code, "cost_price": str(sku.cost_price),
-                      "sale_price": str(sku.sale_price), "currency": sku.currency} for sku in skus],
+                      "sale_price": str(sku.sale_price), "currency": sku.currency,
+                      **sku_stock.get(sku.id, empty_stock())} for sku in skus],
             "images": [{"id": image.id, "is_primary": image.is_primary,
                         "width": image.width, "height": image.height} for image in images],
             "detail_images": detail_images,
@@ -708,13 +797,7 @@ def _register_catalog(bp: Blueprint) -> None:
         return ok(
             {
                 "items": [
-                    {
-                        "id": brand.id,
-                        "name": brand.name,
-                        "normalized_name": brand.normalized_name,
-                        "status": brand.status,
-                        "product_count": counts.get(brand.id, 0),
-                    }
+                    _serialize_brand_row(brand, counts.get(brand.id, 0))
                     for brand in brands
                 ],
                 "total": total,
@@ -724,11 +807,32 @@ def _register_catalog(bp: Blueprint) -> None:
             }
         )
 
+    def _is_multipart() -> bool:
+        content_type = str(request.content_type or "").lower()
+        return "multipart/form-data" in content_type
+
+    def _brand_name_from_request() -> str:
+        if _is_multipart():
+            return (request.form.get("name") or "").strip()
+        payload = request.get_json(silent=True) or {}
+        return (payload.get("name") or "").strip()
+
+    def _serialize_brand_row(brand: ProductBrand, product_count: int = 0) -> dict:
+        return {
+            "id": brand.id,
+            "name": brand.name,
+            "normalized_name": brand.normalized_name,
+            "status": brand.status,
+            "product_count": product_count,
+            "has_logo": bool(brand.logo_object_key),
+        }
+
     @bp.post("/brands")
     @permission_required("product.update")
     def create_brand():
-        payload = request.get_json(silent=True) or {}
-        name = (payload.get("name") or "").strip()
+        from app.services import brand_media
+
+        name = _brand_name_from_request()
         if not name or len(name) > 128:
             return fail("品牌名称无效", 42201, 422)
         normalized = name.casefold()
@@ -737,36 +841,152 @@ def _register_catalog(bp: Blueprint) -> None:
             return fail("品牌已存在", 42202, 422)
         brand = ProductBrand(name=name, normalized_name=normalized, status="enabled")
         db.session.add(brand)
+        db.session.flush()
+        logo = request.files.get("logo") if _is_multipart() else None
+        if logo is not None and getattr(logo, "filename", ""):
+            logo_error = brand_media.apply_logo_upload(brand, logo)
+            if logo_error is not None:
+                db.session.rollback()
+                return fail(logo_error, 42203, 422)
         db.session.commit()
-        return ok(
-            {"id": brand.id, "name": brand.name, "normalized_name": brand.normalized_name, "status": brand.status, "product_count": 0},
-            status=201,
-        )
+        return ok(_serialize_brand_row(brand, 0), status=201)
+
+    @bp.put("/brands/<int:brand_id>")
+    @permission_required("product.update")
+    def update_brand(brand_id: int):
+        from app.services import brand_media
+
+        brand = db.session.get(ProductBrand, brand_id)
+        if brand is None:
+            return fail("品牌不存在", 40400, 404)
+
+        if _is_multipart():
+            name = (request.form.get("name") or brand.name).strip()
+            status = (request.form.get("status") or brand.status).strip()
+            remove_logo = str(request.form.get("remove_logo") or "").lower() in {"1", "true", "yes"}
+            logo = request.files.get("logo")
+        else:
+            payload = request.get_json(silent=True) or {}
+            name = (payload.get("name") or brand.name).strip()
+            status = (payload.get("status") or brand.status).strip()
+            remove_logo = bool(payload.get("remove_logo"))
+            logo = None
+
+        if status not in {"enabled", "disabled"}:
+            return fail("状态无效", 42201, 422)
+        if not name or len(name) > 128:
+            return fail("品牌名称无效", 42201, 422)
+        normalized = name.casefold()
+        if normalized != brand.normalized_name:
+            existing = db.session.scalar(
+                select(ProductBrand).where(ProductBrand.normalized_name == normalized, ProductBrand.id != brand.id)
+            )
+            if existing is not None:
+                return fail("品牌已存在", 42202, 422)
+            brand.normalized_name = normalized
+        brand.name = name
+        brand.status = status
+
+        if remove_logo:
+            brand_media.clear_logo(brand)
+        if logo is not None and getattr(logo, "filename", ""):
+            logo_error = brand_media.apply_logo_upload(brand, logo)
+            if logo_error is not None:
+                return fail(logo_error, 42203, 422)
+
+        product_count = db.session.scalar(select(func.count(Product.id)).where(Product.brand_id == brand.id)) or 0
+        db.session.commit()
+        return ok(_serialize_brand_row(brand, product_count))
+
+    @bp.get("/brands/<int:brand_id>/logo")
+    @permission_required("menu.brands", "product.create", mode="any")
+    def get_brand_logo(brand_id: int):
+        from app.services import brand_media
+
+        brand = db.session.get(ProductBrand, brand_id)
+        if brand is None:
+            return fail("品牌不存在", 40400, 404)
+        return brand_media.serve_brand_logo(brand)
+
+    def _serialize_category_row(
+        category: ProductCategory,
+        parent_names: dict[int, str],
+        counts: dict[int, int],
+    ) -> dict:
+        return {
+            "id": category.id,
+            "name": category.name,
+            "code": category.code,
+            "parent_id": category.parent_id,
+            "parent_name": parent_names.get(category.parent_id) if category.parent_id else None,
+            "sort_order": category.sort_order,
+            "status": category.status,
+            "product_count": counts.get(category.id, 0),
+        }
+
+    def _category_parent_error(category_id: int, parent_id: int | None) -> str | None:
+        if parent_id is None:
+            return None
+        if parent_id == category_id:
+            return "不能将自身设为上级分类"
+        current = parent_id
+        while current:
+            if current == category_id:
+                return "不能将下级分类设为上级"
+            row = db.session.get(ProductCategory, current)
+            if row is None:
+                break
+            current = row.parent_id
+        return None
 
     @bp.get("/categories")
     @permission_required("menu.categories", "product.create", mode="any")
     def list_categories():
         query_text = (request.args.get("q") or "").strip()
         selected_id = request.args.get("id", type=int)
-        limit = request.args.get("limit", type=int) or (80 if query_text else 500)
-        limit = max(1, min(limit, 500))
+        page = request.args.get("page", type=int)
         status_filter, status_error = _taxonomy_status_filter()
         if status_error is not None:
             return status_error
 
-        stmt = select(ProductCategory)
+        conditions = []
         if status_filter != "all":
-            stmt = stmt.where(ProductCategory.status == status_filter)
+            conditions.append(ProductCategory.status == status_filter)
         if query_text:
             pattern = f"%{query_text}%"
-            stmt = stmt.where(or_(ProductCategory.name.ilike(pattern), ProductCategory.code.ilike(pattern)))
-        stmt = stmt.order_by(ProductCategory.sort_order, ProductCategory.name).limit(limit)
-        categories = list(db.session.scalars(stmt).all())
+            conditions.append(or_(ProductCategory.name.ilike(pattern), ProductCategory.code.ilike(pattern)))
 
-        if selected_id and selected_id not in {category.id for category in categories}:
-            selected = db.session.get(ProductCategory, selected_id)
-            if selected is not None and (status_filter == "all" or selected.status == status_filter):
-                categories.insert(0, selected)
+        stmt = select(ProductCategory).where(*conditions).order_by(ProductCategory.sort_order, ProductCategory.name)
+        page_size = None
+        if page is not None:
+            page = max(1, min(page, 100000))
+            page_size = request.args.get("page_size", type=int) or 20
+            page_size = max(1, min(page_size, 100))
+            total = db.session.scalar(select(func.count(ProductCategory.id)).where(*conditions)) or 0
+            categories = list(db.session.scalars(stmt.limit(page_size).offset((page - 1) * page_size)).all())
+            if status_filter == "enabled":
+                enabled_count, disabled_count = total, 0
+            elif status_filter == "disabled":
+                enabled_count, disabled_count = 0, total
+            else:
+                enabled_count = (
+                    db.session.scalar(
+                        select(func.count(ProductCategory.id)).where(*conditions, ProductCategory.status == "enabled")
+                    )
+                    or 0
+                )
+                disabled_count = total - enabled_count
+        else:
+            limit = request.args.get("limit", type=int) or (80 if query_text else 500)
+            limit = max(1, min(limit, 500))
+            categories = list(db.session.scalars(stmt.limit(limit)).all())
+            if selected_id and selected_id not in {category.id for category in categories}:
+                selected = db.session.get(ProductCategory, selected_id)
+                if selected is not None and (status_filter == "all" or selected.status == status_filter):
+                    categories.insert(0, selected)
+            total = len(categories)
+            enabled_count = sum(1 for category in categories if category.status == "enabled")
+            disabled_count = len(categories) - enabled_count
 
         parent_ids = {category.parent_id for category in categories if category.parent_id}
         parent_names: dict[int, str] = {}
@@ -786,24 +1006,13 @@ def _register_catalog(bp: Blueprint) -> None:
                     .group_by(Product.category_id)
                 ).all()
             )
-        enabled_count = sum(1 for category in categories if category.status == "enabled")
         return ok(
             {
-                "items": [
-                    {
-                        "id": category.id,
-                        "name": category.name,
-                        "code": category.code,
-                        "parent_id": category.parent_id,
-                        "parent_name": parent_names.get(category.parent_id) if category.parent_id else None,
-                        "sort_order": category.sort_order,
-                        "status": category.status,
-                        "product_count": counts.get(category.id, 0),
-                    }
-                    for category in categories
-                ],
-                "total": len(categories),
-                "summary": {"enabled": enabled_count, "disabled": len(categories) - enabled_count},
+                "items": [_serialize_category_row(category, parent_names, counts) for category in categories],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "summary": {"enabled": enabled_count, "disabled": disabled_count},
             }
         )
 
@@ -847,19 +1056,68 @@ def _register_catalog(bp: Blueprint) -> None:
         db.session.add(category)
         db.session.commit()
         parent_name = parent_row.name if parent_row else None
-        return ok(
-            {
-                "id": category.id,
-                "name": category.name,
-                "code": category.code,
-                "parent_id": category.parent_id,
-                "parent_name": parent_name,
-                "sort_order": category.sort_order,
-                "status": category.status,
-                "product_count": 0,
-            },
-            status=201,
-        )
+        return ok(_serialize_category_row(category, {parent_row.id: parent_row.name} if parent_row else {}, {}), status=201)
+
+    @bp.put("/categories/<int:category_id>")
+    @permission_required("product.update")
+    def update_category(category_id: int):
+        category = db.session.get(ProductCategory, category_id)
+        if category is None:
+            return fail("分类不存在", 40400, 404)
+
+        payload = request.get_json(silent=True) or {}
+        name = (payload.get("name") or category.name).strip()
+        code = (payload.get("code") or category.code).strip()
+        parent_id = payload.get("parent_id", category.parent_id)
+        sort_order = payload.get("sort_order", category.sort_order)
+        status = (payload.get("status") or category.status).strip()
+
+        if status not in {"enabled", "disabled"}:
+            return fail("状态无效", 42201, 422)
+        if not name or len(name) > 128:
+            return fail("分类名称无效", 42201, 422)
+        if not code:
+            code = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "-", name).strip("-").lower()[:64]
+        if not code or len(code) > 64:
+            return fail("分类编码无效", 42201, 422)
+        try:
+            sort_order = int(sort_order)
+        except (TypeError, ValueError):
+            return fail("排序值无效", 42201, 422)
+
+        parent_row = None
+        if parent_id is not None and parent_id != "":
+            try:
+                parent_id = int(parent_id)
+            except (TypeError, ValueError):
+                return fail("上级分类无效", 42201, 422)
+            parent_error = _category_parent_error(category_id, parent_id)
+            if parent_error is not None:
+                return fail(parent_error, 42203, 422)
+            parent_row = db.session.get(ProductCategory, parent_id)
+            if parent_row is None:
+                return fail("上级分类不存在", 42201, 422)
+        else:
+            parent_id = None
+
+        if code != category.code:
+            existing = db.session.scalar(
+                select(ProductCategory).where(ProductCategory.code == code, ProductCategory.id != category_id)
+            )
+            if existing is not None:
+                return fail("分类编码已存在", 42202, 422)
+
+        category.name = name
+        category.code = code
+        category.parent_id = parent_id
+        category.sort_order = sort_order
+        category.status = status
+        db.session.commit()
+
+        parent_names = {parent_row.id: parent_row.name} if parent_row else {}
+        product_count = db.session.scalar(select(func.count(Product.id)).where(Product.category_id == category.id)) or 0
+        counts = {category.id: product_count}
+        return ok(_serialize_category_row(category, parent_names, counts))
 
 
 def _register_publishing(bp: Blueprint) -> None:
@@ -979,6 +1237,141 @@ def _register_publishing(bp: Blueprint) -> None:
         if not result.get("success"):
             return fail(str(result.get("message")), 50201, 502)
         return ok(result)
+
+    @bp.get("/platforms/ebay/health")
+    @permission_required("menu.platforms")
+    def ebay_health():
+        from app.adapters import get_adapter
+
+        account = db.session.scalar(
+            select(PlatformAccount)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(Platform.code == "ebay", PlatformAccount.status == "enabled")
+            .order_by(PlatformAccount.id)
+        )
+        result = get_adapter("ebay").authorize(account)
+        if account is not None:
+            account.health_status = "healthy" if result.get("success") else "down"
+            db.session.commit()
+        if not result.get("success"):
+            return fail(str(result.get("message")), 50201, 502)
+        return ok(result)
+
+    @bp.get("/platforms/ebay/oauth/authorize-url")
+    @permission_required("account.authorize")
+    def ebay_oauth_authorize_url():
+        import secrets
+
+        from flask import request
+
+        from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+
+        account_id = request.args.get("account_id", type=int)
+        stmt = (
+            select(PlatformAccount)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(Platform.code == "ebay", PlatformAccount.status == "enabled")
+        )
+        if account_id:
+            stmt = stmt.where(PlatformAccount.id == account_id)
+        account = db.session.scalar(stmt.order_by(PlatformAccount.id))
+        if account is None:
+            return fail("未找到已启用的 eBay 店铺", 40400, 404)
+        try:
+            client = EbayOpenClient.from_account(account)
+            state = secrets.token_urlsafe(24)
+            config = dict(account.config or {})
+            config["oauth_state"] = state
+            account.config = config
+            db.session.commit()
+            url = client.build_user_authorize_url(state=state)
+        except EbayOpenError as exc:
+            return fail(str(exc), 42201, 422)
+        return ok({"account_id": account.id, "authorize_url": url, "state": state, "ru_name": client.ru_name})
+
+    @bp.post("/platforms/ebay/oauth/exchange")
+    @permission_required("account.authorize")
+    def ebay_oauth_exchange():
+        from flask import request
+
+        from app.services.ebay_oauth import EbayOAuthError, complete_ebay_user_oauth
+
+        body = request.get_json(silent=True) or {}
+        code = str(body.get("code") or "").strip()
+        state = str(body.get("state") or "").strip()
+        account_id = body.get("account_id")
+        try:
+            data = complete_ebay_user_oauth(
+                code=code,
+                state=state,
+                account_id=int(account_id) if account_id is not None else None,
+            )
+        except EbayOAuthError as exc:
+            return fail(str(exc), 42201 if "必填" in str(exc) or "不匹配" in str(exc) else 50201, 422 if "必填" in str(exc) or "不匹配" in str(exc) else 502)
+        return ok(data, message="eBay 卖家授权成功")
+
+    @bp.get("/platforms/ebay/oauth/callback")
+    def ebay_oauth_callback():
+        """eBay 授权后浏览器回调（无需登录）。RuName 的 Auth Accepted URL 指向此地址。"""
+        from urllib.parse import quote
+
+        from flask import current_app, redirect, request
+
+        from app.services.ebay_oauth import EbayOAuthError, complete_ebay_user_oauth
+
+        base = str(current_app.config.get("EBAY_OAUTH_SUCCESS_URL") or "http://localhost:3000/platforms").rstrip("/")
+        success = f"{base}?ebay_oauth=success"
+        failure = f"{base}?ebay_oauth=error"
+
+        error = (request.args.get("error_description") or request.args.get("error") or "").strip()
+        if error:
+            return redirect(f"{failure}&message={quote(error[:200])}")
+
+        code = (request.args.get("code") or "").strip()
+        state = (request.args.get("state") or "").strip()
+        if not code:
+            return redirect(f"{failure}&message={quote('缺少授权码 code')}")
+
+        try:
+            data = complete_ebay_user_oauth(code=code, state=state)
+        except EbayOAuthError as exc:
+            return redirect(f"{failure}&message={quote(str(exc)[:200])}")
+
+        return redirect(
+            f"{success}&account_id={data['account_id']}&shop={quote(str(data.get('shop_name') or ''))}"
+        )
+
+    @bp.get("/platforms/ebay/oauth/setup")
+    @permission_required("menu.platforms")
+    def ebay_oauth_setup():
+        from flask import current_app, request as flask_request
+
+        from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+        from app.services.order_sync import get_ebay_account
+
+        account_id = flask_request.args.get("account_id", type=int)
+        account = get_ebay_account(account_id or None)
+        if account is None:
+            return fail("未找到 eBay 店铺", 40400, 404)
+        try:
+            client = EbayOpenClient.from_account(account)
+        except EbayOpenError as exc:
+            return fail(str(exc), 42201, 422)
+        public_base = str(current_app.config.get("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
+        if public_base:
+            callback = f"{public_base}/api/v1/platforms/ebay/oauth/callback"
+        else:
+            host = (flask_request.host_url or "http://127.0.0.1:5000/").rstrip("/")
+            callback = f"{host}/api/v1/platforms/ebay/oauth/callback"
+        return ok(
+            {
+                "account_id": account.id,
+                "ru_name": client.ru_name,
+                "callback_url": callback,
+                "oauth_success_redirect": current_app.config.get("EBAY_OAUTH_SUCCESS_URL"),
+                "hint": "在 eBay Developer → User Tokens 中将 RuName 的 Auth Accepted URL 设为 callback_url（与本地/API 公网一致）。",
+            }
+        )
 
     def _publish_body():
         from flask import request
@@ -1938,13 +2331,27 @@ def _register_orders(bp: Blueprint) -> None:
             return fail("订单不存在", 40400, 404)
         if order.payment_status != "paid":
             return fail("订单未付款，不能发货", 42201, 422)
-        if order.fulfillment_status not in {"unfulfilled", "pending_shipment"}:
+        if order.fulfillment_status not in {"unfulfilled", "pending_shipment", "inventory_conflict"}:
             return fail("订单当前状态不能发货", 42201, 422)
         body = request.get_json(silent=True) or {}
         carrier = str(body.get("carrier") or "").strip()[:64]
         tracking_no = str(body.get("tracking_no") or "").strip()[:128]
         if not carrier or not tracking_no:
             return fail("请填写承运商与运单号", 42201, 422)
+        from flask import g
+
+        from app.services.inventory import InventoryError, clear_pending_stock_push, push_pending_stock, ship_order_stock
+
+        try:
+            ship_order_stock(order, operator_id=getattr(g, "current_user_id", None))
+        except InventoryError as exc:
+            clear_pending_stock_push()
+            db.session.rollback()
+            conflict = db.session.get(Order, order_id)
+            if conflict is not None and conflict.fulfillment_status in {"unfulfilled", "pending_shipment", "inventory_conflict"}:
+                conflict.fulfillment_status = "inventory_conflict"
+                db.session.commit()
+            return fail(exc.message, 42201, 422)
         shipment = OrderShipment(
             order_id=order.id,
             carrier=carrier,
@@ -1963,6 +2370,7 @@ def _register_orders(bp: Blueprint) -> None:
             detail={"carrier": carrier, "tracking_no": tracking_no, "fulfillment_status": "shipped"},
         )
         db.session.commit()
+        push_pending_stock()
         return ok(
             {
                 "order_id": order.id,
@@ -1975,6 +2383,38 @@ def _register_orders(bp: Blueprint) -> None:
                     "shipped_at": shipment.shipped_at.isoformat() if shipment.shipped_at else None,
                 },
             }
+        )
+
+    @bp.post("/orders/<int:order_id>/lock")
+    @permission_required("order.ship")
+    def lock_order_stock(order_id: int):
+        from flask import g
+
+        from app.services.inventory import clear_pending_stock_push, push_pending_stock, reconcile_order_stock
+
+        order = db.session.scalar(select(Order).where(Order.id == order_id).with_for_update())
+        if order is None:
+            return fail("订单不存在", 40400, 404)
+        if order.payment_status != "paid":
+            return fail("未付款订单不锁定库存", 42201, 422)
+        if order.fulfillment_status in {"shipped", "completed", "cancelled"}:
+            return fail("订单当前状态不能锁定库存", 42201, 422)
+        try:
+            reason = reconcile_order_stock(order, operator_id=getattr(g, "current_user_id", None))
+            db.session.commit()
+        except Exception:
+            clear_pending_stock_push()
+            db.session.rollback()
+            return fail("锁定库存失败", 50000, 500)
+        push_pending_stock()
+        locked = order.fulfillment_status != "inventory_conflict"
+        return ok(
+            {
+                "order_id": order.id,
+                "fulfillment_status": order.fulfillment_status,
+                "locked": locked,
+            },
+            message="已锁定库存" if locked else (reason or "可售库存不足"),
         )
 
     @bp.post("/orders/<int:order_id>/refund")

@@ -15,6 +15,7 @@ import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Label } from "@/components/ui/label"
 import {
   Sheet,
@@ -296,21 +297,21 @@ function ScheduledJobsPanel() {
               setPage(1)
             }}
             placeholder="任务名称、调用目标或备注"
-            className="h-9 min-w-48 flex-1 rounded-md border bg-background px-3 text-sm sm:max-w-xs"
+            className={cn(toolbarFieldClass, "min-w-48 flex-1 px-3 sm:max-w-xs")}
           />
-          <select
-            aria-label="任务状态"
+          <FilterSelect
+            label="任务状态"
             value={status}
-            onChange={(event) => {
-              setStatus(event.target.value)
+            onValueChange={(value) => {
+              setStatus(value)
               setPage(1)
             }}
-            className="h-9 rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="">全部状态</option>
-            <option value="running">运行中</option>
-            <option value="paused">已暂停</option>
-          </select>
+            options={[
+              { value: "", label: "全部状态", dot: "neutral" },
+              { value: "running", label: "运行中", dot: "success" },
+              { value: "paused", label: "已暂停", dot: "warning" },
+            ]}
+          />
           <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={refresh}>
             <RefreshCw className="size-3.5" />
             刷新
@@ -562,7 +563,7 @@ function JobFormSheet({
     }
   }
 
-  const fieldClass = "h-9 w-full rounded-md border bg-background px-3 text-sm"
+  const fieldClass = cn(toolbarFieldClass, "w-full px-3")
   const mutedClass = "text-xs leading-5 text-muted-foreground"
 
   return (
@@ -588,19 +589,20 @@ function JobFormSheet({
 
           <div className="grid gap-2">
             <Label htmlFor="job-task">调用目标</Label>
-            <select
+            <FilterSelect
               id="job-task"
+              label="调用目标"
               value={form.task_key}
-              onChange={(event) => changeTask(event.target.value)}
-              className={fieldClass}
-            >
-              {!meta ? <option value="">正在加载…</option> : null}
-              {meta?.tasks.map((task) => (
-                <option key={task.key} value={task.key}>
-                  {task.label}（{task.key}）
-                </option>
-              ))}
-            </select>
+              highlight={false}
+              disabled={!meta}
+              onValueChange={changeTask}
+              className="w-full"
+              options={
+                meta
+                  ? meta.tasks.map((task) => ({ value: task.key, label: `${task.label}（${task.key}）` }))
+                  : [{ value: form.task_key, label: "正在加载…" }]
+              }
+            />
             {selectedTask ? <p className={mutedClass}>{selectedTask.description}</p> : null}
           </div>
 
@@ -617,15 +619,18 @@ function JobFormSheet({
             </div>
             <div className="grid gap-2">
               <Label htmlFor="job-status">状态</Label>
-              <select
+              <FilterSelect
                 id="job-status"
+                label="状态"
                 value={form.status}
-                onChange={(event) => patch({ status: event.target.value as "running" | "paused" })}
-                className={fieldClass}
-              >
-                <option value="running">运行中</option>
-                <option value="paused">已暂停</option>
-              </select>
+                highlight={false}
+                onValueChange={(value) => patch({ status: value as "running" | "paused" })}
+                className="w-full"
+                options={[
+                  { value: "running", label: "运行中", dot: "success" },
+                  { value: "paused", label: "已暂停", dot: "warning" },
+                ]}
+              />
             </div>
           </div>
 
@@ -657,18 +662,15 @@ function JobFormSheet({
           <div className="grid gap-2 sm:grid-cols-2">
             <div className="grid gap-2">
               <Label htmlFor="job-misfire">错过策略</Label>
-              <select
+              <FilterSelect
                 id="job-misfire"
+                label="错过策略"
                 value={form.misfire_policy}
-                onChange={(event) => patch({ misfire_policy: event.target.value })}
-                className={fieldClass}
-              >
-                {meta?.misfire_policies.map((item) => (
-                  <option key={item.value} value={item.value}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
+                highlight={false}
+                onValueChange={(value) => patch({ misfire_policy: value })}
+                className="w-full"
+                options={(meta?.misfire_policies ?? []).map((item) => ({ value: item.value, label: item.label }))}
+              />
             </div>
             <div className="flex items-end pb-1">
               <label className="flex items-center gap-2 text-sm">
@@ -871,45 +873,45 @@ function ScheduleLogsPanel() {
               setPage(1)
             }}
             placeholder="任务名称、调用目标或消息"
-            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+            className={cn(toolbarFieldClass, "w-full px-3")}
           />
         </div>
         <div className="grid gap-1.5">
           <Label htmlFor="log-job">定时任务</Label>
-          <select
+          <FilterSelect
             id="log-job"
+            label="定时任务"
             value={jobId}
-            onChange={(event) => {
-              setJobId(event.target.value)
+            onValueChange={(value) => {
+              setJobId(value)
               setPage(1)
             }}
-            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="">全部任务</option>
-            {jobs.map((job) => (
-              <option key={job.id} value={job.id}>
-                {job.name}
-              </option>
-            ))}
-          </select>
+            className="w-full"
+            options={[
+              { value: "", label: "全部任务" },
+              ...jobs.map((job) => ({ value: String(job.id), label: job.name })),
+            ]}
+          />
         </div>
         <div className="grid gap-1.5">
           <Label htmlFor="log-status">执行状态</Label>
-          <select
+          <FilterSelect
             id="log-status"
+            label="执行状态"
             value={status}
-            onChange={(event) => {
-              setStatus(event.target.value)
+            onValueChange={(value) => {
+              setStatus(value)
               setPage(1)
             }}
-            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="">全部状态</option>
-            <option value="running">执行中</option>
-            <option value="succeeded">成功</option>
-            <option value="failed">失败</option>
-            <option value="skipped">已跳过</option>
-          </select>
+            className="w-full"
+            options={[
+              { value: "", label: "全部状态", dot: "neutral" },
+              { value: "running", label: "执行中", dot: "warning" },
+              { value: "succeeded", label: "成功", dot: "success" },
+              { value: "failed", label: "失败", dot: "danger" },
+              { value: "skipped", label: "已跳过", dot: "muted" },
+            ]}
+          />
         </div>
         <div className="flex items-end gap-2 lg:col-span-2">
           <Button type="button" variant="outline" className="h-9 gap-1.5" onClick={() => void load()}>

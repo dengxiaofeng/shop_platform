@@ -11,6 +11,7 @@ import { CONDITION_OPTIONS, ENTRY_FIELD_CLASS, ENTRY_TEXTAREA_CLASS } from "@/co
 import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select"
@@ -1017,21 +1018,21 @@ export function ProcurementWorkspace() {
               value={query}
               onChange={(event) => { setQuery(event.target.value); setPage(1) }}
               placeholder="搜索采购单号、商品或供应商..."
-              className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={cn(toolbarFieldClass, "w-full pr-3 pl-9")}
             />
           </div>
-          <select
-            aria-label="采购单状态"
+          <FilterSelect
+            label="采购单状态"
             value={status}
-            onChange={(event) => { setStatus(event.target.value); setPage(1) }}
-            className="h-9 rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="all">全部状态</option>
-            <option value="draft">草稿</option>
-            <option value="ordered">采购中</option>
-            <option value="received">已入库</option>
-            <option value="cancelled">已取消</option>
-          </select>
+            onValueChange={(value) => { setStatus(value); setPage(1) }}
+            options={[
+              { value: "all", label: "全部状态", dot: "neutral" },
+              { value: "draft", label: "草稿", dot: "muted" },
+              { value: "ordered", label: "采购中", dot: "warning" },
+              { value: "received", label: "已入库", dot: "success" },
+              { value: "cancelled", label: "已取消", dot: "danger" },
+            ]}
+          />
         </div>
 
         {error ? (
@@ -1277,10 +1278,17 @@ export function ProcurementWorkspace() {
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="procurement-condition">成色等级</Label>
-                    <select id="procurement-condition" value={productDraft.conditionGrade} onChange={(event) => setProductDraft((current) => ({ ...current, conditionGrade: event.target.value }))} className={ENTRY_FIELD_CLASS}>
-                      <option value="">选择成色</option>
-                      {CONDITION_OPTIONS.map((grade) => <option key={grade} value={grade}>{grade}</option>)}
-                    </select>
+                    <FilterSelect
+                      id="procurement-condition"
+                      label="成色等级"
+                      value={productDraft.conditionGrade}
+                      onValueChange={(value) => setProductDraft((current) => ({ ...current, conditionGrade: value }))}
+                      className="w-full"
+                      options={[
+                        { value: "", label: "选择成色" },
+                        ...CONDITION_OPTIONS.map((grade) => ({ value: grade, label: grade })),
+                      ]}
+                    />
                   </div>
                   <div className="space-y-2 sm:col-span-2">
                     <Label htmlFor="procurement-defects">瑕疵说明</Label>
@@ -1288,7 +1296,13 @@ export function ProcurementWorkspace() {
                   </div>
                   <div className="space-y-2 sm:col-span-2">
                     <Label htmlFor="procurement-description">商品描述</Label>
-                    <textarea id="procurement-description" value={productDraft.description} onChange={(event) => setProductDraft((current) => ({ ...current, description: event.target.value }))} placeholder="补充配件、购入渠道、使用场景等说明" className={ENTRY_TEXTAREA_CLASS} />
+                    <textarea
+                      id="procurement-description"
+                      value={productDraft.description}
+                      onChange={(event) => setProductDraft((current) => ({ ...current, description: event.target.value }))}
+                      placeholder="AI 将生成面向买家的商品介绍；可补充配件、适用场景或成色说明"
+                      className={ENTRY_TEXTAREA_CLASS}
+                    />
                   </div>
                 </div>
               </div>
@@ -1329,14 +1343,15 @@ export function ProcurementWorkspace() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="procurement-currency">币种</Label>
-                <select
+                <FilterSelect
                   id="procurement-currency"
+                  label="币种"
                   value={form.currency}
-                  onChange={(event) => setForm((current) => ({ ...current, currency: event.target.value }))}
-                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-                >
-                  {["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => <option key={code} value={code}>{code}</option>)}
-                </select>
+                  highlight={false}
+                  onValueChange={(value) => setForm((current) => ({ ...current, currency: value }))}
+                  className="w-full"
+                  options={["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => ({ value: code, label: code }))}
+                />
               </div>
             </div>
 
@@ -1347,15 +1362,18 @@ export function ProcurementWorkspace() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="procurement-status">状态</Label>
-                <select
+                <FilterSelect
                   id="procurement-status"
+                  label="状态"
                   value={form.status}
-                  onChange={(event) => setForm((current) => ({ ...current, status: event.target.value as EditableStatus }))}
-                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-                >
-                  <option value="ordered">采购中</option>
-                  <option value="draft">草稿</option>
-                </select>
+                  highlight={false}
+                  onValueChange={(value) => setForm((current) => ({ ...current, status: value as EditableStatus }))}
+                  className="w-full"
+                  options={[
+                    { value: "ordered", label: "采购中", dot: "warning" },
+                    { value: "draft", label: "草稿", dot: "muted" },
+                  ]}
+                />
               </div>
             </div>
 
@@ -1435,26 +1453,30 @@ export function ProcurementWorkspace() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="batch-status">状态</Label>
-                <select
+                <FilterSelect
                   id="batch-status"
+                  label="状态"
                   value={batchHeader.status}
-                  onChange={(event) => setBatchHeader((current) => ({ ...current, status: event.target.value as EditableStatus }))}
-                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-                >
-                  <option value="ordered">采购中</option>
-                  <option value="draft">草稿</option>
-                </select>
+                  highlight={false}
+                  onValueChange={(value) => setBatchHeader((current) => ({ ...current, status: value as EditableStatus }))}
+                  className="w-full"
+                  options={[
+                    { value: "ordered", label: "采购中", dot: "warning" },
+                    { value: "draft", label: "草稿", dot: "muted" },
+                  ]}
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="batch-currency">币种</Label>
-                <select
+                <FilterSelect
                   id="batch-currency"
+                  label="币种"
                   value={batchHeader.currency}
-                  onChange={(event) => setBatchHeader((current) => ({ ...current, currency: event.target.value }))}
-                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-                >
-                  {["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => <option key={code} value={code}>{code}</option>)}
-                </select>
+                  highlight={false}
+                  onValueChange={(value) => setBatchHeader((current) => ({ ...current, currency: value }))}
+                  className="w-full"
+                  options={["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => ({ value: code, label: code }))}
+                />
               </div>
             </div>
 

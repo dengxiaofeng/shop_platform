@@ -8,6 +8,7 @@ import { SettingsPanel } from "@/components/layout/system-settings-panel"
 import { TracesPanel } from "@/components/layout/system-traces-panel"
 import { UsersPanel } from "@/components/layout/system-users-panel"
 import { Button } from "@/components/ui/button"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -108,19 +109,22 @@ function LogsPanel() {
     <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
       <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-5">
         <FilterField label="操作人或对象">
-          <input aria-label="搜索日志" value={query} onChange={(event) => { setQuery(event.target.value); setPage(1) }} placeholder="姓名、用户名或对象" className="h-9 w-full rounded-md border bg-background px-3 text-sm" />
+          <input aria-label="搜索日志" value={query} onChange={(event) => { setQuery(event.target.value); setPage(1) }} placeholder="姓名、用户名或对象" className={cn(toolbarFieldClass, "w-full px-3")} />
         </FilterField>
         <FilterField label="动作">
-          <select aria-label="动作" value={action} onChange={(event) => { setAction(event.target.value); setPage(1) }} className="h-9 w-full rounded-md border bg-background px-3 text-sm">
-            <option value="">全部动作</option>
-            {actions.map((item) => <option key={item} value={item}>{actionLabel[item] || item}</option>)}
-          </select>
+          <FilterSelect
+            label="动作"
+            value={action}
+            onValueChange={(value) => { setAction(value); setPage(1) }}
+            className="w-full"
+            options={[{ value: "", label: "全部动作" }, ...actions.map((item) => ({ value: item, label: actionLabel[item] || item }))]}
+          />
         </FilterField>
         <FilterField label="开始日期">
-          <input type="date" aria-label="开始日期" value={createdFrom} onChange={(event) => { setCreatedFrom(event.target.value); setPage(1) }} className="h-9 w-full rounded-md border bg-background px-3 text-sm" />
+          <input type="date" aria-label="开始日期" value={createdFrom} onChange={(event) => { setCreatedFrom(event.target.value); setPage(1) }} className={cn(toolbarFieldClass, "w-full px-3")} />
         </FilterField>
         <FilterField label="结束日期">
-          <input type="date" aria-label="结束日期" value={createdTo} onChange={(event) => { setCreatedTo(event.target.value); setPage(1) }} className="h-9 w-full rounded-md border bg-background px-3 text-sm" />
+          <input type="date" aria-label="结束日期" value={createdTo} onChange={(event) => { setCreatedTo(event.target.value); setPage(1) }} className={cn(toolbarFieldClass, "w-full px-3")} />
         </FilterField>
         <div className="flex items-end">
           <Button

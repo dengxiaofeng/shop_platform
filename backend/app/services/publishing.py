@@ -1,4 +1,4 @@
-"""多平台上架：95分挂售商品发布与状态核对。"""
+"""多平台挂售：95分等平台商品发布与状态核对。"""
 
 from __future__ import annotations
 
@@ -77,6 +77,36 @@ def build_fen95_listing_payload(
     return payload
 
 
+def build_ebay_listing_payload(
+    sku: ProductSku,
+    product: Product,
+    *,
+    price: str | Decimal | float,
+    fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from app.adapters.ebay import contains_cjk
+
+    extra = dict(fields or {})
+    title_en = str(extra.get("title_en") or "").strip()
+    description_en = str(extra.get("description_en") or "").strip()
+    if len(title_en) < 5:
+        raise PublishingError("eBay 标题须为英文且不少于 5 个字符")
+    if contains_cjk(title_en):
+        raise PublishingError("eBay 标题不能包含中文")
+    if len(description_en) < 20:
+        raise PublishingError("eBay 描述须为英文且不少于 20 个字符")
+    if contains_cjk(description_en):
+        raise PublishingError("eBay 描述不能包含中文")
+    return {
+        "title_en": title_en[:80],
+        "description_en": description_en[:5000],
+        "price": str(price),
+        "currency": str(extra.get("currency") or "USD"),
+        "sku": sku.sku_code,
+        "externalId": sku.sku_code,
+    }
+
+
 def publish_platform_product(
     account_id: int,
     sku_id: int,
@@ -97,6 +127,11 @@ def publish_platform_product(
     product = db.session.get(Product, sku.product_id)
     if product is None:
         raise PublishingError("商品不存在")
+    from app.services.inventory import available_for_sku
+
+    available = available_for_sku(sku.id)
+    if available <= 0:
+        raise PublishingError("可售库存不足，不能挂售")
 
     listing = db.session.scalar(
         select(PlatformProduct).where(PlatformProduct.account_id == account_id, PlatformProduct.sku_id == sku_id)
@@ -129,13 +164,36 @@ def publish_platform_product(
             fen95_fields = dict(attrs["fen95_publish"])
         remote_body = {"fen95": build_fen95_listing_payload(sku, product, price_yuan=price_yuan, fen95_fields=fen95_fields)}
     elif platform.code == "wechat_mp":
-        remote_body = platform_payload or {
+        payload_in = platform_payload if isinstance(platform_payload, dict) else {}
+        title = str(payload_in.get("title") or product.title).strip()
+        remote_body = {
             "externalId": sku.sku_code,
-            "title": product.title,
+            "title": title,
             "price": str(listing.price),
+            "stock": available,
         }
+        listing.title = title
+    elif platform.code == "ebay":
+        ebay_fields = (platform_payload or {}).get("ebay") if isinstance(platform_payload, dict) else {}
+        if not isinstance(ebay_fields, dict):
+            ebay_fields = {}
+        remote_body = build_ebay_listing_payload(sku, product, price=listing.price, fields=ebay_fields)
+        listing.title = remote_body["title_en"]
+        listing.currency = remote_body.get("currency") or account.currency or "USD"
+    elif platform.code == "hongbulin":
+        payload_in = platform_payload if isinstance(platform_payload, dict) else {}
+        title = str(payload_in.get("title") or product.title).strip()
+        if not title:
+            raise PublishingError("红布林挂售标题不能为空")
+        remote_body = {
+            "title": title,
+            "price": str(listing.price),
+            "sku": sku.sku_code,
+            "externalId": sku.sku_code,
+        }
+        listing.title = title
     else:
-        raise PublishingError(f"平台 {platform.code} 尚未接入自动上架")
+        raise PublishingError(f"平台 {platform.code} 尚未接入自动挂售")
 
     db.session.flush()
     log = PlatformProductLog(
@@ -168,7 +226,14 @@ def publish_platform_product(
     listing.payload = remote_body
     listing.last_synced_at = utcnow()
     log.result = "succeeded"
+    listing.remote_stock = available
     db.session.commit()
+    try:
+        from app.services.inventory import push_sku_stock
+
+        push_sku_stock(sku.id)
+    except Exception:
+        db.session.rollback()
     return listing
 
 

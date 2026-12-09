@@ -13,6 +13,7 @@ _CORS = _SETTINGS.get("cors") or {}
 _ADMIN = _SETTINGS.get("admin") or {}
 _MINIPROGRAM = _SETTINGS.get("miniprogram") or {}
 _FEN95 = _SETTINGS.get("fen95") or {}
+_EBAY = _SETTINGS.get("ebay") or {}
 
 _REDIS_URL = str(_REDIS.get("url", "redis://127.0.0.1:6379/0"))
 
@@ -36,6 +37,7 @@ class Config:
         _CELERY.get("result_backend", "redis://127.0.0.1:6379/1")
     )
     PRODUCT_MEDIA_ROOT = str(_APP.get("product_media_root") or BACKEND_ROOT / "media" / "product-images")
+    BRAND_MEDIA_ROOT = str(_APP.get("brand_media_root") or BACKEND_ROOT / "media" / "brand-logos")
     RECOGNITION_MEDIA_ROOT = str(
         _APP.get("recognition_media_root") or BACKEND_ROOT / "media" / "recognition"
     )
@@ -66,3 +68,15 @@ class Config:
     FEN95_TIMEOUT = float(_FEN95.get("timeout", 15))
     FEN95_WEBHOOK_VERIFY = bool(_FEN95.get("webhook_verify", True))
     FEN95_WEBHOOK_TIMESTAMP_SKEW = int(_FEN95.get("webhook_timestamp_skew", 600))
+    # eBay Developer Program（Sandbox / Production）
+    EBAY_APP_ID = str(_EBAY.get("app_id", "")).strip()
+    EBAY_DEV_ID = str(_EBAY.get("dev_id", "")).strip()
+    EBAY_CERT_ID = str(_EBAY.get("cert_id", "")).strip()
+    EBAY_ENVIRONMENT = str(_EBAY.get("environment", "sandbox")).strip().lower() or "sandbox"
+    EBAY_RU_NAME = str(_EBAY.get("ru_name", "")).strip()
+    EBAY_OAUTH_SCOPE = str(_EBAY.get("oauth_scope", "https://api.ebay.com/oauth/api_scope")).strip()
+    EBAY_TIMEOUT = float(_EBAY.get("timeout", 15))
+    _cors = [str(origin).strip() for origin in (_SETTINGS.get("cors") or {}).get("origins") or [] if str(origin).strip()]
+    EBAY_OAUTH_SUCCESS_URL = str(_EBAY.get("oauth_success_redirect") or (_cors[0] if _cors else "http://localhost:3000")).rstrip("/")
+    _TUNNEL = _SETTINGS.get("cloudflare_tunnel") or {}
+    PUBLIC_API_BASE_URL = str(_TUNNEL.get("public_api_url") or _APP.get("public_api_url") or "").strip().rstrip("/")

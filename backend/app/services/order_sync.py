@@ -91,6 +91,10 @@ def get_fen95_account(account_id: int | None = None) -> PlatformAccount | None:
     return get_platform_account("fen95", account_id)
 
 
+def get_ebay_account(account_id: int | None = None) -> PlatformAccount | None:
+    return get_platform_account("ebay", account_id)
+
+
 def get_platform_account(platform_code: str, account_id: int | None = None) -> PlatformAccount | None:
     """取已启用的指定平台店铺。"""
     stmt = (
@@ -270,6 +274,11 @@ def _upsert_order(
             "shipping_address": ship_addr,
         }
 
+    db.session.flush()
+    from app.services.inventory import reconcile_order_stock
+
+    reconcile_order_stock(order)
+
     if created:
         from app.services.tracing import record_event
 
@@ -310,6 +319,9 @@ def sync_fen95_orders_for_goods_sn(account: PlatformAccount, goods_sn: str) -> d
         except Exception:  # noqa: BLE001
             stats["failed"] += 1
     db.session.commit()
+    from app.services.inventory import push_pending_stock
+
+    push_pending_stock()
     stats["fetched"] = len(rows)
     return stats
 
@@ -375,6 +387,9 @@ def sync_account_orders(
                     except Exception:  # noqa: BLE001
                         stats["failed"] += 1
                 db.session.commit()
+                from app.services.inventory import push_pending_stock
+
+                push_pending_stock()
                 stats["fetched"] += len(rows)
         else:
             page = 1
@@ -396,6 +411,9 @@ def sync_account_orders(
                     except Exception:  # noqa: BLE001 - 单条失败不影响整批
                         stats["failed"] += 1
                 db.session.commit()
+                from app.services.inventory import push_pending_stock
+
+                push_pending_stock()
                 stats["fetched"] += len(rows)
                 stats["pages"] += 1
                 if not data.get("hasMore"):

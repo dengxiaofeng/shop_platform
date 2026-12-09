@@ -17,6 +17,13 @@ dist/
 
 backend/.env
 backend/config.yml
+.cloudflare-api-url.txt
+tools/bin/cloudflared
+.cloudflare-frontend-url.txt
+.cloudflare-api-tunnel.log
+.cloudflare-frontend-tunnel.log
+.cloudflare-api-tunnel.pid
+.cloudflare-frontend-tunnel.pid
 frontend/.env.local
 frontend/shadcn-init.log
 

@@ -497,7 +497,13 @@ def handle_miniprogram_webhook(*, headers, raw_body: bytes) -> tuple[Any, int]:
         event.error = None
         event.processed_at = utcnow()
         db.session.commit()
+        from app.services.inventory import push_pending_stock
+
+        push_pending_stock()
     except Exception as exc:  # noqa: BLE001 - 统一回写失败状态，让小程序退避重试
+        from app.services.inventory import clear_pending_stock_push
+
+        clear_pending_stock_push()
         db.session.rollback()
         event = db.session.get(WebhookEvent, event.id)
         if event is not None:

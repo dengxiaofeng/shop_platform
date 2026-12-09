@@ -11,11 +11,11 @@ import { BrandSearchSelect } from "@/components/layout/brand-search-select"
 import { CategorySearchSelect } from "@/components/layout/category-search-select"
 import {
   CONDITION_OPTIONS,
-  ENTRY_FIELD_CLASS,
   ENTRY_TEXTAREA_CLASS,
   EntryChecklist,
 } from "@/components/layout/product-entry-ui"
 import { Button } from "@/components/ui/button"
+import { FilterSelect } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { api } from "@/lib/api"
@@ -270,19 +270,17 @@ export function ProductManualEntry() {
             <Input id="manual-spec" value={draft.specification} onChange={(event) => updateField("specification", event.target.value)} placeholder="尺寸、容量等可见规格" />
           </Field>
           <Field label="成色等级" htmlFor="manual-condition">
-            <select
+            <FilterSelect
               id="manual-condition"
+              label="成色等级"
               value={draft.condition_grade}
-              onChange={(event) => updateField("condition_grade", event.target.value)}
-              className={ENTRY_FIELD_CLASS}
-            >
-              <option value="">选择成色</option>
-              {CONDITION_OPTIONS.map((grade) => (
-                <option key={grade} value={grade}>
-                  {grade}
-                </option>
-              ))}
-            </select>
+              onValueChange={(value) => updateField("condition_grade", value)}
+              className="w-full"
+              options={[
+                { value: "", label: "选择成色" },
+                ...CONDITION_OPTIONS.map((grade) => ({ value: grade, label: grade })),
+              ]}
+            />
           </Field>
           <Field label="瑕疵说明" htmlFor="manual-defects" className="md:col-span-2">
             <textarea
@@ -328,11 +326,19 @@ export function ProductManualEntry() {
             />
           </Field>
           <Field label="币种" htmlFor="manual-currency">
-            <select id="manual-currency" value={draft.currency} onChange={(event) => updateField("currency", event.target.value)} className={ENTRY_FIELD_CLASS}>
-              <option value="CNY">CNY</option>
-              <option value="USD">USD</option>
-              <option value="EUR">EUR</option>
-            </select>
+            <FilterSelect
+              id="manual-currency"
+              label="币种"
+              value={draft.currency}
+              highlight={false}
+              onValueChange={(value) => updateField("currency", value)}
+              className="w-full"
+              options={[
+                { value: "CNY", label: "CNY" },
+                { value: "USD", label: "USD" },
+                { value: "EUR", label: "EUR" },
+              ]}
+            />
           </Field>
           <Field label="可售库存" htmlFor="manual-stock" hint="二手单品通常为 1">
             <Input

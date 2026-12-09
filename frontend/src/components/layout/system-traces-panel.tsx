@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react"
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -188,25 +189,39 @@ export function TracesPanel() {
       <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
         <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-5">
           <FilterField label="时间范围">
-            <select aria-label="时间范围" value={range} onChange={(event) => { setRange(event.target.value); setPage(1) }} className="h-9 w-full rounded-md border bg-background px-3 text-sm">
-              {RANGE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-            </select>
+            <FilterSelect
+              label="时间范围"
+              value={range}
+              highlight={false}
+              onValueChange={(value) => { setRange(value); setPage(1) }}
+              className="w-full"
+              options={RANGE_OPTIONS}
+            />
           </FilterField>
           <FilterField label="请求方法">
-            <select aria-label="请求方法" value={method} onChange={(event) => { setMethod(event.target.value); setPage(1) }} className="h-9 w-full rounded-md border bg-background px-3 text-sm">
-              <option value="">全部方法</option>
-              {METHOD_OPTIONS.map((item) => <option key={item} value={item}>{item}</option>)}
-            </select>
+            <FilterSelect
+              label="请求方法"
+              value={method}
+              onValueChange={(value) => { setMethod(value); setPage(1) }}
+              className="w-full"
+              options={[{ value: "", label: "全部方法" }, ...METHOD_OPTIONS.map((item) => ({ value: item, label: item }))]}
+            />
           </FilterField>
           <FilterField label="结果">
-            <select aria-label="结果筛选" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1) }} className="h-9 w-full rounded-md border bg-background px-3 text-sm">
-              <option value="all">全部请求</option>
-              <option value="error">仅错误（4xx/5xx）</option>
-              <option value="slow">仅慢请求（≥500ms）</option>
-            </select>
+            <FilterSelect
+              label="结果筛选"
+              value={status}
+              onValueChange={(value) => { setStatus(value); setPage(1) }}
+              className="w-full"
+              options={[
+                { value: "all", label: "全部请求", dot: "neutral" },
+                { value: "error", label: "仅错误（4xx/5xx）", dot: "danger" },
+                { value: "slow", label: "仅慢请求（≥500ms）", dot: "warning" },
+              ]}
+            />
           </FilterField>
           <FilterField label="接口路径">
-            <input aria-label="搜索路径" value={path} onChange={(event) => { setPath(event.target.value); setPage(1) }} placeholder="如 /orders 或 /settings" className="h-9 w-full rounded-md border bg-background px-3 font-mono text-sm" />
+            <input aria-label="搜索路径" value={path} onChange={(event) => { setPath(event.target.value); setPage(1) }} placeholder="如 /orders 或 /settings" className={cn(toolbarFieldClass, "w-full px-3 font-mono")} />
           </FilterField>
           <div className="flex items-end">
             <Button type="button" variant="ghost" className="h-9 w-full" disabled={!filtered} onClick={() => { setMethod(""); setStatus("all"); setPath(""); setPage(1) }}>

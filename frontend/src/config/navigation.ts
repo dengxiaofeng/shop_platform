@@ -7,7 +7,6 @@ import {
   ShoppingCart,
   Sparkles,
   Store,
-  Warehouse,
   type LucideIcon,
 } from "lucide-react"
 
@@ -39,7 +38,7 @@ export const navigation: NavGroup[] = [
     ],
   },
   {
-    title: "商品中心",
+    title: "商品管理",
     icon: Package,
     items: [
       {
@@ -79,6 +78,11 @@ export const navigation: NavGroup[] = [
         permission: "menu.brands",
         description: "维护品牌字典。未知品牌需要显式记录。",
       },
+      { title: "库存总览", href: "/inventory", permission: "menu.inventory", description: "可售库存 = 实物在库 - 已锁定。库存以 MySQL 为准。" },
+      { title: "库存调整", href: "/inventory/adjust", permission: "menu.inventory", description: "入库、出库和调整需要单独权限，并写入流水。" },
+      { title: "库存流水", href: "/inventory/logs", permission: "menu.inventory", description: "按事件键去重的库存变动记录。" },
+      { title: "盘点", href: "/inventory/stocktake", permission: "menu.inventory", description: "盘点差异确认后生成调整流水。" },
+      { title: "库存预警", href: "/inventory/alerts", permission: "menu.inventory", description: "低库存和冲突告警。" },
     ],
   },
   {
@@ -122,7 +126,7 @@ export const navigation: NavGroup[] = [
     icon: Send,
     items: [
       {
-        title: "多平台上架",
+        title: "多平台挂售",
         href: "/publishing",
         permission: "menu.publishing",
         description: "选择商品、店铺和差异化字段，校验后创建异步发布任务。",
@@ -146,7 +150,7 @@ export const navigation: NavGroup[] = [
         description: "预览数量并二次确认。失败和未知状态不会显示为全部成功。",
       },
       {
-        title: "发布记录",
+        title: "挂售记录",
         href: "/publishing/records",
         permission: "menu.publishing.records",
         description: "查看外部刊登 ID、期望状态和最近确认的远端状态。",
@@ -202,7 +206,7 @@ export const navigation: NavGroup[] = [
     ],
   },
   {
-    title: "订单中心",
+    title: "订单管理",
     icon: ShoppingCart,
     items: [
       { title: "全部订单", href: "/orders", permission: "menu.orders", description: "按平台订单号、店铺和状态查询订单。" },
@@ -211,18 +215,7 @@ export const navigation: NavGroup[] = [
       { title: "已发货", href: "/orders/shipped", permission: "menu.orders", description: "已回传物流的订单。" },
       { title: "已完成", href: "/orders/completed", permission: "menu.orders", description: "履约完成的订单。" },
       { title: "已取消", href: "/orders/cancelled", permission: "menu.orders", description: "买家或平台取消的订单。" },
-      { title: "售后", href: "/orders/aftersales", permission: "menu.orders", description: "部分退款和退货。取消不会自动恢复可售库存。" },
-    ],
-  },
-  {
-    title: "库存管理",
-    icon: Warehouse,
-    items: [
-      { title: "库存总览", href: "/inventory", permission: "menu.inventory", description: "可售库存 = 实物在库 - 已锁定。库存以 MySQL 为准。" },
-      { title: "库存调整", href: "/inventory/adjust", permission: "menu.inventory", description: "入库、出库和调整需要单独权限，并写入流水。" },
-      { title: "库存流水", href: "/inventory/logs", permission: "menu.inventory", description: "按事件键去重的库存变动记录。" },
-      { title: "盘点", href: "/inventory/stocktake", permission: "menu.inventory", description: "盘点差异确认后生成调整流水。" },
-      { title: "库存预警", href: "/inventory/alerts", permission: "menu.inventory", description: "低库存和冲突告警。" },
+      { title: "售后", href: "/orders/aftersales", permission: "menu.orders", description: "部分退款和退货。取消会释放本地锁定，不会自动把库存推回各平台。" },
     ],
   },
   {
@@ -256,7 +249,7 @@ export const navigation: NavGroup[] = [
 
 export const productListPages: Record<string, { title: string; description: string; listStatus: string }> = {
   "/products": { title: "全部商品", description: "查看已同步的商品资料与状态。", listStatus: "all" },
-  "/products/selling": { title: "已上架", description: "当前在售（平台上架）的商品。", listStatus: "selling" },
+  "/products/selling": { title: "已挂售", description: "当前在售（平台挂售）的商品。", listStatus: "selling" },
   "/products/offline": { title: "已下架", description: "已执行下架、不再在售的商品。", listStatus: "offline" },
 }
 
@@ -264,7 +257,7 @@ export function findPage(pathname: string): { group: string; item: NavItem } | n
   const productList = productListPages[pathname]
   if (productList) {
     return {
-      group: "商品中心",
+      group: "商品管理",
       item: {
         title: productList.title,
         href: pathname,

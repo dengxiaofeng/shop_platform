@@ -1,4 +1,4 @@
-# 多平台上架设计
+# 多平台挂售设计
 
 ## 目标与边界
 
@@ -24,7 +24,7 @@
 
 ## 当前实现状态
 
-- 多平台上架工作台、店铺状态页和发布记录页已读取真实数据库。
+- 多平台挂售工作台、店铺状态页和发布记录页已读取真实数据库。
 - 当前自有可售商品 2 件，其中有主图 0 件；已连接店铺 1 个（微信小程序「甄选商城小程序」）；发布记录 0 条。
 - `POST /publishing/tasks` 与平台发布接口仍是占位实现。本阶段不创建远端刊登。
 
@@ -44,6 +44,7 @@
 - 同步触发：`POST /api/v1/orders/sync`（需 `menu.orders`，优先投递 Celery，队列 不可用时降级同步执行）；`flask --app wsgi miniprogram-sync-orders [--since] [--max-pages] [--account-id]`；默认定时任务「小程序订单同步」按 cron `*/5 * * * *` 触发（`celery -A app.worker beat` 与 `celery -A app.worker worker` 同时运行），可在「任务中心 → 定时任务」暂停、恢复或立即执行
 - 订单映射：`pay→unpaid/unfulfilled`、`ship→paid/pending_shipment`、`recv→paid/shipped`、`done→paid/completed`、`cancel→cancelled/cancelled`；金额由分转元，买家昵称与手机号脱敏；退款申请同步为 `aftersale_status`
 - **95分（fen95）**：`backend/app/adapters/fen95.py`（签名、`/api_tob/*`）；绑定 `flask --app wsgi fen95-bind-shop`；健康检查 `GET /api/v1/platforms/fen95/health`；上架 `POST /publishing/tasks`（商品 `attributes.fen95_publish` 或请求 `fen95` 字段）；订单按已上架 `goods_sn` 调 `getOrderList`；`POST /api/v1/orders/sync` 传 `platform_code: fen95`
+- **eBay（沙箱/生产）**：`backend/app/adapters/ebay_open.py` + `ebay.py`；`config.yml` 的 `ebay.app_id` / `dev_id` / `cert_id` / `environment`，或 `flask --app wsgi ebay-bind-shop`（环境变量 `EBAY_*`，凭据加密入库）；健康检查 `flask ebay-check`、`GET /api/v1/platforms/ebay/health`（校验 OAuth client_credentials）。卖家授权 RuName 与 Inventory 刊登 API 仍待接入；挂售提交暂保存英文稿并标记 `pending`。
 - **95分事件回调**：在 95 分开放平台配置回调 URL 为 `POST {公网}/api/v1/webhooks/fen95`（与开放 API 相同：URL 带 `token`/`timestamp`，Header `fen95-external-third-erp-name`、`fen95-external-third`，Body 为事件 JSON）。处理逻辑见 `backend/app/services/fen95_webhook.py`：验签；支持 `{event,data,timestamp}` 信封与平铺 JSON；**事件 17 `list[]` 按行拆分**，每行独立 `webhook_events`（`e17:order+goods_sn+状态+时间` 稳定哈希，或行内 `_requestId`）；19–21 使用 `e19`/`e20`/`e21` 前缀键；已成功/已忽略的重复推送跳过，**失败可重试**；售后推送写入 `orders.aftersale_status` 与 `order_refunds`（按 `order_number` upsert）。回调响应为 `{"status":0,"msg":"","data":{units,results}}`。
 - **小程序事件回调**：在小程序后台「系统管理 → 开放接口」为 PAT 配置回调地址 `POST {公网}/api/v1/webhooks/wechat_mp`，订阅 `order.created` / `order.paid` / `order.cancelled` / `order.refunded` / `order.shipped` / `product.reviewed`；签名密钥（`whsec_…`）通过 `flask --app wsgi miniprogram-bind-webhook --secret <whsec_...>` 加密保存到店铺凭据（`--account-id` 指定店铺，`MINIPROGRAM_TOKEN` 重新绑定时会保留已存密钥）。请求头 `X-Webhook-Id` / `X-Webhook-Event` / `X-Webhook-Timestamp` / `X-Webhook-Signature`，签名 `sha256=HMAC_SHA256(secret, f"{timestamp}.{raw_body}")`；时间戳偏移默认 600 秒（`miniprogram.webhook_timestamp_skew`），`miniprogram.webhook_verify: false` 仅用于本地联调。处理逻辑见 [miniprogram_webhook.py](file:///Users/dengxiaofeng/FullDevelopment/AI/shop_platform/backend/app/services/miniprogram_webhook.py)：验签失败 `401`、时间戳超限 `401`、无启用店铺 `409`、处理失败 `500`（由小程序按 60s/5m/30m/2h/6h 退避重试）；按 `X-Webhook-Id` 幂等写入 `webhook_events`，已 `processed`/`ignored` 的重复投递直接跳过；订单事件按 `(account_id, external_order_id)` 幂等 upsert 且**乱序事件不回退状态**，`order.shipped` 补写 `order_shipments`，`order.refunded` upsert `order_refunds` 并推进 `aftersale_status`；`product.reviewed` 更新 `platform_products.remote_status`（approved→active，rejected→failed）。
 - 小程序 `platform_products` 同步落库仍待完善

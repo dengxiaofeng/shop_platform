@@ -19,12 +19,12 @@ import { toast } from "sonner"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { CategorySearchSelect } from "@/components/layout/category-search-select"
 import {
-  ENTRY_FIELD_CLASS,
   ENTRY_TEXTAREA_CLASS,
   EntryChecklist,
   confidenceText,
 } from "@/components/layout/product-entry-ui"
 import { Button } from "@/components/ui/button"
+import { FilterSelect } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { api, apiForm } from "@/lib/api"
@@ -87,7 +87,7 @@ const fieldLabels: Record<string, string> = {
   defects: "可见瑕疵",
   logo_visible: "Logo",
   brand_features: "品牌特征",
-  description: "可见描述",
+  description: "商品介绍",
 }
 
 const conditionChoices = [
@@ -572,19 +572,17 @@ export function ProductRecognitionWorkspace() {
             ))}
             <div>
               <Label htmlFor="confirm-condition">成色</Label>
-              <select
+              <FilterSelect
                 id="confirm-condition"
+                label="成色"
                 value={formValues.condition_grade ?? ""}
-                onChange={(event) => setFormValues((current) => ({ ...current, condition_grade: event.target.value }))}
-                className={`mt-1.5 ${ENTRY_FIELD_CLASS}`}
-              >
-                <option value="">无法判断</option>
-                {conditionChoices.map((grade) => (
-                  <option key={grade.value} value={grade.value}>
-                    {grade.label}
-                  </option>
-                ))}
-              </select>
+                onValueChange={(value) => setFormValues((current) => ({ ...current, condition_grade: value }))}
+                className="mt-1.5 w-full"
+                options={[
+                  { value: "", label: "无法判断" },
+                  ...conditionChoices.map((grade) => ({ value: grade.value, label: grade.label })),
+                ]}
+              />
             </div>
             <div>
               <Label htmlFor="confirm-defects">瑕疵</Label>

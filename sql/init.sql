@@ -161,6 +161,10 @@ CREATE TABLE IF NOT EXISTS product_brands (
   name VARCHAR(128) NOT NULL,
   normalized_name VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   status VARCHAR(32) NOT NULL DEFAULT 'enabled',
+  logo_object_key VARCHAR(512) NULL,
+  logo_mime_type VARCHAR(64) NULL,
+  logo_sha256 CHAR(64) NULL,
+  logo_size_bytes INT UNSIGNED NULL,
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
@@ -970,13 +974,7 @@ CREATE TABLE IF NOT EXISTS exchange_rates (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 INSERT IGNORE INTO roles (code, name, description, is_system) VALUES
-  ('super_admin', '超级管理员', '全部模块、员工、角色、授权及配置', 1),
-  ('product_operator', '商品运营', '新增、编辑、图片识别、采集、审核申请、商品库', 1),
-  ('product_reviewer', '商品审核员', '审核、驳回、确认关键字段', 1),
-  ('platform_operator', '平台运营', '授权店铺范围内发布、上下架、同步、重试', 1),
-  ('order_clerk', '订单人员', '订单查询、发货、售后、订单导出', 1),
-  ('warehouse_clerk', '仓库人员', '入库、出库、盘点、库存调整', 1),
-  ('analyst', '数据分析人员', '授权报表查询及导出', 1);
+  ('super_admin', '超级管理员', '全部模块、员工、角色、授权及配置', 1);
 
 INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.dashboard', '数据概览', 'menu'),
@@ -996,7 +994,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.publishing.batch', '批量上架', 'menu'),
   ('menu.publishing.unpublish', '批量下架', 'menu'),
   ('menu.publishing.store_unpublish', '整店下架', 'menu'),
-  ('menu.publishing.records', '发布记录', 'menu'),
+  ('menu.publishing.records', '挂售记录', 'menu'),
   ('menu.platforms', '店铺账号', 'menu'),
   ('menu.platforms.wechat', '小程序', 'menu'),
   ('menu.platforms.fen95', '95分', 'menu'),
@@ -1004,7 +1002,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.platforms.hongbulin', '红布林', 'menu'),
   ('menu.platforms.mappings', '字段映射', 'menu'),
   ('menu.platforms.auth', '授权配置', 'menu'),
-  ('menu.orders', '订单中心', 'menu'),
+  ('menu.orders', '订单管理', 'menu'),
   ('menu.inventory', '库存管理', 'menu'),
   ('menu.tasks', '任务中心', 'menu'),
   ('task.manage', '管理定时任务', 'button'),
@@ -1046,12 +1044,11 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
 -- 菜单目录节点（只用于组织菜单/按钮树，不参与前端路由）
 INSERT IGNORE INTO permissions (code, name, perm_type, sort_order) VALUES
   ('group.workspace', '工作台', 'menu', 10),
-  ('group.products', '商品中心', 'menu', 20),
+  ('group.products', '商品管理', 'menu', 20),
   ('group.ai', 'AI 与采集', 'menu', 30),
   ('group.publishing', '发布中心', 'menu', 40),
   ('group.platforms', '平台管理', 'menu', 50),
-  ('group.orders', '订单中心', 'menu', 60),
-  ('group.inventory', '库存管理', 'menu', 70),
+  ('group.orders', '订单管理', 'menu', 60),
   ('group.tasks', '任务中心', 'menu', 80),
   ('group.system', '系统管理', 'menu', 90);
 
@@ -1059,12 +1056,11 @@ INSERT IGNORE INTO permissions (code, name, perm_type, sort_order) VALUES
 UPDATE permissions child
 JOIN permissions parent ON parent.code = CASE
   WHEN child.code = 'menu.dashboard' THEN 'group.workspace'
-  WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import', 'menu.procurement') THEN 'group.products'
+  WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import', 'menu.procurement', 'menu.inventory') THEN 'group.products'
   WHEN child.code LIKE 'menu.ai.%' OR child.code LIKE 'menu.collection%' THEN 'group.ai'
   WHEN child.code LIKE 'menu.publishing%' THEN 'group.publishing'
   WHEN child.code LIKE 'menu.platforms%' THEN 'group.platforms'
   WHEN child.code = 'menu.orders' THEN 'group.orders'
-  WHEN child.code = 'menu.inventory' THEN 'group.inventory'
   WHEN child.code = 'menu.tasks' THEN 'group.tasks'
   WHEN child.code LIKE 'menu.system%' THEN 'group.system'
   ELSE NULL
@@ -1097,61 +1093,6 @@ SELECT r.id, p.id
 FROM roles r
 CROSS JOIN permissions p
 WHERE r.code = 'super_admin';
-
-INSERT IGNORE INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id
-FROM roles r
-JOIN permissions p ON p.code IN (
-  'menu.dashboard', 'menu.products', 'menu.products.create', 'menu.categories', 'menu.brands',
-  'menu.products.archived', 'menu.ai.recognition', 'menu.ai.records', 'menu.collection',
-  'menu.collection.records', 'menu.import', 'menu.tasks', 'menu.procurement',
-  'product.create', 'product.update', 'product.archive', 'product.cost.view', 'product.export', 'product.import',
-  'procurement.create', 'procurement.update'
-)
-WHERE r.code = 'product_operator';
-
-INSERT IGNORE INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id
-FROM roles r
-JOIN permissions p ON p.code IN (
-  'menu.dashboard', 'menu.products', 'menu.reviews', 'product.review', 'product.cost.view'
-)
-WHERE r.code = 'product_reviewer';
-
-INSERT IGNORE INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id
-FROM roles r
-JOIN permissions p ON p.code IN (
-  'menu.dashboard', 'menu.publishing', 'menu.publishing.batch', 'menu.publishing.unpublish',
-  'menu.publishing.store_unpublish', 'menu.publishing.records', 'menu.platforms',
-  'menu.platforms.wechat', 'menu.platforms.fen95', 'menu.platforms.ebay', 'menu.platforms.hongbulin',
-  'menu.platforms.mappings', 'menu.platforms.auth', 'menu.tasks',
-  'publishing.publish', 'publishing.unpublish', 'publishing.store_unpublish', 'account.authorize'
-)
-WHERE r.code = 'platform_operator';
-
-INSERT IGNORE INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id
-FROM roles r
-JOIN permissions p ON p.code IN (
-  'menu.dashboard', 'menu.orders', 'menu.tasks', 'order.ship', 'order.export'
-)
-WHERE r.code = 'order_clerk';
-
-INSERT IGNORE INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id
-FROM roles r
-JOIN permissions p ON p.code IN (
-  'menu.dashboard', 'menu.inventory', 'menu.tasks', 'menu.procurement',
-  'inventory.adjust', 'inventory.stocktake', 'procurement.receive'
-)
-WHERE r.code = 'warehouse_clerk';
-
-INSERT IGNORE INTO role_permissions (role_id, permission_id)
-SELECT r.id, p.id
-FROM roles r
-JOIN permissions p ON p.code IN ('menu.dashboard', 'data.export')
-WHERE r.code = 'analyst';
 
 INSERT IGNORE INTO platforms (code, name, capabilities, enabled) VALUES
   ('wechat_mp', '微信小程序', JSON_OBJECT(

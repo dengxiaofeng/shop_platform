@@ -6,6 +6,7 @@ import { toast } from "sonner"
 
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -135,18 +136,18 @@ export function UsersPanel() {
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="姓名、用户名、邮箱或手机"
-            className="h-9 min-w-48 flex-1 rounded-md border bg-background px-3 text-sm sm:max-w-xs"
+            className={cn(toolbarFieldClass, "min-w-48 flex-1 px-3 sm:max-w-xs")}
           />
-          <select
-            aria-label="账号状态"
+          <FilterSelect
+            label="账号状态"
             value={status}
-            onChange={(event) => setStatus(event.target.value)}
-            className="h-9 rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="all">全部状态</option>
-            <option value="active">启用</option>
-            <option value="disabled">已停用</option>
-          </select>
+            onValueChange={setStatus}
+            options={[
+              { value: "all", label: "全部状态", dot: "neutral" },
+              { value: "active", label: "启用", dot: "success" },
+              { value: "disabled", label: "已停用", dot: "muted" },
+            ]}
+          />
           <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => void load()}>
             <RefreshCw className="size-3.5" />
             刷新
@@ -396,14 +397,17 @@ function UserFormSheet({
           ) : (
             <div className="space-y-2">
               <Label>状态</Label>
-              <select
+              <FilterSelect
+                label="状态"
                 value={status}
-                onChange={(event) => setStatus(event.target.value)}
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-              >
-                <option value="active">启用</option>
-                <option value="disabled">停用</option>
-              </select>
+                highlight={false}
+                onValueChange={setStatus}
+                className="w-full"
+                options={[
+                  { value: "active", label: "启用", dot: "success" },
+                  { value: "disabled", label: "停用", dot: "muted" },
+                ]}
+              />
             </div>
           )}
           <fieldset className="space-y-2">

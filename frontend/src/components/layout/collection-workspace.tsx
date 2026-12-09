@@ -19,6 +19,7 @@ import { BrandSearchSelect } from "@/components/layout/brand-search-select"
 import { CategorySearchSelect } from "@/components/layout/category-search-select"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { FilterSelect, type FilterDot, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
@@ -82,6 +83,17 @@ const JOB_STATUS: Record<string, string> = {
   needs_review: "待核对",
 }
 
+const JOB_STATUS_DOT: Record<string, FilterDot> = {
+  queued: "muted",
+  running: "success",
+  retrying: "warning",
+  succeeded: "success",
+  partially_succeeded: "warning",
+  failed: "danger",
+  cancelled: "muted",
+  needs_review: "warning",
+}
+
 const TASK_STATUS: Record<string, string> = {
   queued: "排队",
   running: "爬取中",
@@ -122,7 +134,7 @@ export function CollectionWorkspace({ pathname }: { pathname: string }) {
     <div className="space-y-4">
       <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
         <div className="p-5">
-          <p className="text-xs font-medium text-muted-foreground">商品与录入 · 爬虫</p>
+          <p className="text-xs font-medium text-muted-foreground">商品管理 · 爬虫</p>
           <h1 className="mt-1 text-xl font-semibold tracking-tight">{isRecords ? "爬虫 Job 列表" : "新建爬虫 Job"}</h1>
           <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
             {isRecords
@@ -237,19 +249,17 @@ function CrawlerJobCreatePanel() {
           </div>
           <div>
             <Label htmlFor="crawler-source">爬虫来源</Label>
-            <select
+            <FilterSelect
               id="crawler-source"
+              label="爬虫来源"
               value={sourceId}
-              onChange={(event) => setSourceId(event.target.value)}
-              className="mt-1.5 h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-            >
-              <option value="">选择 Worker 适配器</option>
-              {sources.map((source) => (
-                <option key={source.id} value={source.id}>
-                  {source.name}
-                </option>
-              ))}
-            </select>
+              onValueChange={setSourceId}
+              className="mt-1.5 w-full"
+              options={[
+                { value: "", label: "选择 Worker 适配器" },
+                ...sources.map((source) => ({ value: String(source.id), label: source.name })),
+              ]}
+            />
           </div>
           {selectedSource?.description ? (
             <p className="rounded-lg border bg-muted/20 px-3 py-2.5 text-xs leading-5 text-muted-foreground">{selectedSource.description}</p>
@@ -350,25 +360,25 @@ function CrawlerJobListPanel() {
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Job 名称或 ID…"
-              className="h-9 w-full rounded-md border bg-background pl-9 pr-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={cn(toolbarFieldClass, "w-full pr-3 pl-9")}
             />
           </div>
-          <select
-            aria-label="Job 状态"
+          <FilterSelect
+            label="Job 状态"
             value={status}
-            onChange={(event) => {
-              setStatus(event.target.value)
+            onValueChange={(value) => {
+              setStatus(value)
               setPage(1)
             }}
-            className="h-9 rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="all">全部状态</option>
-            {Object.entries(JOB_STATUS).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "all", label: "全部状态", dot: "neutral" },
+              ...Object.entries(JOB_STATUS).map(([value, label]) => ({
+                value,
+                label,
+                dot: JOB_STATUS_DOT[value] ?? "neutral",
+              })),
+            ]}
+          />
           <Button type="button" variant="outline" size="sm" onClick={load} className="gap-1.5">
             <RefreshCw className="size-3.5" />
             刷新

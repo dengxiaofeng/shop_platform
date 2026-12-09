@@ -19,8 +19,6 @@ from app.common.response import fail, ok
 from app.common.time import utcnow
 from app.extensions import db
 from app.models.entities import (
-    Inventory,
-    InventoryLog,
     ProcurementOrder,
     Product,
     ProductBrand,
@@ -1117,38 +1115,23 @@ def register_procurement_routes(bp: Blueprint) -> None:
         if error is not None:
             return fail(error, 42201, 422)
 
-        inventory = db.session.scalar(
-            select(Inventory)
-            .where(Inventory.sku_id == sku.id, Inventory.warehouse_id == warehouse.id)
-            .with_for_update()
-        )
-        if inventory is None:
-            inventory = Inventory(
+        from app.services.inventory import InventoryError, apply_movement
+
+        try:
+            movement = apply_movement(
                 sku_id=sku.id,
                 warehouse_id=warehouse.id,
-                on_hand=0,
-                reserved=0,
-            )
-            db.session.add(inventory)
-            db.session.flush()
-
-        before_on_hand = inventory.on_hand
-        inventory.on_hand = before_on_hand + order.quantity
-        inventory.version += 1
-        db.session.add(
-            InventoryLog(
-                inventory_id=inventory.id,
-                event_key=f"procurement:{order.procurement_no}"[:128],
-                log_type="inbound",
+                movement="inbound",
                 qty=order.quantity,
-                before_on_hand=before_on_hand,
-                after_on_hand=inventory.on_hand,
-                before_reserved=inventory.reserved,
-                after_reserved=inventory.reserved,
+                event_key=f"inbound:procurement:{order.procurement_no}",
                 operator_id=_actor_id(),
-                remark=f"采购入库 {order.supplier_name}"[:500],
+                remark=f"采购入库 {order.supplier_name}",
             )
-        )
+        except InventoryError as exc:
+            db.session.rollback()
+            return fail(exc.message, 42201, 422)
+        before_on_hand = movement.before_on_hand
+        inventory = movement.inventory
         if order.unit_cost > 0:
             sku.cost_price = order.unit_cost
         order.sku_id = sku.id

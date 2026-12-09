@@ -1,0 +1,10 @@
+# 复制到 ~/.cloudflared/shop-platform.yml 并按你的 tunnel ID、域名修改
+tunnel: shop-platform-dev
+credentials-file: /Users/YOU/.cloudflared/SHOP_PLATFORM_TUNNEL_ID.json
+
+ingress:
+  - hostname: erp-api.yourdomain.com
+    service: http://127.0.0.1:5000
+  - hostname: erp.yourdomain.com
+    service: http://127.0.0.1:3000
+  - service: http_status:404

@@ -45,12 +45,39 @@ def test_parse_recognition_payload_keeps_visible_facts_and_drops_unknowns():
     assert fields["condition_grade"]["value"] == "A"
     assert fields["defects"]["value"] == "四角磨损：底角磨白"
     assert fields["logo_visible"]["value"] == "可见"
-    assert fields["description"]["value"] is None
+    assert fields["description"]["value"]
+    assert "Chanel" in fields["description"]["value"] or "香奈儿" in fields["description"]["value"]
+    assert "图片展示" not in fields["description"]["value"]
     assert parsed["authenticity"] == "UNKNOWN"
     assert parsed["defects"][0] == {"item": "四角磨损", "status": "观察到", "detail": "底角磨白"}
     assert parsed["defects"][1]["status"] == "未见"
     assert all(item["status"] == "未检查" for item in parsed["defects"][2:])
     assert len(parsed["defects"]) == 10
+
+
+def test_parse_recognition_payload_rewrites_image_caption_description():
+    text = """{
+      "title": "爱马仕 H 扣皮带",
+      "brand": "Hermès",
+      "category": "腰带",
+      "series": "Constance",
+      "model_name": "H Buckle Belt",
+      "appearance": {
+        "primary_color": {"value": "棕色", "basis": "visual"},
+        "material": {"value": "皮革", "basis": "visual"},
+        "structure": {"value": "针扣式", "basis": "visual"}
+      },
+      "condition_grade": "S",
+      "defects": [{"item": "四角磨损", "status": "未见", "detail": null}],
+      "description": "图片展示了一条卷曲放置的棕色皮革腰带，配有金色的H形金属扣头。",
+      "confidence": {"title": 0.9}
+    }"""
+    parsed = parse_recognition_payload(text)
+    description = parsed["fields"]["description"]["value"]
+    assert description
+    assert "图片展示" not in description
+    assert "Hermès" in description or "爱马仕" in description
+    assert "棕色" in description or "皮革" in description
 
 
 def test_parse_recognition_payload_does_not_invent_a_title():

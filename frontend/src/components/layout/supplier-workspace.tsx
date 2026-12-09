@@ -6,6 +6,7 @@ import { toast } from "sonner"
 
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -208,19 +209,19 @@ export function SupplierWorkspace() {
               value={query}
               onChange={(event) => { setQuery(event.target.value); setPage(1) }}
               placeholder="搜索供应商名称、联系人或电话..."
-              className="h-9 w-full rounded-md border bg-background pr-3 pl-9 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={cn(toolbarFieldClass, "w-full pr-3 pl-9")}
             />
           </div>
-          <select
-            aria-label="供应商状态"
+          <FilterSelect
+            label="供应商状态"
             value={status}
-            onChange={(event) => { setStatus(event.target.value); setPage(1) }}
-            className="h-9 rounded-md border bg-background px-3 text-sm"
-          >
-            <option value="all">全部状态</option>
-            <option value="active">启用</option>
-            <option value="disabled">停用</option>
-          </select>
+            onValueChange={(value) => { setStatus(value); setPage(1) }}
+            options={[
+              { value: "all", label: "全部状态", dot: "neutral" },
+              { value: "active", label: "启用", dot: "success" },
+              { value: "disabled", label: "停用", dot: "muted" },
+            ]}
+          />
         </div>
 
         {error ? (
@@ -320,15 +321,18 @@ export function SupplierWorkspace() {
 
             <div className="space-y-2">
               <Label htmlFor="supplier-status">状态</Label>
-              <select
+              <FilterSelect
                 id="supplier-status"
+                label="状态"
                 value={form.status}
-                onChange={(event) => setForm((current) => ({ ...current, status: event.target.value as SupplierStatus }))}
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-              >
-                <option value="active">启用</option>
-                <option value="disabled">停用</option>
-              </select>
+                highlight={false}
+                onValueChange={(value) => setForm((current) => ({ ...current, status: value as SupplierStatus }))}
+                className="w-full"
+                options={[
+                  { value: "active", label: "启用", dot: "success" },
+                  { value: "disabled", label: "停用", dot: "muted" },
+                ]}
+              />
             </div>
 
             <div className="space-y-2">

@@ -2,6 +2,7 @@ import type { ReactElement } from "react"
 
 import { CatalogTaxonomyWorkspace } from "@/components/layout/catalog-taxonomy-workspace"
 import { CollectionWorkspace } from "@/components/layout/collection-workspace"
+import { InventoryWorkspace } from "@/components/layout/inventory-workspace"
 import { OrdersWorkspace } from "@/components/layout/orders-workspace"
 import { PlatformWorkspace } from "@/components/layout/platform-workspace"
 import { ProductCreateWorkspace } from "@/components/layout/product-create-workspace"
@@ -80,6 +81,10 @@ const registrations: WorkspaceRegistration[] = [
     paths: ["/platforms"],
     render: () => <PlatformWorkspace />,
   },
+  {
+    paths: ["/inventory", "/inventory/logs", "/inventory/adjust", "/inventory/stocktake", "/inventory/alerts"],
+    render: (pathname) => <InventoryWorkspace key={pathname} pathname={pathname} />,
+  },
 ]
 
 const exactWorkspaces = new Map<string, PathWorkspace>(
@@ -88,8 +93,8 @@ const exactWorkspaces = new Map<string, PathWorkspace>(
 
 /** 整组落到同一工作台的导航分组 */
 const groupWorkspaces: Record<string, PathWorkspace> = {
-  商品中心: (pathname) => <ProductWorkspace pathname={pathname} />,
-  订单中心: (pathname) => <OrdersWorkspace pathname={pathname} />,
+  商品管理: (pathname) => <ProductWorkspace pathname={pathname} />,
+  订单管理: (pathname) => <OrdersWorkspace pathname={pathname} />,
 }
 
 export function isProductDetail(pathname: string) {
