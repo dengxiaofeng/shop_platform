@@ -1,0 +1,12 @@
+biz_line,id,name,external
+shoes_apparel,20,未使用,
+shoes_apparel,80,已使用,
+bags_watches,20,基本未使用,9.9新、9.8新
+bags_watches,50,偶尔使用,9.5新、9.0新
+bags_watches,60,日常使用,8.5新
+3c,10,全新,
+3c,20,99新,
+3c,40,95新,
+3c,60,9成新,
+3c,80,8成新,
+3c,100,7成新,

@@ -10,6 +10,8 @@ _REDIS = _SETTINGS.get("redis") or {}
 _CELERY = _SETTINGS.get("celery") or {}
 _S3 = _SETTINGS.get("s3") or {}
 _CORS = _SETTINGS.get("cors") or {}
+_PRODUCT_MEDIA = _SETTINGS.get("product_media") or {}
+_COS_MEDIA = _PRODUCT_MEDIA.get("cos") if isinstance(_PRODUCT_MEDIA.get("cos"), dict) else {}
 _ADMIN = _SETTINGS.get("admin") or {}
 _MINIPROGRAM = _SETTINGS.get("miniprogram") or {}
 _FEN95 = _SETTINGS.get("fen95") or {}
@@ -38,7 +40,16 @@ class Config:
     CELERY_RESULT_BACKEND = str(
         _CELERY.get("result_backend", "redis://127.0.0.1:6379/1")
     )
-    PRODUCT_MEDIA_ROOT = str(_APP.get("product_media_root") or BACKEND_ROOT / "media" / "product-images")
+    PRODUCT_MEDIA_ROOT = str(
+        _PRODUCT_MEDIA.get("local_root") or _APP.get("product_media_root") or BACKEND_ROOT / "media" / "product-images"
+    )
+    _pm_driver = str(_PRODUCT_MEDIA.get("driver") or "local").strip().lower()
+    PRODUCT_MEDIA_DRIVER = _pm_driver if _pm_driver in {"local", "cos", "both"} else "local"
+    PRODUCT_MEDIA = _PRODUCT_MEDIA
+    COS_SECRET_ID = str(_COS_MEDIA.get("secret_id", "")).strip()
+    COS_SECRET_KEY = str(_COS_MEDIA.get("secret_key", "")).strip()
+    COS_BUCKET = str(_COS_MEDIA.get("bucket", "")).strip()
+    COS_REGION = str(_COS_MEDIA.get("region", "")).strip()
     BRAND_MEDIA_ROOT = str(_APP.get("brand_media_root") or BACKEND_ROOT / "media" / "brand-logos")
     RECOGNITION_MEDIA_ROOT = str(
         _APP.get("recognition_media_root") or BACKEND_ROOT / "media" / "recognition"
@@ -50,7 +61,15 @@ class Config:
     S3_REGION = str(_S3.get("region", "us-east-1"))
     CORS_ORIGINS = [
         str(origin).strip()
-        for origin in (_CORS.get("origins") or ["http://localhost:3000"])
+        for origin in (
+            _CORS.get("origins")
+            or [
+                "http://localhost:3000",
+                "http://localhost:3001",
+                "http://127.0.0.1:3000",
+                "http://127.0.0.1:3001",
+            ]
+        )
         if str(origin).strip()
     ]
     ADMIN_USERNAME = str(_ADMIN.get("username", "admin"))

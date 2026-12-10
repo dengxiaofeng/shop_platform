@@ -38,9 +38,32 @@ s3:
   bucket: shop-platform
   region: us-east-1
 
+# 商品主图：本地目录与腾讯云 COS（密钥仅写在 config.yml，勿提交仓库）
+product_media:
+  # 首次安装默认值；运行后在「系统设置 → 上传与图片 → upload.product_storage」维护
+  driver: both
+  # local_root: backend/media/product-images
+  cos:
+    secret_id: replace_with_tencent_secret_id
+    secret_key: replace_with_tencent_secret_key
+    bucket: your-bucket-name-appid
+    region: ap-beijing
+    # 轻量对象存储一般与标准 COS 相同
+    endpoint: cos.ap-beijing.myqcloud.com
+    key_prefix: product-images/
+    # 桶「公有读私有写」时设为 true（eBay 等外链用永久 URL）
+    public_read: false
+    # 管理端 image_url：presigned | public | api
+    admin_url_mode: presigned
+    presigned_expires: 7200
+    # public_base_url: https://your-bucket.cos.ap-beijing.myqcloud.com
+
 cors:
   origins:
     - http://localhost:3000
+    - http://localhost:3001
+    - http://127.0.0.1:3000
+    - http://127.0.0.1:3001
 
 admin:
   username: admin

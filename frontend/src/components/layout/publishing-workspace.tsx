@@ -1,14 +1,17 @@
 "use client"
 
 import Link from "next/link"
-import { useSearchParams } from "next/navigation"
+import { useRouter, useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, Languages, Search, Store } from "lucide-react"
+import { toast } from "sonner"
 import { api } from "@/lib/api"
 import { stripHtmlText, type ListingTemplatePayload } from "@/lib/listing-template"
 import { parsePublishProductIds } from "@/lib/publishing-nav"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
+import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { FilterSelect } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
@@ -41,6 +44,7 @@ type Listing = {
   product_id: number
   product_title: string
   product_no: string
+  has_image?: boolean
   platform: string
   platform_code?: string
   shop: string
@@ -53,9 +57,18 @@ type Listing = {
   ebay_offer_id?: string | null
   ebay_listing_id?: string | null
   ebay_view_item_url?: string | null
+  published_at?: string | null
+  delisted_at?: string | null
+  last_error?: string | null
   updated_at: string | null
 }
-type Listings = { items: Listing[]; total: number }
+type Listings = {
+  items: Listing[]
+  total: number
+  page?: number
+  page_size?: number
+  platforms?: { code: string; name: string }[]
+}
 type ProductDetail = {
   id: number
   title: string
@@ -94,11 +107,28 @@ const statusLabels: Record<string, string> = {
   failed: "失败",
   unknown: "待核对",
   pending: "待同步",
+  listed: "已挂售",
+  delisted: "已下架",
+}
+
+function listingIsInactive(item: Listing) {
+  return item.desired_status === "inactive" || item.remote_status === "inactive" || item.remote_status === "delisted"
+}
+
+function listingCanUnpublish(item: Listing) {
+  if (listingIsInactive(item)) return false
+  const remote = (item.remote_status || "").toLowerCase()
+  return ["active", "pending", "failed", "unknown", "listed"].includes(remote)
+}
+
+function formatListingTime(value: string | null | undefined) {
+  if (!value) return "—"
+  return value.slice(0, 16).replace("T", " ")
 }
 
 const PLATFORM_HINT: Record<string, string> = {
   wechat_mp: "中文标题与 CNY 售价，同步至小程序店铺。",
-  fen95: "使用商品内 fen95_publish 配置；需 https 图与类目。",
+  fen95: "自动带出商品 95分类目/品牌/成色（成色按类目业务线映射），价格自动调整为 9 结尾；需至少 2 张 https 图，可在商品属性 fen95_publish 覆盖。",
   ebay: "英文标题与描述、USD 售价；店铺须配置类目与 Business Policy ID，图片需公网 https 链接。",
   hongbulin: "中文标题与 CNY 售价，挂售稿保存后待平台同步。",
 }
@@ -173,7 +203,7 @@ function productFromDetail(detail: ProductDetail): Product {
 
 function productAttributeEntries(product: Product) {
   return [
-    { label: "分类", value: product.category },
+    { label: "类目", value: product.category },
     { label: "品牌", value: product.brand },
     { label: "系列", value: product.series },
     { label: "颜色", value: product.color },
@@ -237,7 +267,10 @@ function PlatformLangBadge({ code }: { code: string }) {
 }
 
 export function PublishingWorkspace({ pathname }: { pathname: string }) {
+  const router = useRouter()
   const searchParams = useSearchParams()
+  const permissions = usePermissions()
+  const canUnpublish = permissions.includes("publishing.unpublish")
   const presetProductId = Number(searchParams.get("product_id") || "") || null
   const presetProductIds = useMemo(
     () => parsePublishProductIds(searchParams, presetProductId),
@@ -262,6 +295,13 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [error, setError] = useState("")
   const [descriptionPreviewKey, setDescriptionPreviewKey] = useState<string | null>(null)
   const [templateLoadingKey, setTemplateLoadingKey] = useState<string | null>(null)
+  const [listActingId, setListActingId] = useState<number | null>(null)
+  const [listPage, setListPage] = useState(1)
+  const [listPageSize, setListPageSize] = useState(10)
+  const [listQuery, setListQuery] = useState("")
+  const [listAppliedQuery, setListAppliedQuery] = useState("")
+  const [platformFilter, setPlatformFilter] = useState("all")
+  const [listPlatforms, setListPlatforms] = useState<{ code: string; name: string }[]>([])
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), query.trim() ? 300 : 0)
@@ -274,17 +314,23 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
 
   const presetIdsKey = presetProductIds.join(",")
 
+  const loadListings = useCallback(() => {
+    const params = new URLSearchParams({ page: String(listPage), page_size: String(listPageSize) })
+    if (listAppliedQuery.trim()) params.set("q", listAppliedQuery.trim())
+    if (platformFilter !== "all") params.set("platform_code", platformFilter)
+    return api<Listings>(`/platform-products?${params}`)
+  }, [listPage, listPageSize, listAppliedQuery, platformFilter])
+
   useEffect(() => {
+    if (isRecords) return
     let cancelled = false
-    const requests = isRecords
-      ? [api<Listings>("/platform-products")]
-      : [
-          api<Overview>("/publishing/overview"),
-          api<Products>(
-            `/products?status=available&origin=owned&page=${productPage}&q=${encodeURIComponent(debouncedQuery)}`,
-          ),
-        ]
-    Promise.all(requests)
+    setLoading(true)
+    Promise.all([
+      api<Overview>("/publishing/overview"),
+      api<Products>(
+        `/products?status=available&origin=owned&page=${productPage}&q=${encodeURIComponent(debouncedQuery)}`,
+      ),
+    ])
       .then((results) => {
         if (cancelled) return
         const failure = results.find((result) => result.code !== 0)
@@ -292,11 +338,8 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           setError(failure.message)
           return
         }
-        if (isRecords) setListings(results[0].data as Listings)
-        else {
-          setOverview(results[0].data as Overview)
-          setProducts(results[1].data as Products)
-        }
+        setOverview(results[0].data as Overview)
+        setProducts(results[1].data as Products)
         setError("")
       })
       .catch(() => {
@@ -309,6 +352,62 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       cancelled = true
     }
   }, [isRecords, debouncedQuery, productPage])
+
+  useEffect(() => {
+    if (!isRecords) return
+    let cancelled = false
+    setLoading(true)
+    loadListings()
+      .then((result) => {
+        if (cancelled) return
+        if (result.code !== 0) {
+          setError(result.message)
+          return
+        }
+        const data = result.data as Listings
+        setListings(data)
+        if (data.platforms) setListPlatforms(data.platforms)
+        setError("")
+      })
+      .catch(() => {
+        if (!cancelled) setError("无法加载挂售任务，请检查服务连接。")
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isRecords, loadListings])
+
+  useEffect(() => {
+    // 商品搜索防抖并回到第一页
+    const timer = window.setTimeout(() => {
+      setListPage(1)
+      setListAppliedQuery(listQuery.trim())
+    }, listQuery.trim() ? 300 : 0)
+    return () => window.clearTimeout(timer)
+  }, [listQuery])
+
+  useEffect(() => {
+    if (!isRecords) return
+    const hasRunning = (listings?.items || []).some(
+      (item) =>
+        item.desired_status === "publishing" ||
+        item.remote_status === "publishing" ||
+        item.remote_status === "pending",
+    )
+    if (!hasRunning) return
+    // 后台挂售任务执行期间自动刷新当前页，让状态从"挂售中"更新为成功/失败
+    const timer = window.setInterval(() => {
+      loadListings()
+        .then((result) => {
+          if (result.code === 0) setListings(result.data as Listings)
+        })
+        .catch(() => {})
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [isRecords, listings, loadListings])
 
   useEffect(() => {
     if (isRecords || !presetProductIds.length) return
@@ -332,15 +431,22 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   }, [isRecords, presetIdsKey])
 
   useEffect(() => {
-    if (presetPlatform) {
-      setSelectedPlatformCodes((current) => (current.includes(presetPlatform) ? current : [...current, presetPlatform]))
-    }
+    if (!presetPlatform) return
+    // 从商品库带入平台时锁定选择：只保留该平台，不允许再选其它平台
+    setSelectedPlatformCodes((current) =>
+      current.length === 1 && current[0] === presetPlatform ? current : [presetPlatform],
+    )
   }, [presetPlatform])
 
   const activePlatforms = useMemo(() => {
     if (!overview) return []
     return overview.platforms.filter((platform) => SELL_PLATFORM_CODES.includes(platform.code as (typeof SELL_PLATFORM_CODES)[number]))
   }, [overview])
+
+  const presetPlatformName = useMemo(
+    () => activePlatforms.find((platform) => platform.code === presetPlatform)?.name || presetPlatform,
+    [activePlatforms, presetPlatform],
+  )
 
   useEffect(() => {
     if (!overview) return
@@ -477,9 +583,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           if (!brand) issues.push(`${label}：请填写 Brand（eBay 类目必填）`)
           else if (hasCjk(brand)) issues.push(`${label}：Brand 不能含中文`)
         } else {
-          if (!draft.titleZh?.trim()) issues.push(`${label}：请填写中文挂售标题`)
-          const zhDesc = stripHtmlText(draft.descriptionZh?.trim() || "")
-          if (zhDesc.length < 10) issues.push(`${label}：中文详情至少 10 个字符（可套用图文模版）`)
+          if (!draft.titleZh?.trim()) issues.push(`${label}：请填写中文挂售标 题`)
+          // 95分 挂售不使用商品详情（图文 HTML），无需校验
+          if (target.platform.code !== "fen95") {
+            const zhDesc = stripHtmlText(draft.descriptionZh?.trim() || "")
+            if (zhDesc.length < 10) issues.push(`${label}：中文详情至少 10 个字 符（可套用图文模版）`)
+          }
         }
       }
     }
@@ -487,7 +596,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   }, [accountMap, chosen, drafts, selectedAccounts])
 
   const blockers = [
-    selectedPlatformCodes.length === 0 ? "选择至少一个挂售平台" : null,
+    selectedPlatformCodes.length === 0 ? "选择一个挂售平台" : null,
     selectedProductIds.length === 0 ? "选择至少一件商品" : null,
     selectedAccounts.length === 0 ? "所选平台需至少有一个已启用店铺" : null,
     ...listingIssues,
@@ -496,12 +605,14 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const planCount = selectedProductIds.length * selectedAccounts.length
   const productTotal = products?.total ?? 0
   const productPageCount = Math.max(1, Math.ceil(productTotal / PRODUCT_PAGE_SIZE))
+  const listTotal = listings?.total ?? 0
+  const listTotalPages = Math.max(1, Math.ceil(listTotal / listPageSize))
+  const hasListFilters = listAppliedQuery.trim() !== "" || platformFilter !== "all"
 
   function togglePlatform(code: string) {
-    setSelectedPlatformCodes((current) => {
-      if (current.includes(code)) return current.filter((item) => item !== code)
-      return [...current, code]
-    })
+    if (presetPlatform && code !== presetPlatform) return
+    // 挂售一次只能选择一个平台：点击其它平台直接替换，点击已选平台取消
+    setSelectedPlatformCodes((current) => (current.includes(code) ? [] : [code]))
   }
 
   function toggleAccount(accountId: number, checked: boolean) {
@@ -513,7 +624,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     const key = draftKey(productId, accountId)
     setTemplateLoadingKey(key)
     try {
-      const result = await api<ListingTemplatePayload>(`/products/${productId}/listing-template?lang=${lang}`)
+      const result = await api<ListingTemplatePayload>(
+        `/products/${productId}/listing-template?lang=${lang}${lang === "en" ? "&translate=1" : ""}`,
+      )
       if (result.code !== 0 || !result.data) {
         setError(result.message || "无法生成图文模版")
         return
@@ -533,6 +646,16 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       }
       if (data.needs_public_images && !data.image_urls.length) {
         setError("模版已生成，但缺少公网图片链接。请配置 cloudflare_tunnel.public_api_url 或手动补充 https 商品图。")
+      } else if (lang === "en" && data.translation_error) {
+        setError(`AI 翻译未生效：${data.translation_error}。已回退为省略含中文字段，请在系统设置中检查 AI 模型配置。`)
+      } else if (lang === "en" && data.en_fields_omitted?.length) {
+        setError(
+          `英文模版缺少以下字段（无英文且 AI 未翻译）：${data.en_fields_omitted.join("、")}。可在商品 attributes.listing_en 中配置英文规格。`,
+        )
+      } else if (lang === "en" && data.contains_cjk) {
+        setError("英文模版仍含中文，请检查并修改为纯英文后再提交 eBay。")
+      } else {
+        setError("")
       }
       setDescriptionPreviewKey(key)
     } catch {
@@ -645,13 +768,16 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         return {
           ...base,
           title: draft.titleZh.trim(),
-          description_html: draft.descriptionZh.trim() || undefined,
+          // 95分 挂售不使用商品详情（图文 HTML）
+          ...(target.platform.code === "fen95"
+            ? {}
+            : { description_html: draft.descriptionZh.trim() || undefined }),
           image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
         }
       }),
     )
     try {
-      const result = await api<{ results?: { ok: boolean; error?: string }[] }>("/publishing/tasks", {
+      const result = await api<{ queued?: number; task_id?: string }>("/publishing/tasks", {
         method: "POST",
         body: JSON.stringify({ items }),
       })
@@ -659,27 +785,113 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         setError(result.message || "挂售提交失败")
         return
       }
-      const results = result.data?.results || []
-      const failed = results.filter((row) => !row.ok)
-      const succeeded = results.length - failed.length
-      if (failed.length) {
-        setError(
-          succeeded
-            ? `已成功 ${succeeded} 条，失败 ${failed.length} 条：${failed[0]?.error || "请检查各平台必填项"}`
-            : `挂售失败：${failed[0]?.error || "请检查各平台必填项"}`,
-        )
-        if (succeeded) {
-          setSelectedProductMap({})
-          setDrafts({})
-        }
-        return
-      }
+      const queued = result.data?.queued ?? items.length
       setSelectedProductMap({})
       setDrafts({})
+      toast.success(`已提交 ${queued} 条挂售任务，正在后台处理`)
+      router.push("/publishing/records")
     } catch {
       setError("无法提交挂售任务")
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  async function unpublishListing(item: Listing) {
+    if (!window.confirm(`确认下架「${item.product_title}」在 ${item.platform} 的挂售？`)) return
+    setListActingId(item.id)
+    try {
+      const result = await api<{ listing_id: number; remote_status: string }>("/platform-products/unpublish", {
+        method: "POST",
+        body: JSON.stringify({ listing_id: item.id }),
+      })
+      if (result.code !== 0) {
+        toast.error(result.message || "下架失败")
+        return
+      }
+      setListings((current) =>
+        current
+          ? {
+              ...current,
+              items: current.items.map((row) =>
+                row.id === item.id
+                  ? {
+                      ...row,
+                      desired_status: "inactive",
+                      remote_status: result.data?.remote_status || "inactive",
+                      delisted_at: new Date().toISOString(),
+                    }
+                  : row,
+              ),
+            }
+          : current,
+      )
+      toast.success("已下架")
+    } catch {
+      toast.error("下架失败，请检查网络连接")
+    } finally {
+      setListActingId(null)
+    }
+  }
+
+  async function republishListing(item: Listing) {
+    if (!window.confirm(`确认重新上架「${item.product_title}」到 ${item.platform}？`)) return
+    setListActingId(item.id)
+    try {
+      const result = await api<{ listing_id: number; remote_status: string }>("/platform-products/republish", {
+        method: "POST",
+        body: JSON.stringify({ listing_id: item.id }),
+      })
+      if (result.code !== 0) {
+        toast.error(result.message || "重新上架失败")
+        return
+      }
+      setListings((current) =>
+        current
+          ? {
+              ...current,
+              items: current.items.map((row) =>
+                row.id === item.id
+                  ? {
+                      ...row,
+                      desired_status: "active",
+                      remote_status: result.data?.remote_status || "pending",
+                      published_at: new Date().toISOString(),
+                      delisted_at: null,
+                    }
+                  : row,
+              ),
+            }
+          : current,
+      )
+      toast.success("已重新上架")
+    } catch {
+      toast.error("重新上架失败，请检查网络连接")
+    } finally {
+      setListActingId(null)
+    }
+  }
+
+  async function deleteListing(item: Listing) {
+    if (!window.confirm(`确定删除「${item.product_title}」在 ${item.platform} 的挂售任务？删除后不可恢复。`)) return
+    setListActingId(item.id)
+    try {
+      const result = await api<{ listing_id: number }>(`/platform-products/${item.id}`, { method: "DELETE" })
+      if (result.code !== 0) {
+        toast.error(result.message || "删除失败")
+        return
+      }
+      setListings((current) =>
+        current
+          ? { ...current, items: current.items.filter((row) => row.id !== item.id), total: Math.max(0, current.total - 1) }
+          : current,
+      )
+      if (listings && listings.items.length === 1 && listPage > 1) setListPage(listPage - 1)
+      toast.success("挂售任务已删除")
+    } catch {
+      toast.error("删除失败，请检查网络连接")
+    } finally {
+      setListActingId(null)
     }
   }
 
@@ -688,7 +900,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">渠道挂售</p>
-          <h1 className="mt-1 font-serif text-2xl font-medium tracking-tight">{isRecords ? "挂售记录" : "多平台挂售"}</h1>
+          <h1 className="mt-1 font-serif text-2xl font-medium tracking-tight">{isRecords ? "挂售任务" : "多平台挂售"}</h1>
           <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
             {isRecords
               ? "按店铺查看各渠道挂售状态与远端结果。"
@@ -699,7 +911,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           href={isRecords ? "/publishing" : "/publishing/records"}
           className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-2 text-sm hover:bg-muted"
         >
-          {isRecords ? "返回多平台挂售" : "查看挂售记录"}
+          {isRecords ? "返回多平台挂售" : "查看挂售任务"}
           <ChevronRight className="size-4" />
         </Link>
       </div>
@@ -711,15 +923,43 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       ) : isRecords ? (
         <section className="overflow-hidden rounded-xl border bg-card">
           <div className="border-b px-5 py-4">
-            <h2 className="text-sm font-semibold">全部挂售</h2>
-            <p className="mt-1 text-xs text-muted-foreground">期望状态与平台实际状态分列展示。</p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">全部挂售任务</h2>
+                <p className="mt-1 text-xs text-muted-foreground">期望状态与平台实际状态分列展示。</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={listQuery}
+                    onChange={(event) => setListQuery(event.target.value)}
+                    placeholder="搜索商品名称或编号"
+                    className="h-9 w-60 pl-9"
+                  />
+                </div>
+                <FilterSelect
+                  label="平台"
+                  value={platformFilter}
+                  onValueChange={(value) => {
+                    setPlatformFilter(value)
+                    setListPage(1)
+                  }}
+                  options={[
+                    { value: "all", label: "全部平台" },
+                    ...listPlatforms.map((platform) => ({ value: platform.code, label: platform.name })),
+                  ]}
+                  highlight={platformFilter !== "all"}
+                />
+              </div>
+            </div>
           </div>
           {listings?.items.length ? (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[780px] text-left text-sm">
+              <table className="w-full min-w-[1080px] text-left text-sm">
                 <thead className="border-b bg-muted/30 text-xs text-muted-foreground">
                   <tr>
-                    {["商品", "平台 / 店铺", "期望状态", "平台状态", "价格", "平台刊登 ID"].map((name) => (
+                    {["商品", "平台 / 店铺", "期望状态", "平台状态", "价格", "上架时间", "下架时间", "平台刊登 ID", "操作"].map((name) => (
                       <th key={name} className="px-5 py-3 font-medium">
                         {name}
                       </th>
@@ -730,20 +970,38 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                   {listings.items.map((item) => (
                     <tr key={item.id}>
                       <td className="px-5 py-3">
-                        <Link href={`/products/${item.product_id}`} className="font-medium hover:underline">
-                          {item.product_title}
-                        </Link>
-                        <p className="text-xs text-muted-foreground">{item.product_no}</p>
+                        <div className="flex items-center gap-3">
+                          <ProductThumbnail id={item.product_id} hasImage={Boolean(item.has_image)} />
+                          <div className="min-w-0">
+                            <Link href={`/products/${item.product_id}`} className="font-medium hover:underline">
+                              {item.product_title}
+                            </Link>
+                            <p className="text-xs text-muted-foreground">{item.product_no}</p>
+                          </div>
+                        </div>
                       </td>
                       <td className="px-5 py-3">
                         {item.platform}
                         <p className="text-xs text-muted-foreground">{item.shop}</p>
                       </td>
                       <td className="px-5 py-3">{statusLabels[item.desired_status] || item.desired_status}</td>
-                      <td className="px-5 py-3">{statusLabels[item.remote_status] || item.remote_status}</td>
+                      <td className="px-5 py-3">
+                        <div className="flex flex-col gap-1">
+                          <span className={cn((item.remote_status === "failed" || item.desired_status === "failed") && "text-destructive")}>
+                            {statusLabels[item.remote_status] || item.remote_status}
+                          </span>
+                          {(item.remote_status === "failed" || item.desired_status === "failed") && item.last_error ? (
+                            <p className="max-w-[200px] truncate text-xs text-destructive" title={item.last_error}>
+                              {item.last_error}
+                            </p>
+                          ) : null}
+                        </div>
+                      </td>
                       <td className="px-5 py-3 tabular-nums">
                         {item.currency} {Number(item.price).toFixed(2)}
                       </td>
+                      <td className="px-5 py-3 text-xs text-muted-foreground">{formatListingTime(item.published_at)}</td>
+                      <td className="px-5 py-3 text-xs text-muted-foreground">{formatListingTime(item.delisted_at)}</td>
                       <td className="px-5 py-3 text-muted-foreground">
                         {item.platform_code === "ebay" || item.ebay_listing_id || item.ebay_view_item_url ? (
                           <div className="space-y-1 text-xs">
@@ -768,6 +1026,43 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                           item.external_listing_id || "—"
                         )}
                       </td>
+                      <td className="px-5 py-3">
+                        {listingIsInactive(item) ? (
+                          <div className="flex items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={listActingId === item.id}
+                              onClick={() => void republishListing(item)}
+                            >
+                              重新上架
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="text-destructive hover:text-destructive"
+                              disabled={listActingId === item.id}
+                              onClick={() => void deleteListing(item)}
+                            >
+                              删除
+                            </Button>
+                          </div>
+                        ) : canUnpublish && listingCanUnpublish(item) ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={listActingId === item.id}
+                            onClick={() => void unpublishListing(item)}
+                          >
+                            下架
+                          </Button>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -776,10 +1071,49 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           ) : (
             <div className="flex min-h-56 flex-col items-center justify-center text-center">
               <Store className="size-7 text-muted-foreground" />
-              <p className="mt-3 text-sm font-medium">暂无挂售记录</p>
-              <p className="mt-1 text-xs text-muted-foreground">完成店铺接入后，可在多平台挂售工作台提交挂售。</p>
+              <p className="mt-3 text-sm font-medium">{hasListFilters ? "没有符合条件的挂售任务" : "暂无挂售任务"}</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {hasListFilters ? "试试调整搜索关键词或平台筛选。" : "完成店铺接入后，可在多平台挂售工作台提交挂售。"}
+              </p>
             </div>
           )}
+          {listTotal > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-sm">
+              <span className="text-muted-foreground">共 {listTotal} 条</span>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={listPage <= 1 || loading}
+                  onClick={() => setListPage(listPage - 1)}
+                  className="rounded border px-3 py-1 disabled:opacity-40"
+                >
+                  上一页
+                </button>
+                <span className="tabular-nums">
+                  {listPage} / {listTotalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={listPage >= listTotalPages || loading}
+                  onClick={() => setListPage(listPage + 1)}
+                  className="rounded border px-3 py-1 disabled:opacity-40"
+                >
+                  下一页
+                </button>
+                <FilterSelect
+                  label="每页条数"
+                  value={String(listPageSize)}
+                  highlight={false}
+                  onValueChange={(value) => {
+                    setListPageSize(Number(value))
+                    setListPage(1)
+                  }}
+                  className="h-8 min-w-24"
+                  options={[10, 20, 50].map((size) => ({ value: String(size), label: `${size} 条/页` }))}
+                />
+              </div>
+            </div>
+          ) : null}
         </section>
       ) : (
         <>
@@ -788,12 +1122,15 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               <Step
                 number={1}
                 title="选择挂售平台与店铺"
-                hint="勾选平台后默认选中其下已启用店铺；多店铺时可单独取消。eBay 使用英文刊登。"
+                hint={presetPlatform
+                  ? `已从商品库指定「${presetPlatformName}」平台，不能选择其它平台；确认店铺后填写配置即可。`
+                  : "挂售一次只能选择一个平台；选择平台后默认勾选其下已启用店铺，多店铺时可单独取消。eBay 使用英文刊登。"}
               >
                 <div className="grid gap-3 sm:grid-cols-2">
                   {activePlatforms.map((platform) => {
                     const selected = selectedPlatformCodes.includes(platform.code)
                     const enabledAccounts = platform.accounts.filter((account) => account.status === "enabled")
+                    const locked = Boolean(presetPlatform) && platform.code !== presetPlatform
                     return (
                       <div
                         key={platform.id}
@@ -801,12 +1138,14 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                           "rounded-xl border p-4 transition-colors",
                           selected ? "border-foreground/30 bg-muted/30 ring-1 ring-foreground/10" : "",
                           presetPlatform === platform.code && selected && "border-primary/40",
+                          locked && "opacity-55",
                         )}
                       >
                         <button
                           type="button"
+                          disabled={locked}
                           onClick={() => togglePlatform(platform.code)}
-                          className={cn("w-full text-left", !selected && "hover:opacity-90")}
+                          className={cn("w-full text-left", !selected && !locked && "hover:opacity-90", locked && "cursor-not-allowed")}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <p className="font-medium">{platform.name}</p>
@@ -815,7 +1154,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                           <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{PLATFORM_HINT[platform.code]}</p>
                           {!selected && (
                             <p className="mt-3 text-xs text-muted-foreground">
-                              {enabledAccounts.length ? `${enabledAccounts.length} 个可用店铺` : "暂无已启用店铺"}
+                              {locked
+                                ? `已指定挂售平台，仅可选择「${presetPlatformName}」`
+                                : enabledAccounts.length ? `${enabledAccounts.length} 个可用店铺` : "暂无已启用店铺"}
                             </p>
                           )}
                         </button>
@@ -1052,7 +1393,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                             disabled={templateLoadingKey === key}
                                             onClick={() => void applyListingTemplate(product.id, accountId, "en")}
                                           >
-                                            {templateLoadingKey === key ? "生成中…" : "套用英文图文模版"}
+                                            {templateLoadingKey === key ? "翻译生成中…" : "AI 翻译生成英文模版"}
                                           </Button>
                                           <Button
                                             type="button"
@@ -1108,6 +1449,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                         placeholder={product.title}
                                       />
                                     </div>
+                                    {target.platform.code === "fen95" ? null : (
                                     <div className="space-y-1.5 sm:col-span-2">
                                       <div className="flex flex-wrap items-center justify-between gap-2">
                                         <Label htmlFor={`${key}-desc-zh`}>商品详情（图文 HTML）</Label>
@@ -1147,6 +1489,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                         />
                                       ) : null}
                                     </div>
+                                    )}
                                     <div className="space-y-1.5">
                                       <div className="flex flex-wrap items-baseline justify-between gap-2">
                                         <Label htmlFor={`${key}-price-zh`}>售价 ({target.account.currency || "CNY"})</Label>
@@ -1213,12 +1556,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                   )}
                 </div>
                 <div className="mt-5 border-t pt-5 text-xs leading-relaxed text-muted-foreground">
-                  <p>小程序 / 95分：走接口挂售；95分 类目与图片请在商品属性 fen95_publish 中维护。</p>
+                  <p>小程序 / 95分：走接口挂售；95分 自动使用商品类目、品牌与成色（按类目业务线映射），可在商品属性 fen95_publish 覆盖尺码/配件/货号/留言/还价/瑕疵图/属性列表。</p>
                   <p className="mt-2">eBay：仅接受英文标题与描述，提交后状态为「待同步」直至正式 API 对接完成。</p>
                   <p className="mt-2">红布林：保存中文挂售稿，待人工或后续接口同步。</p>
                 </div>
                 <Button type="button" className="mt-4 w-full" disabled={!canSubmit || submitting} onClick={() => void submitPublishing()}>
-                  {submitting ? "提交中…" : `提交 ${planCount || ""} 条挂售`}
+                  {submitting ? "提交中…" : `提交 ${planCount || ""} 条挂售任务`}
                 </Button>
               </section>
             </div>

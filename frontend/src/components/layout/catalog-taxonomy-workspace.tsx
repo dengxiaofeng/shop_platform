@@ -1,8 +1,8 @@
 "use client"
 
 import Link from "next/link"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { FolderTree, Loader2, Pencil, Plus, Search, Tag, Upload } from "lucide-react"
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { ChevronRight, FolderTree, Loader2, Pencil, Plus, Search, Tag, Upload } from "lucide-react"
 import { toast } from "sonner"
 
 import { CategorySearchSelect } from "@/components/layout/category-search-select"
@@ -32,6 +32,8 @@ type BrandRow = {
   status: string
   product_count: number
   has_logo?: boolean
+  fen95_ids?: number[]
+  fen95_categories?: string
 }
 
 type CategoryRow = {
@@ -251,7 +253,7 @@ function TaxonomyMetrics({
           { label: "已关联商品", value: linkedProducts },
         ]
       : [
-          { label: "分类总数", value: total },
+          { label: "类目总数", value: total },
           { label: "已启用", value: summary?.enabled },
           { label: "已关联商品", value: linkedProducts },
         ]
@@ -296,13 +298,15 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const [formParentId, setFormParentId] = useState<number | null>(null)
   const [formSort, setFormSort] = useState("0")
 
-  const title = mode === "brands" ? "品牌" : "商品分类"
+  const title = mode === "brands" ? "品牌" : "商品类目"
 
   const load = useCallback(() => {
     setLoading(true)
     const params = new URLSearchParams({ status })
-    params.set("page", String(page))
-    params.set("page_size", String(TAXONOMY_PAGE_SIZE))
+    if (mode === "brands") {
+      params.set("page", String(page))
+      params.set("page_size", String(TAXONOMY_PAGE_SIZE))
+    }
     if (query.trim()) params.set("q", query.trim())
     const path = mode === "brands" ? `/brands?${params}` : `/categories?${params}`
     return api<BrandList | CategoryList>(path)
@@ -337,6 +341,100 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const summary = mode === "brands" ? brands?.summary : categories?.summary
   const linkedProducts = useMemo(() => items.reduce((sum, row) => sum + row.product_count, 0), [items])
   const taxonomyTotalPages = useMemo(() => Math.max(1, Math.ceil(total / TAXONOMY_PAGE_SIZE)), [total])
+  const [collapsedCategoryIds, setCollapsedCategoryIds] = useState<Set<number>>(new Set())
+
+  const categoryTree = useMemo(() => {
+    const rows = (categories?.items ?? []) as CategoryRow[]
+    const roots = rows
+      .filter((row) => !row.parent_id)
+      .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
+    const childrenMap = new Map<number, CategoryRow[]>()
+    rows
+      .filter((row) => row.parent_id)
+      .forEach((row) => {
+        const list = childrenMap.get(row.parent_id as number) ?? []
+        list.push(row)
+        childrenMap.set(row.parent_id as number, list)
+      })
+    childrenMap.forEach((list) => list.sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)))
+    return { roots, childrenMap }
+  }, [categories])
+
+  const toggleCategory = useCallback((id: number) => {
+    setCollapsedCategoryIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
+
+  const renderCategoryRow = (category: CategoryRow, level: number, childCount: number) => {
+    const isCollapsed = collapsedCategoryIds.has(category.id)
+    return (
+      <tr key={category.id} className="hover:bg-muted/20">
+        <td className="px-5 py-3">
+          <span className={`flex items-center gap-2 ${level > 0 ? "pl-8" : ""}`}>
+            {childCount > 0 ? (
+              <button
+                type="button"
+                aria-label={isCollapsed ? "展开" : "收起"}
+                className="rounded p-0.5 text-muted-foreground hover:bg-muted"
+                onClick={() => toggleCategory(category.id)}
+              >
+                <ChevronRight className={`size-4 transition-transform ${isCollapsed ? "" : "rotate-90"}`} />
+              </button>
+            ) : level === 0 ? (
+              <FolderTree className="size-4 shrink-0 text-muted-foreground" />
+            ) : (
+              <span className="inline-block size-4 shrink-0" />
+            )}
+            <span className={level > 0 ? "text-muted-foreground" : "font-medium"}>{category.name}</span>
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] ${
+                level > 0 ? "bg-muted text-muted-foreground" : "bg-primary/10 text-primary"
+              }`}
+            >
+              {level === 0 ? "一级" : "二级"}
+            </span>
+            {level === 0 && childCount > 0 ? (
+              <span className="text-[10px] text-muted-foreground">{childCount} 个子类</span>
+            ) : null}
+          </span>
+        </td>
+        <td className="px-5 py-3 font-mono text-xs text-muted-foreground">
+          {category.code.startsWith("fen95-") ? category.code.slice(6) : category.code}
+        </td>
+        <td className="px-5 py-3 text-muted-foreground">{category.parent_name || "—"}</td>
+        <td className="px-5 py-3 tabular-nums text-muted-foreground">{category.sort_order}</td>
+        <td className="px-5 py-3">
+          <StatusBadge status={category.status} />
+        </td>
+        <td className="px-5 py-3 text-right tabular-nums">{category.product_count}</td>
+        <td className="px-5 py-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {canCreate ? (
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
+                onClick={() => openCategoryDialog(category)}
+              >
+                <Pencil className="size-3.5" />
+                编辑
+              </button>
+            ) : null}
+            {category.product_count > 0 ? (
+              <Link href={`/products?category_id=${category.id}`} className="text-sm text-primary hover:underline">
+                查看商品
+              </Link>
+            ) : canCreate ? null : (
+              <span className="text-sm text-muted-foreground">—</span>
+            )}
+          </div>
+        </td>
+      </tr>
+    )
+  }
 
   useEffect(() => {
     if (!formLogoFile) {
@@ -424,7 +522,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   async function handleCategorySubmit(event: React.FormEvent) {
     event.preventDefault()
     if (!formName.trim()) {
-      toast.error("请填写分类名称")
+      toast.error("请填写类目名称")
       return
     }
     setSaving(true)
@@ -445,7 +543,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
         toast.error(result.message || "保存失败")
         return
       }
-      toast.success(editingCategory ? "分类已更新" : "分类已创建")
+      toast.success(editingCategory ? "类目已更新" : "类目已创建")
       setCategoryDialogOpen(false)
       resetCategoryForm()
       if (page === 1) await load()
@@ -471,7 +569,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
               aria-label={`搜索${title}`}
               value={query}
               onChange={(event) => { setQuery(event.target.value); setPage(1) }}
-              placeholder={mode === "brands" ? "按名称搜索品牌…" : "按名称或编码搜索分类…"}
+              placeholder={mode === "brands" ? "按名称搜索品牌…" : "按名称或编码搜索类目…"}
               className={cn(toolbarFieldClass, "w-full pr-3 pl-9")}
             />
           </div>
@@ -491,7 +589,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
               }}
             >
               <Plus className="size-4" />
-              {mode === "brands" ? "新建品牌" : "新建分类"}
+              {mode === "brands" ? "新建品牌" : "新建类目"}
             </Button>
           ) : null}
         </div>
@@ -506,12 +604,14 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
         ) : mode === "brands" ? (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] text-left text-sm">
+              <table className="w-full min-w-[860px] text-left text-sm">
                 <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
                   <tr>
                     <th className="px-5 py-3 font-medium">Logo</th>
                     <th className="px-5 py-3 font-medium">品牌</th>
                     <th className="px-5 py-3 font-medium">规范名</th>
+                    <th className="px-5 py-3 font-medium">95分ID</th>
+                    <th className="px-5 py-3 font-medium">95类目目</th>
                     <th className="px-5 py-3 font-medium">状态</th>
                     <th className="px-5 py-3 text-right font-medium">商品数</th>
                     <th className="px-5 py-3 font-medium">操作</th>
@@ -525,6 +625,20 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                       </td>
                       <td className="px-5 py-3 font-medium">{brand.name}</td>
                       <td className="px-5 py-3 font-mono text-xs text-muted-foreground">{brand.normalized_name}</td>
+                      <td className="px-5 py-3 font-mono text-xs">
+                        {brand.fen95_ids?.length ? (
+                          <span className="text-foreground">{brand.fen95_ids.join(" / ")}</span>
+                        ) : (
+                          <span className="text-muted-foreground">未匹配</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-xs">
+                        {brand.fen95_categories ? (
+                          <span className="text-foreground">{brand.fen95_categories.replace(/、/g, " / ")}</span>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </td>
                       <td className="px-5 py-3">
                         <StatusBadge status={brand.status} />
                       </td>
@@ -584,8 +698,8 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
               <table className="w-full min-w-[880px] text-left text-sm">
                 <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
                   <tr>
-                    <th className="px-5 py-3 font-medium">分类</th>
-                    <th className="px-5 py-3 font-medium">编码</th>
+                    <th className="px-5 py-3 font-medium">类目名称</th>
+                    <th className="px-5 py-3 font-medium">95分类目ID</th>
                     <th className="px-5 py-3 font-medium">上级</th>
                     <th className="px-5 py-3 font-medium">排序</th>
                     <th className="px-5 py-3 font-medium">状态</th>
@@ -594,71 +708,42 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                   </tr>
                 </thead>
                 <tbody className="divide-y">
-                  {(items as CategoryRow[]).map((category) => (
-                      <tr key={category.id} className="hover:bg-muted/20">
-                        <td className="px-5 py-3">
-                          <span className="flex items-center gap-2 font-medium">
-                            <FolderTree className="size-4 shrink-0 text-muted-foreground" />
-                            {category.name}
-                          </span>
-                        </td>
-                        <td className="px-5 py-3 font-mono text-xs text-muted-foreground">{category.code}</td>
-                        <td className="px-5 py-3 text-muted-foreground">{category.parent_name || "—"}</td>
-                        <td className="px-5 py-3 tabular-nums text-muted-foreground">{category.sort_order}</td>
-                        <td className="px-5 py-3">
-                          <StatusBadge status={category.status} />
-                        </td>
-                        <td className="px-5 py-3 text-right tabular-nums">{category.product_count}</td>
-                        <td className="px-5 py-3">
-                          <div className="flex flex-wrap items-center gap-3">
-                            {canCreate ? (
-                              <button
-                                type="button"
-                                className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
-                                onClick={() => openCategoryDialog(category)}
-                              >
-                                <Pencil className="size-3.5" />
-                                编辑
-                              </button>
-                            ) : null}
-                            {category.product_count > 0 ? (
-                              <Link href={`/products?category_id=${category.id}`} className="text-sm text-primary hover:underline">
-                                查看商品
-                              </Link>
-                            ) : canCreate ? null : (
-                              <span className="text-sm text-muted-foreground">—</span>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                  ))}
+                  {query.trim() || !categoryTree.roots.length
+                    ? (items as CategoryRow[]).map((category) =>
+                        renderCategoryRow(category, category.parent_id ? 1 : 0, 0),
+                      )
+                    : categoryTree.roots.map((root) => {
+                        const children = categoryTree.childrenMap.get(root.id) ?? []
+                        return (
+                          <Fragment key={root.id}>
+                            {renderCategoryRow(root, 0, children.length)}
+                            {collapsedCategoryIds.has(root.id)
+                              ? null
+                              : children.map((child) => renderCategoryRow(child, 1, 0))}
+                          </Fragment>
+                        )
+                      })}
                 </tbody>
               </table>
             </div>
             {!items.length ? (
               <div className="flex min-h-48 flex-col items-center justify-center text-center">
                 <FolderTree className="size-6 text-muted-foreground" />
-                <p className="mt-3 text-sm text-muted-foreground">暂无匹配分类</p>
+                <p className="mt-3 text-sm text-muted-foreground">暂无匹配类目</p>
                 {canCreate ? (
                   <Button type="button" variant="outline" size="sm" className="mt-4" onClick={() => openCategoryDialog()}>
-                    新建分类
+                    新建类目
                   </Button>
                 ) : null}
               </div>
             ) : null}
             {total > 0 ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3 text-sm">
-                <span className="text-muted-foreground">
-                  共 {total} 个 · 第 {page} / {taxonomyTotalPages} 页
-                </span>
-                <div className="flex items-center gap-2">
-                  <button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)} className="rounded border px-3 py-1 disabled:opacity-40">
-                    上一页
-                  </button>
-                  <button type="button" disabled={page >= taxonomyTotalPages} onClick={() => setPage(page + 1)} className="rounded border px-3 py-1 disabled:opacity-40">
-                    下一页
-                  </button>
-                </div>
+              <div className="border-t px-5 py-3 text-sm text-muted-foreground">
+                {query.trim()
+                  ? `共 ${total} 个类目`
+                  : `共 ${total} 个类目：一级 ${categoryTree.roots.length} 个 · 二级 ${Array.from(
+                      categoryTree.childrenMap.values(),
+                    ).reduce((sum, list) => sum + list.length, 0)} 个`}
               </div>
             ) : null}
           </>
@@ -740,16 +825,16 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>{editingCategory ? "编辑分类" : "新建分类"}</DialogTitle>
+            <DialogTitle>{editingCategory ? "编辑类目" : "新建类目"}</DialogTitle>
             <DialogDescription>编码需全局唯一；留空新建时将根据名称自动生成。</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCategorySubmit} className="flex flex-col gap-4">
             <div className="space-y-2">
-              <Label htmlFor="category-name">分类名称</Label>
+              <Label htmlFor="category-name">类目名称</Label>
               <Input id="category-name" value={formName} onChange={(event) => setFormName(event.target.value)} placeholder="例如 手提包" autoFocus />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="category-code">分类编码{editingCategory ? "" : "（可选）"}</Label>
+              <Label htmlFor="category-code">类目编码{editingCategory ? "" : "（可选）"}</Label>
               <Input
                 id="category-code"
                 value={formCode}
@@ -759,7 +844,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
               />
             </div>
             <div className="space-y-2">
-              <Label>上级分类（可选）</Label>
+              <Label>上级类目（可选）</Label>
               <CategorySearchSelect
                 value={formParentId != null ? String(formParentId) : ""}
                 initialName={editingCategory?.parent_name ?? undefined}

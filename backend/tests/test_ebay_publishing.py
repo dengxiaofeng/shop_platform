@@ -183,3 +183,29 @@ def test_ebay_adapter_publish_requires_oauth():
     )
     assert result["success"] is False
     assert "OAuth" in result["message"]
+
+
+def test_ebay_adapter_republish_calls_publish_offer():
+    adapter = EbayAdapter()
+    account = MagicMock()
+    account.credentials_ciphertext = b"cipher"
+    client = MagicMock()
+    client.user_access_token.return_value = "user-token"
+    client.publish_offer.return_value = {"listingId": "listing-789"}
+    with patch.object(adapter, "client_for", return_value=client), patch(
+        "app.common.credentials.decrypt_credentials",
+        return_value={"user_refresh_token": "refresh-abc"},
+    ):
+        result = adapter.republish_product(account, {"offer_id": "offer-123"})
+    assert result["success"] is True
+    assert result["remote_status"] == "active"
+    assert result["external_id"] == "offer-123"
+    assert result["data"]["listingId"] == "listing-789"
+    client.publish_offer.assert_called_once_with("user-token", "offer-123")
+
+
+def test_ebay_adapter_republish_requires_offer_id():
+    adapter = EbayAdapter()
+    result = adapter.republish_product(MagicMock(), {})
+    assert result["success"] is False
+    assert "offer_id" in result["message"]

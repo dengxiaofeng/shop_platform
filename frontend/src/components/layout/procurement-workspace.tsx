@@ -35,6 +35,8 @@ type ProductDetail = {
   defects: string | unknown
   description: string | unknown
   sale_price: string | null
+  images?: { id: number; is_primary: boolean }[]
+  detail_images?: { url: string; label: string }[]
 }
 
 type ProcurementRow = {
@@ -44,6 +46,7 @@ type ProcurementRow = {
   product_no: string
   product_title: string
   has_image: boolean
+  image_url: string | null
   category_name: string | null
   brand_name: string | null
   series: string | null
@@ -106,6 +109,7 @@ type SupplierOption = {
 }
 
 type EditableStatus = "draft" | "ordered"
+type DetailImage = { key: string; file: File; url: string }
 
 type DefectCheck = { item: string; status: string; detail: string | null }
 
@@ -418,11 +422,15 @@ export function ProcurementWorkspace() {
   const [form, setForm] = useState<FormState>({ ...emptyForm })
   const [createImage, setCreateImage] = useState<File | null>(null)
   const [createPreview, setCreatePreview] = useState("")
+  const [detailImages, setDetailImages] = useState<DetailImage[]>([])
+  const [primaryDragOver, setPrimaryDragOver] = useState(false)
+  const [editExistingImageCount, setEditExistingImageCount] = useState(0)
   const [createTitle, setCreateTitle] = useState("")
   const [productDraft, setProductDraft] = useState<ProductDraft>(emptyProductDraft())
   const [createProfile, setCreateProfile] = useState<ProductProfile | null>(null)
   const [createSummary, setCreateSummary] = useState("")
   const [recognizingImage, setRecognizingImage] = useState(false)
+  const [recognizeSource, setRecognizeSource] = useState<"primary" | "detail" | null>(null)
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchSaving, setBatchSaving] = useState(false)
   const [batchHeader, setBatchHeader] = useState<BatchHeader>({ ...emptyBatchHeader })
@@ -506,6 +514,51 @@ export function ProcurementWorkspace() {
     setCreateImage(null)
   }
 
+  function clearDetailImages() {
+    setDetailImages((current) => {
+      for (const item of current) URL.revokeObjectURL(item.url)
+      return []
+    })
+  }
+
+  function addDetailImages(files: FileList | File[]) {
+    const accepted = Array.from(files).filter((file) => file.type.startsWith("image/"))
+    if (!accepted.length) {
+      toast.error("请上传 JPG、PNG 或 WebP 图片")
+      return
+    }
+    if (accepted.length < Array.from(files).length) toast.error("部分文件不是图片，已跳过")
+    setDetailImages((current) => {
+      const remaining = 11 - current.length
+      if (remaining <= 0) {
+        toast.error("细节图最多 11 张")
+        return current
+      }
+      const next = accepted.slice(0, remaining)
+      if (next.length < accepted.length) toast.error("细节图最多 11 张")
+      return [
+        ...current,
+        ...next.map((file) => ({
+          key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          url: URL.createObjectURL(file),
+        })),
+      ]
+    })
+    // 上传后立即识别第一张，填充商品资料；已有识别结果或编辑中不重复识别
+    if (!editing && !recognizingImage && !createProfile && !createSummary && !createTitle.trim()) {
+      recognizeImage(accepted[0])
+    }
+  }
+
+  function removeDetailImage(key: string) {
+    setDetailImages((current) => {
+      const target = current.find((item) => item.key === key)
+      if (target) URL.revokeObjectURL(target.url)
+      return current.filter((item) => item.key !== key)
+    })
+  }
+
   function resetForm() {
     setEditing(null)
     setEditProductLoaded(false)
@@ -515,7 +568,9 @@ export function ProcurementWorkspace() {
     setCreateProfile(null)
     setCreateSummary("")
     setRecognizingImage(false)
+    setRecognizeSource(null)
     clearCreateImage()
+    clearDetailImages()
   }
 
   async function fillFromRecognition(file: File, apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void) {
@@ -532,20 +587,13 @@ export function ProcurementWorkspace() {
     }
   }
 
-  function setCreateProductImage(file: File | null, keepExisting = false) {
-    clearCreateImage()
+  function recognizeImage(file: File, keepExisting = false, source: "primary" | "detail" = "detail") {
+    setRecognizeSource(source)
     if (!keepExisting) {
       setCreateProfile(null)
       setCreateSummary("")
+      setCreateTitle(file.name.replace(/\.[^.]+$/, "").trim())
     }
-    if (!file) return
-    if (!file.type.startsWith("image/")) {
-      toast.error("请上传 JPG、PNG 或 WebP 图片")
-      return
-    }
-    setCreateImage(file)
-    setCreatePreview(URL.createObjectURL(file))
-    if (!keepExisting) setCreateTitle(file.name.replace(/\.[^.]+$/, "").trim())
     setRecognizingImage(true)
     void fillFromRecognition(file, (found) => {
       setRecognizingImage(false)
@@ -578,6 +626,49 @@ export function ProcurementWorkspace() {
         return
       }
       setCreateSummary(found.error || "模型未启用，请手工填写商品名称")
+    })
+  }
+
+  function startRecognition(file: File, keepExisting = false) {
+    setCreateImage(file)
+    setCreatePreview(URL.createObjectURL(file))
+    recognizeImage(file, keepExisting, "primary")
+  }
+
+  function setCreateProductImage(file: File | null, keepExisting = false) {
+    clearCreateImage()
+    if (!file) return
+    if (!file.type.startsWith("image/")) {
+      toast.error("请上传 JPG、PNG 或 WebP 图片")
+      return
+    }
+    startRecognition(file, keepExisting)
+  }
+
+  function promoteDetailToPrimary(key: string) {
+    const target = detailImages.find((item) => item.key === key)
+    if (!target) return
+    // 原主图（本次新上传的）退回细节图首位，避免丢失
+    const previousPrimary: DetailImage[] = createImage
+      ? [{ key: `detail-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, file: createImage, url: createPreview }]
+      : []
+    URL.revokeObjectURL(target.url)
+    setDetailImages((current) => [...previousPrimary, ...current.filter((item) => item.key !== key)])
+    // 只切换主图身份，识别在上传时已完成，不再重复识别
+    setCreateImage(target.file)
+    setCreatePreview(URL.createObjectURL(target.file))
+  }
+
+  function reorderDetailImages(dragKey: string, targetKey: string) {
+    if (dragKey === targetKey) return
+    setDetailImages((current) => {
+      const from = current.findIndex((item) => item.key === dragKey)
+      const to = current.findIndex((item) => item.key === targetKey)
+      if (from < 0 || to < 0) return current
+      const next = [...current]
+      const [moved] = next.splice(from, 1)
+      next.splice(to, 0, moved)
+      return next
     })
   }
 
@@ -757,8 +848,9 @@ export function ProcurementWorkspace() {
       status: row.status === "draft" ? "draft" : "ordered",
     })
     setCreateTitle(row.product_title)
-    setCreateImage(null)
-    setCreatePreview("")
+    clearCreateImage()
+    clearDetailImages()
+    setEditExistingImageCount(0)
     setCreateProfile(null)
     setCreateSummary("")
     const product = result.code === 0 ? result.data : null
@@ -778,6 +870,7 @@ export function ProcurementWorkspace() {
       salePrice: product.sale_price || "",
     } : emptyProductDraft())
     if (!product) toast.error(result.message || "商品资料没有加载出来，本次只保存采购信息")
+    setEditExistingImageCount((product?.images?.length ?? 0) + (product?.detail_images?.length ?? 0))
     setDialogOpen(true)
   }
 
@@ -793,7 +886,7 @@ export function ProcurementWorkspace() {
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
-    if (!editing && !createImage) {
+    if (!editing && !createImage && detailImages.length === 0) {
       toast.error("请上传商品图片")
       return
     }
@@ -853,22 +946,20 @@ export function ProcurementWorkspace() {
       status: form.status,
     }
     try {
+      const hasUploads = Boolean(createImage) || detailImages.length > 0
+      const buildFormData = () => {
+        const formData = new FormData()
+        formData.append("payload", JSON.stringify(body))
+        if (createImage) formData.append("image", createImage)
+        for (const item of detailImages) formData.append("images", item.file)
+        return formData
+      }
       const result = editing
-        ? createImage
-          ? await (async () => {
-              const formData = new FormData()
-              formData.append("payload", JSON.stringify(body))
-              formData.append("image", createImage)
-              return apiForm<ProcurementRow>(`/procurements/${editing.id}`, formData, { method: "PUT" })
-            })()
+        ? hasUploads
+          ? await apiForm<ProcurementRow>(`/procurements/${editing.id}`, buildFormData(), { method: "PUT" })
           : await api<ProcurementRow>(`/procurements/${editing.id}`, { method: "PUT", body: JSON.stringify(body) })
-        : createImage
-          ? await (async () => {
-              const formData = new FormData()
-              formData.append("payload", JSON.stringify(body))
-              formData.append("image", createImage)
-              return apiForm<ProcurementRow>("/procurements", formData)
-            })()
+        : hasUploads
+          ? await apiForm<ProcurementRow>("/procurements", buildFormData())
           : await api<ProcurementRow>("/procurements", { method: "POST", body: JSON.stringify(body) })
       if (result.code !== 0) {
         toast.error(result.message || "保存失败")
@@ -978,6 +1069,11 @@ export function ProcurementWorkspace() {
   const listPageSize = data?.page_size ?? PAGE_SIZE
   const listTotal = data?.total ?? 0
   const listTotalPages = listTotal > 0 ? Math.max(1, Math.ceil(listTotal / listPageSize)) : 1
+  // 未上传任何图片时只显示一个上传入口；有图后才展开主图与细节图区域
+  const hasImageSections =
+    Boolean(createPreview) ||
+    detailImages.length > 0 ||
+    Boolean(editing && (editing.has_image || editExistingImageCount > 0))
 
   return (
     <div className="space-y-4">
@@ -1050,7 +1146,7 @@ export function ProcurementWorkspace() {
                   <tr>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">采购单</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">商品</th>
-                    <th className="px-5 py-3 font-medium whitespace-nowrap">商品分类</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">商品类目</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">品牌</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">颜色</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">材质</th>
@@ -1083,7 +1179,7 @@ export function ProcurementWorkspace() {
                         </td>
                         <td className="px-5 py-3">
                           <div className="flex items-center gap-3">
-                            <ProductThumbnail id={row.product_id} hasImage={Boolean(row.has_image)} className="size-14" />
+                            <ProductThumbnail id={row.product_id} hasImage={Boolean(row.has_image)} imageUrl={row.image_url} className="size-14" />
                             <div>
                           <Link href={`/products/${row.product_id}`} className="whitespace-nowrap font-medium hover:text-primary hover:underline">
                             {row.product_title}
@@ -1191,15 +1287,58 @@ export function ProcurementWorkspace() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+            {!hasImageSections ? (
+              <div className="space-y-2">
+                <Label>商品图片</Label>
+                <div className="flex items-center gap-3">
+                  <label className="flex size-20 cursor-pointer items-center justify-center rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40">
+                    <ImagePlus className="size-5 text-muted-foreground" />
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      className="sr-only"
+                      onChange={(event) => {
+                        if (event.target.files) addDetailImages(event.target.files)
+                        event.target.value = ""
+                      }}
+                    />
+                  </label>
+                  <p className="text-sm text-muted-foreground">
+                    选择图片上传（支持多选）。上传后默认进入细节图，可拖到「商品图片」设为主图并拖动排序。
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <>
             <div className="space-y-2">
                 <Label>商品图片</Label>
                 <div className="flex items-center gap-3">
-                  <label className="flex size-20 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40">
+                  <label
+                    className={`flex size-20 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40 ${primaryDragOver ? "border-primary ring-2 ring-primary/40" : ""}`}
+                    onDragOver={(event) => {
+                      event.preventDefault()
+                      event.dataTransfer.dropEffect = "move"
+                      setPrimaryDragOver(true)
+                    }}
+                    onDragLeave={() => setPrimaryDragOver(false)}
+                    onDrop={(event) => {
+                      event.preventDefault()
+                      setPrimaryDragOver(false)
+                      const key = event.dataTransfer.getData("text/plain")
+                      if (key) {
+                        promoteDetailToPrimary(key)
+                        return
+                      }
+                      const file = event.dataTransfer.files?.[0]
+                      if (file) setCreateProductImage(file, Boolean(editing))
+                    }}
+                  >
                     {createPreview ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img src={createPreview} alt="" className="size-full object-cover" />
                     ) : editing?.has_image ? (
-                      <ProductThumbnail id={editing.product_id} hasImage className="size-full" />
+                      <ProductThumbnail id={editing.product_id} hasImage imageUrl={editing.image_url} className="size-full" />
                     ) : (
                       <ImagePlus className="size-5 text-muted-foreground" />
                     )}
@@ -1214,12 +1353,12 @@ export function ProcurementWorkspace() {
                     />
                   </label>
                   <div className="min-w-0 flex-1 space-y-1">
-                    {recognizingImage ? (
+                    {recognizeSource === "primary" && recognizingImage ? (
                       <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />正在识别商品信息</p>
-                    ) : createSummary ? (
+                    ) : recognizeSource === "primary" && createSummary ? (
                       <p className="text-xs text-muted-foreground">{createSummary}</p>
                     ) : (
-                      <p className="text-sm text-muted-foreground">上传一张图片作为商品主图。识别到的名称、品牌、分类和外观会填入下方资料。</p>
+                      <p className="text-sm text-muted-foreground">上传一张图片作为商品主图，或将下方细节图拖到这里。识别到的名称、品牌、类目和外观会填入下方资料。</p>
                     )}
                     {createImage ? (
                       <button type="button" className="text-xs text-muted-foreground underline" onClick={() => { clearCreateImage(); if (!editing) { setCreateTitle(""); setCreateProfile(null); setCreateSummary("") } }}>
@@ -1229,6 +1368,77 @@ export function ProcurementWorkspace() {
                   </div>
                 </div>
               </div>
+            <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Label>商品细节图</Label>
+                  {recognizeSource === "detail" && recognizingImage ? (
+                    <span className="flex items-center gap-1 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />正在识别商品信息</span>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  {detailImages.map((item, index) => (
+                    <div
+                      key={item.key}
+                      draggable
+                      onDragStart={(event) => {
+                        event.dataTransfer.setData("text/plain", item.key)
+                        event.dataTransfer.effectAllowed = "move"
+                      }}
+                      onDragOver={(event) => {
+                        event.preventDefault()
+                        event.dataTransfer.dropEffect = "move"
+                      }}
+                      onDrop={(event) => {
+                        event.preventDefault()
+                        const key = event.dataTransfer.getData("text/plain")
+                        if (key) reorderDetailImages(key, item.key)
+                      }}
+                      className="group relative size-20 cursor-grab overflow-hidden rounded-lg border active:cursor-grabbing"
+                      title={`细节图 ${index + 1}，拖动可排序或拖到上方设为主图`}
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={item.url} alt="" className="size-full object-cover" draggable={false} />
+                      <button
+                        type="button"
+                        aria-label="移除细节图"
+                        className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white"
+                        onClick={() => removeDetailImage(item.key)}
+                      >
+                        ×
+                      </button>
+                      <button
+                        type="button"
+                        className="absolute inset-x-0 bottom-0 bg-black/60 py-0.5 text-[10px] leading-tight text-white opacity-0 transition group-hover:opacity-100"
+                        onClick={() => promoteDetailToPrimary(item.key)}
+                      >
+                        设为主图
+                      </button>
+                    </div>
+                  ))}
+                  <label className="flex size-20 cursor-pointer items-center justify-center rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40">
+                    <ImagePlus className="size-5 text-muted-foreground" />
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      className="sr-only"
+                      onChange={(event) => {
+                        if (event.target.files) addDetailImages(event.target.files)
+                        event.target.value = ""
+                      }}
+                    />
+                  </label>
+                </div>
+                {recognizeSource === "detail" && createSummary ? (
+                  <p className="text-xs text-muted-foreground">{createSummary}</p>
+                ) : null}
+                <p className="text-xs text-muted-foreground">
+                  上传后默认进入细节图（最多 11 张）。拖动缩略图可排序，拖到上方「商品图片」可设为主图；挂售到 eBay 时按顺序进入商品描述图片墙。
+                  {editing && editExistingImageCount > 0 ? `该商品已有 ${editExistingImageCount} 张图片。` : ""}
+                </p>
+              </div>
+              </>
+            )}
             <div className="space-y-4">
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-2 sm:col-span-2">
@@ -1236,7 +1446,7 @@ export function ProcurementWorkspace() {
                     <Input id="procurement-title" value={createTitle} onChange={(event) => setCreateTitle(event.target.value)} placeholder="品牌 + 系列 + 关键规格" maxLength={255} />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="procurement-category">商品分类</Label>
+                    <Label htmlFor="procurement-category">商品类目</Label>
                     <CategorySearchSelect id="procurement-category" value={productDraft.categoryId} onValueChange={(value) => setProductDraft((current) => ({ ...current, categoryId: value }))} />
                   </div>
                   <div className="space-y-2">

@@ -223,6 +223,11 @@ def _upsert_order(
         order.external_order_id = external_id
         order.order_no = order_no
 
+    # 记录推进前的状态，跨阶段时给站内通知去重（每次同步都会走进这里）。
+    prior_payment = str(order.payment_status or "unpaid")
+    prior_fulfillment = str(order.fulfillment_status or "unfulfilled")
+    prior_aftersale = str(order.aftersale_status or "none")
+
     if remote.get("payment_status") and remote.get("fulfillment_status"):
         payment = str(remote.get("payment_status"))
         fulfillment = str(remote.get("fulfillment_status"))
@@ -296,7 +301,50 @@ def _upsert_order(
                 "payment_status": order.payment_status,
             },
         )
+    _notify_order_changes(
+        account,
+        order,
+        created=created,
+        prior_payment=prior_payment,
+        prior_fulfillment=prior_fulfillment,
+        prior_aftersale=prior_aftersale,
+    )
     return "created" if created else "updated"
+
+
+def _notify_order_changes(
+    account: PlatformAccount,
+    order: Order,
+    *,
+    created: bool,
+    prior_payment: str,
+    prior_fulfillment: str,
+    prior_aftersale: str,
+) -> None:
+    """订单状态真正跨阶段时写站内消息，重复同步不会重复提醒。"""
+    from app.services.notifications import notify
+
+    payload = {
+        "link": "/orders",
+        "order_no": order.order_no,
+        "shop": account.shop_name,
+        "amount": str(order.amount or "0"),
+        "currency": order.currency or "CNY",
+    }
+    if created:
+        notify("order.created", f"新订单 {order.order_no}（{account.shop_name}）", payload=payload)
+        return
+    if prior_payment != "paid" and order.payment_status == "paid":
+        notify("order.paid", f"订单已付款 {order.order_no}", payload=payload)
+    if prior_fulfillment not in {"shipped", "completed"} and order.fulfillment_status == "shipped":
+        notify("order.shipped", f"订单已发货 {order.order_no}", payload=payload)
+    if prior_aftersale == "none" and str(order.aftersale_status or "none") != "none":
+        notify(
+            "order.aftersale",
+            f"售后申请 {order.order_no}",
+            level="warning",
+            payload={**payload, "aftersale_status": order.aftersale_status},
+        )
 
 
 def sync_fen95_orders_for_goods_sn(account: PlatformAccount, goods_sn: str) -> dict:

@@ -1,0 +1,1 @@
+挂售时调用 95分 的 get_brand_identify_ability（传 L1 类目 + 品牌名 → 返回该类目下可用的精确品牌 ID）

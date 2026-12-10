@@ -830,6 +830,22 @@ def register_system_routes(bp: Blueprint) -> None:
                 return fail(f"未知参数 {key}", 42201, 422)
             if "value" not in item:
                 return fail("参数值不能为空", 42201, 422)
+            if key == "upload.product_storage":
+                from app.services.product_media_storage import (
+                    _normalize_driver,
+                    cos_is_configured,
+                    enabled_storage_drivers,
+                    resolve_storage_driver,
+                )
+
+                mode = _normalize_driver(item.get("value"))
+                if mode is None:
+                    return fail("商品图存储方式无效，请选择 local、cos 或 both", 42201, 422)
+                if mode in {"cos", "both"} and not cos_is_configured():
+                    return fail("未配置腾讯云 COS（config.yml product_media.cos），无法选择 COS 相关存储", 42201, 422)
+                if mode not in enabled_storage_drivers():
+                    return fail("当前环境不支持该存储方式", 42201, 422)
+                item["value"] = resolve_storage_driver(mode)
             row.config_value = item["value"]
             row.updated_by = _actor_id()
             updated.append(key)

@@ -1,4 +1,30 @@
 from app import create_app
+from app.api.procurement import _read_upload_images
+
+
+class FakeUpload:
+    def __init__(self, data: bytes | None, mimetype: str = "image/jpeg", filename: str = "a.jpg"):
+        self._data = data or b""
+        self.mimetype = mimetype
+        self.filename = filename
+
+    def read(self) -> bytes:
+        return self._data
+
+
+def test_read_upload_images_collects_valid_images():
+    uploads = [FakeUpload(b"img-1"), FakeUpload(None, filename=""), FakeUpload(b"img-2", filename="b.png")]
+    images, error = _read_upload_images(uploads)
+    assert error is None
+    assert len(images) == 2
+    assert all(payload for payload, _mime, _suffix in images)
+
+
+def test_read_upload_images_reports_invalid_with_index():
+    uploads = [FakeUpload(b"ok"), FakeUpload(b"bad", mimetype="text/plain", filename="note.txt")]
+    images, error = _read_upload_images(uploads)
+    assert images == []
+    assert error is not None and error.startswith("第 2 张图片")
 
 
 def _client():

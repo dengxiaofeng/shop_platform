@@ -757,7 +757,9 @@ function JobLogsSheet({
         setData(result.data)
         setError("")
       })
-      .catch(() => setError("无法加载执行日志，请检查服务连接。"))
+      .catch((err) =>
+        setError(err instanceof Error ? err.message : "无法加载执行日志，请检查服务连接。"),
+      )
       .finally(() => setLoading(false))
   }, [job])
 
@@ -841,7 +843,9 @@ function ScheduleLogsPanel() {
         setData(result.data)
         setError("")
       })
-      .catch(() => setError("无法加载调度日志，请检查服务连接。"))
+      .catch((err) =>
+        setError(err instanceof Error ? err.message : "无法加载调度日志，请检查服务连接。"),
+      )
       .finally(() => setLoading(false))
   }, [jobId, page, query, status])
 

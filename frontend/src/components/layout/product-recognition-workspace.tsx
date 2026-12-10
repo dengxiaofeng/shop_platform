@@ -71,7 +71,7 @@ type LocalImage = { id: string; file: File; preview: string }
 const fieldLabels: Record<string, string> = {
   title: "商品标题",
   brand: "品牌",
-  category: "分类",
+  category: "类目",
   series: "系列",
   model_name: "型号",
   article_no: "货号",
@@ -295,7 +295,7 @@ export function ProductRecognitionWorkspace() {
       return
     }
     if (submitReview && !categoryId) {
-      toast.error("提交审核前请选择分类")
+      toast.error("提交审核前请选择类目")
       return
     }
     const fields = {
@@ -329,7 +329,7 @@ export function ProductRecognitionWorkspace() {
     if (!result) return []
     return [
       { id: "title", label: "商品名称", done: Boolean(formValues.title?.trim()) },
-      { id: "category", label: "商品分类", done: Boolean(categoryId) },
+      { id: "category", label: "商品类目", done: Boolean(categoryId) },
       {
         id: "fields",
         label: "关键字段",
@@ -553,7 +553,7 @@ export function ProductRecognitionWorkspace() {
               <Input id="confirm-title" className="mt-1.5" value={formValues.title ?? ""} onChange={(event) => setFormValues((current) => ({ ...current, title: event.target.value }))} />
             </div>
             <div>
-              <Label htmlFor="confirm-category">商品分类</Label>
+              <Label htmlFor="confirm-category">商品类目</Label>
               <div className="mt-1.5">
                 <CategorySearchSelect id="confirm-category" value={categoryId} required onValueChange={setCategoryId} />
               </div>

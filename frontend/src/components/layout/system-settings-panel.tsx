@@ -53,7 +53,7 @@ type GroupMeta = {
 const GROUP_META: GroupMeta[] = [
   { code: "model", name: "模型配置", icon: Cpu, prefix: "ai.model.", description: "视觉识别使用的大模型服务商、密钥与生成参数；关闭启用开关时识别任务回退演示模式。" },
   { code: "site", name: "站点信息", icon: Globe, prefix: "site.", description: "站点名称、描述、版权与备案信息，用于品牌展示。" },
-  { code: "upload", name: "上传与图片", icon: ImageIcon, prefix: "upload.", description: "识别与商品图片的数量、体积与格式限制。" },
+  { code: "upload", name: "上传与图片", icon: ImageIcon, prefix: "upload.", description: "商品主图存储方式，以及识别与商品图片的数量、体积与格式限制。" },
   { code: "ai", name: "AI 识别", icon: Sparkles, prefix: "ai.", description: "AI 识别任务的超时与执行参数。" },
   { code: "task", name: "任务与队列", icon: ListTodo, prefix: "task.", description: "批量任务的容量与调度参数。" },
   { code: "page", name: "分页与列表", icon: Rows3, prefix: "page.", description: "列表页默认与最大分页条数。" },
@@ -63,6 +63,12 @@ const GROUP_META: GroupMeta[] = [
 ]
 
 const CURRENCY_OPTIONS = ["CNY", "USD", "EUR", "GBP", "JPY", "HKD", "AUD", "CAD"]
+
+const PRODUCT_STORAGE_OPTIONS: [string, string][] = [
+  ["local", "仅本地目录"],
+  ["cos", "仅腾讯云 COS"],
+  ["both", "本地 + COS 双写"],
+]
 
 const PROVIDER_OPTIONS: [string, string][] = [
   ["openai", "OpenAI"],
@@ -405,6 +411,16 @@ function SettingField({
             onValueChange={onChange}
             className="w-full"
             options={PROVIDER_OPTIONS.map(([value, label]) => ({ value, label }))}
+          />
+        ) : item.key === "upload.product_storage" ? (
+          <FilterSelect
+            label={item.key}
+            value={String(draft)}
+            disabled={disabled}
+            highlight={false}
+            onValueChange={onChange}
+            className="w-full"
+            options={PRODUCT_STORAGE_OPTIONS.map(([value, label]) => ({ value, label }))}
           />
         ) : item.secret ? (
           <SecretInput value={String(draft)} disabled={disabled} onChange={onChange} />

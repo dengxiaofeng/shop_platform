@@ -5,7 +5,7 @@ import { useCallback } from "react"
 import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select"
 import { api } from "@/lib/api"
 
-type CategoryRow = { id: number; name: string; product_count?: number }
+type CategoryRow = { id: number; name: string; parent_name?: string | null; product_count?: number }
 
 export function CategorySearchSelect({
   id,
@@ -32,7 +32,7 @@ export function CategorySearchSelect({
       if (response.code !== 0 || !response.data) return []
       return response.data.items.map((category) => ({
         value: String(category.id),
-        label: category.name,
+        label: category.parent_name ? `${category.parent_name} / ${category.name}` : category.name,
         hint: category.product_count != null ? `${category.product_count} 件商品` : undefined,
       }))
     },
@@ -44,9 +44,9 @@ export function CategorySearchSelect({
       id={id}
       value={value}
       disabled={disabled}
-      placeholder={required ? "选择分类" : "选择分类（可留空）"}
-      searchPlaceholder="输入分类名称搜索"
-      emptyText="未找到分类，请换个关键词"
+      placeholder={required ? "选择类目" : "选择类目（可留空）"}
+      searchPlaceholder="输入类目名称搜索"
+      emptyText="未找到类目，请换个关键词"
       selectedLabel={initialName}
       loadOptions={loadOptions}
       onValueChange={onValueChange}

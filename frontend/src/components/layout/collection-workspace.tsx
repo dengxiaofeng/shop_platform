@@ -637,7 +637,7 @@ function CollectionTaskSheet({
                   <Input id="snap-title" className="mt-1.5" value={fields.title} onChange={(e) => setFields((c) => ({ ...c, title: e.target.value }))} />
                 </div>
                 <div>
-                  <Label>分类</Label>
+                  <Label>类目</Label>
                   <div className="mt-1.5">
                     <CategorySearchSelect value={categoryId} onValueChange={setCategoryId} />
                   </div>

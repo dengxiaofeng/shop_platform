@@ -29,6 +29,7 @@ def register_commands(app) -> None:
     app.cli.add_command(fen95_check)
     app.cli.add_command(fen95_sync_orders)
     app.cli.add_command(fen95_bind_shop)
+    app.cli.add_command(fen95_import_base_data)
     app.cli.add_command(ebay_check)
     app.cli.add_command(ebay_bind_shop)
     app.cli.add_command(ebay_oauth_url)
@@ -37,6 +38,22 @@ def register_commands(app) -> None:
     app.cli.add_command(ebay_bootstrap_policies)
     app.cli.add_command(ebay_sync_orders)
     app.cli.add_command(ebay_orders)
+    app.cli.add_command(product_media_sync_cos)
+
+
+@click.command("product-media-sync-cos")
+@click.option("--dry-run", is_flag=True, help="只统计，不实际上传")
+@with_appcontext
+def product_media_sync_cos(dry_run: bool):
+    """把仍是本地路径的商品图片上传到 COS，并更新 object_key。"""
+    from app.services.product_media_storage import sync_local_product_images_to_cos
+
+    stats = sync_local_product_images_to_cos(dry_run=dry_run)
+    click.echo(
+        "扫描 {scanned} 条，上传 {uploaded} 条，已是 COS {skipped} 条，本地文件缺失 {missing_file} 条".format(
+            **stats
+        )
+    )
 
 
 @click.command("seed-admin")
@@ -141,7 +158,7 @@ def miniprogram_check():
     except MiniProgramOpenError as exc:
         raise click.ClickException(f"元数据读取失败：{exc.message}")
     click.echo(
-        f"品牌 {len(meta.get('brands') or [])} 个，分类 {len(meta.get('categories') or [])} 个"
+        f"品牌 {len(meta.get('brands') or [])} 个，类目 {len(meta.get('categories') or [])} 个"
     )
 
 
@@ -503,6 +520,34 @@ def fen95_bind_shop(
             raise click.ClickException("校验失败")
     else:
         db.session.commit()
+
+
+@click.command("fen95-import-base-data")
+@click.option("--type", "data_type", required=True, type=click.Choice(["category", "brand", "quality"]))
+@click.option("--file", "file_path", required=True, type=click.Path(exists=True, dir_okay=False))
+@click.option("--account-id", default=0, type=int, help="店铺 ID，默认第一个已启用的 95分 店铺")
+@click.option("--replace", is_flag=True, help="导入前清空该类型现有数据")
+@with_appcontext
+def fen95_import_base_data(data_type, file_path, account_id, replace):
+    """导入 95分 成色 / 品牌 / 类目清单（CSV 或 JSON）。"""
+    from pathlib import Path
+
+    from app.services.fen95_base_data import BaseDataError, import_rows, parse_rows
+    from app.services.order_sync import get_fen95_account
+
+    account = get_fen95_account(account_id or None)
+    if account is None:
+        raise click.ClickException("未找到已启用的 95分 店铺")
+    raw = Path(file_path).read_text(encoding="utf-8-sig")
+    try:
+        rows = parse_rows(data_type, raw)
+        stats = import_rows(account.id, data_type, rows, replace=replace)
+    except BaseDataError as exc:
+        raise click.ClickException(str(exc)) from None
+    click.echo(
+        f"已导入店铺 #{account.id}「{account.shop_name}」{data_type}："
+        f"新增 {stats['created']}，更新 {stats['updated']}，共 {stats['total']} 条"
+    )
 
 
 @click.command("ebay-check")

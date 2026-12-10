@@ -131,7 +131,7 @@ export function ProductManualEntry() {
   const checklist = useMemo(
     () => [
       { id: "title", label: "商品名称", done: Boolean(draft.title.trim()) },
-      { id: "category", label: "商品分类", done: Boolean(draft.category_id) },
+      { id: "category", label: "商品类目", done: Boolean(draft.category_id) },
       { id: "condition", label: "成色等级", done: Boolean(draft.condition_grade) },
       { id: "price", label: "成本价", done: draft.cost_price.trim() !== "" && Number(draft.cost_price) >= 0 },
       { id: "images", label: "商品图片", done: imagePreviews.length > 0 },
@@ -175,7 +175,7 @@ export function ProductManualEntry() {
       return
     }
     if (submitReview && !draft.category_id) {
-      toast.error("提交审核前请选择分类")
+      toast.error("提交审核前请选择类目")
       return
     }
     setSaving(true)
@@ -223,7 +223,7 @@ export function ProductManualEntry() {
   return (
     <form className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_280px]" onSubmit={handleSubmit}>
       <div className="space-y-5">
-        <FormSection index={1} title="基础信息" description="名称和分类是后续审核、发布的基础。">
+        <FormSection index={1} title="基础信息" description="名称和类目是后续审核、发布的基础。">
           <Field label="商品名称" htmlFor="manual-title" required className="md:col-span-2">
             <Input
               id="manual-title"
@@ -233,7 +233,7 @@ export function ProductManualEntry() {
               maxLength={255}
             />
           </Field>
-          <Field label="商品分类" htmlFor="manual-category" hint="支持按名称搜索；提交审核前必选">
+          <Field label="商品类目" htmlFor="manual-category" hint="支持按名称搜索；提交审核前必选">
             <CategorySearchSelect
               id="manual-category"
               value={draft.category_id}
@@ -400,7 +400,7 @@ export function ProductManualEntry() {
             completed={completedCount}
             total={checklist.length}
             items={checklist}
-            hint="分类与主图在提交审核前建议补全。"
+            hint="类目与主图在提交审核前建议补全。"
           />
           <div className="my-5 border-t" aria-hidden />
           <p className="text-sm font-semibold">保存</p>

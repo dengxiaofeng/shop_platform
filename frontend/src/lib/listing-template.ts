@@ -7,6 +7,10 @@ export type ListingTemplatePayload = {
   unique_image_count?: number
   suggested_title_en?: string
   needs_public_images?: boolean
+  en_fields_omitted?: string[]
+  ai_translated?: string[]
+  translation_error?: string
+  contains_cjk?: boolean
 }
 
 export function stripHtmlText(value: string) {

@@ -19,7 +19,7 @@ export const menuSections: MenuSection[] = [
       { title: "商品库", href: "/products", matches: ["/products/selling", "/products/offline"] },
       { title: "采购管理", href: "/products/procurement" },
       { title: "供应商", href: "/products/suppliers" },
-      { title: "商品分类", href: "/products/categories" },
+      { title: "商品类目", href: "/products/categories" },
       { title: "品牌", href: "/products/brands" },
       { title: "库存", href: "/inventory", matches: ["/inventory/adjust", "/inventory/logs", "/inventory/stocktake", "/inventory/alerts"] },
     ],
@@ -29,7 +29,7 @@ export const menuSections: MenuSection[] = [
     entries: [
       { title: "店铺账号", href: "/platforms", matches: ["/platforms/wechat", "/platforms/fen95", "/platforms/ebay", "/platforms/hongbulin", "/platforms/mappings", "/platforms/auth"] },
       { title: "多平台挂售", href: "/publishing", matches: ["/publishing/batch", "/publishing/unpublish", "/publishing/store"] },
-      { title: "挂售记录", href: "/publishing/records" },
+      { title: "挂售任务", href: "/publishing/records" },
     ],
   },
   {

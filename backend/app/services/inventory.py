@@ -278,11 +278,93 @@ def apply_movement(
             before_on_hand=int(existing.before_on_hand),
             before_reserved=int(existing.before_reserved),
         )
+    if movement in {"outbound", "adjust", "stocktake"}:
+        if before_on_hand - before_reserved > 0 and new_on_hand - new_reserved <= 0:
+            _notify_out_of_stock(int(sku_id))
     return _movement_result(
         inventory,
         replayed=False,
         before_on_hand=before_on_hand,
         before_reserved=before_reserved,
+    )
+
+
+def _notify_inventory_conflict(order: Order, reason: str | None) -> None:
+    from app.services.notifications import notify
+
+    account = db.session.get(PlatformAccount, order.account_id)
+    notify(
+        "inventory.conflict",
+        f"库存冲突 {order.order_no}",
+        payload={
+            "link": "/inventory/alerts",
+            "order_no": order.order_no,
+            "shop": account.shop_name if account is not None else "",
+            "reason": reason or "订单行缺货或未匹配到商品",
+        },
+    )
+
+
+def _notify_out_of_stock(sku_id: int) -> None:
+    from app.services.notifications import notify
+
+    sku = db.session.get(ProductSku, int(sku_id))
+    product = db.session.get(Product, sku.product_id) if sku is not None else None
+    title = product.title if product is not None else (sku.sku_code if sku is not None else f"SKU {sku_id}")
+    notify(
+        "inventory.out_of_stock",
+        f"库存售罄：{title}",
+        payload={
+            "link": "/inventory",
+            "sku_id": int(sku_id),
+            "sku_code": sku.sku_code if sku is not None else "",
+            "product_id": product.id if product is not None else None,
+            "product_no": product.product_no if product is not None else "",
+            "title": title,
+        },
+    )
+
+
+def _last_stock_push(listing_id: int) -> tuple[str, int | None] | None:
+    """最近一次渠道库存推送的结果，用于避免同一失败反复提醒。"""
+    row = db.session.execute(
+        select(PlatformProductLog.result, PlatformProductLog.request_snapshot)
+        .where(
+            PlatformProductLog.platform_product_id == listing_id,
+            PlatformProductLog.action == "update_stock",
+        )
+        .order_by(PlatformProductLog.id.desc())
+        .limit(1)
+    ).first()
+    if row is None:
+        return None
+    snapshot = row[1] if isinstance(row[1], dict) else {}
+    try:
+        stock = int(snapshot.get("stock"))
+    except (TypeError, ValueError):
+        stock = None
+    return str(row[0]), stock
+
+
+def _notify_stock_sync_failed(listing: PlatformProduct, account: PlatformAccount, platform: Platform, stock: int, message: str) -> None:
+    from app.services.notifications import notify
+
+    sku = db.session.get(ProductSku, listing.sku_id)
+    product = db.session.get(Product, sku.product_id) if sku is not None else None
+    title = product.title if product is not None else (sku.sku_code if sku is not None else f"刊登 #{listing.id}")
+    notify(
+        "inventory.sync_failed",
+        f"{platform.name}库存同步失败：{title}",
+        payload={
+            "link": "/inventory",
+            "listing_id": listing.id,
+            "platform": platform.name,
+            "shop": account.shop_name,
+            "sku_code": sku.sku_code if sku is not None else "",
+            "product_no": product.product_no if product is not None else "",
+            "stock": stock,
+            "reason": message[:500],
+        },
     )
 
 
@@ -340,6 +422,69 @@ def note_stock_push(sku_id: int) -> None:
     pending.add(int(sku_id))
 
 
+_CALLBACK_RESERVE_PREFIX = "fen95:order_create:"
+
+
+def _unclaimed_callback_reserve_logs(sku_id: int) -> list[tuple[InventoryLog, Inventory]]:
+    """该 SKU 上尚未被订单锁认领 / 尚未取消释放的 95分下单回调匿名锁。"""
+    rows = db.session.execute(
+        select(InventoryLog, Inventory)
+        .join(Inventory, Inventory.id == InventoryLog.inventory_id)
+        .where(
+            Inventory.sku_id == int(sku_id),
+            InventoryLog.log_type == "reserve",
+            InventoryLog.event_key.like(f"{_CALLBACK_RESERVE_PREFIX}%"),
+        )
+        .order_by(InventoryLog.id)
+    ).all()
+    pending: list[tuple[InventoryLog, Inventory]] = []
+    for log, inventory in rows:
+        settled = db.session.scalar(
+            select(InventoryLog.id).where(
+                InventoryLog.event_key.in_((f"reclaim:{log.event_key}"[:128], f"cancel:{log.event_key}"[:128]))
+            )
+        )
+        if settled is None:
+            pending.append((log, inventory))
+    return pending
+
+
+def _reclaim_callback_reserve(sku_id: int) -> None:
+    """订单行锁库存前，释放一笔 95分下单回调落的匿名锁（订单当时未同步到），
+    避免同一件商品同时被回调锁和订单锁占用。每笔订单行锁只回收一笔。"""
+    pending = _unclaimed_callback_reserve_logs(sku_id)
+    if not pending:
+        return
+    log, inventory = pending[0]
+    apply_movement(
+        sku_id=int(sku_id),
+        warehouse_id=inventory.warehouse_id,
+        movement="release",
+        qty=int(log.qty),
+        event_key=(f"reclaim:{log.event_key}")[:128],
+        remark="95分下单回调锁转为订单锁",
+    )
+
+
+def release_all_callback_reserves(sku_id: int) -> int:
+    """95分未支付订单全部取消（4.3 回调）：释放该 SKU 所有未认领的下单回调匿名锁。"""
+    pending = _unclaimed_callback_reserve_logs(sku_id)
+    released = 0
+    for log, inventory in pending:
+        result = apply_movement(
+            sku_id=int(sku_id),
+            warehouse_id=inventory.warehouse_id,
+            movement="release",
+            qty=int(log.qty),
+            event_key=(f"cancel:{log.event_key}")[:128],
+            remark="95分买家取消订单释放回调锁",
+        )
+        released += 1
+        if not result.replayed:
+            note_stock_push(int(sku_id))
+    return released
+
+
 def reserve_order_item(item: OrderItem, *, operator_id: int | None = None) -> None:
     if item.id is None:
         db.session.flush()
@@ -355,6 +500,7 @@ def reserve_order_item(item: OrderItem, *, operator_id: int | None = None) -> No
         raise InventoryError("订单数量无效")
     warehouse = resolve_warehouse(_warehouse_id_for_lock(lock))
     inventory = _get_or_create_inventory(int(item.sku_id), warehouse.id)
+    _reclaim_callback_reserve(int(item.sku_id))
     result = apply_movement(
         sku_id=int(item.sku_id),
         warehouse_id=warehouse.id,
@@ -390,7 +536,7 @@ def release_order_item(item: OrderItem, *, operator_id: int | None = None) -> No
     inventory = db.session.scalar(select(Inventory).where(Inventory.id == lock.inventory_id).with_for_update())
     if inventory is None:
         raise InventoryError("库存记录不存在")
-    apply_movement(
+    result = apply_movement(
         sku_id=inventory.sku_id,
         warehouse_id=inventory.warehouse_id,
         movement="release",
@@ -401,6 +547,8 @@ def release_order_item(item: OrderItem, *, operator_id: int | None = None) -> No
     )
     lock.status = "released"
     lock.released_at = utcnow()
+    if not result.replayed:
+        note_stock_push(inventory.sku_id)
 
 
 def consume_order_item(item: OrderItem, *, operator_id: int | None = None) -> None:
@@ -482,6 +630,8 @@ def reconcile_order_stock(order: Order, *, operator_id: int | None = None) -> st
     if payment == "paid" and fulfillment in {"unfulfilled", "pending_shipment", "inventory_conflict"}:
         if conflict:
             order.fulfillment_status = "inventory_conflict"
+            if fulfillment != "inventory_conflict":
+                _notify_inventory_conflict(order, reason)
         elif fulfillment in {"unfulfilled", "inventory_conflict"}:
             order.fulfillment_status = "pending_shipment"
     return reason
@@ -576,6 +726,10 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
         except Exception as exc:  # noqa: BLE001
             result = {"success": False, "message": str(exc)}
         success = bool(result.get("success"))
+        failure_repeat = False
+        if not success:
+            previous = _last_stock_push(listing.id)
+            failure_repeat = previous is not None and previous[0] == "failed" and previous[1] == available
         if success:
             listing.remote_stock = available
             listing.last_synced_at = utcnow()
@@ -592,6 +746,14 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
                 finished_at=utcnow(),
             )
         )
+        if not success and not failure_repeat:
+            _notify_stock_sync_failed(
+                listing,
+                account,
+                platform,
+                available,
+                str(result.get("message") or "库存同步失败"),
+            )
         results.append(
             {
                 "sku_id": sku_id,

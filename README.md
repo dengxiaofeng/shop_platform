@@ -35,6 +35,8 @@ flask --app wsgi run --port 5001
 
 若报 `No module named 'yaml'`，说明当前 Python 未装依赖。请在 `backend` 目录执行 `source .venv/bin/activate` 后重新 `pip install -r requirements-dev.txt`，或用 `.venv/bin/flask --app wsgi run --port 5001` 启动。
 
+日常开发可在仓库根目录执行 `./scripts/dev-backend.sh`（固定 `--host 127.0.0.1 --port 5001`）。**前端若所有接口都 500**，多半是后端进程已退出；看 Next 终端是否有 `ECONNREFUSED 127.0.0.1:5001`，重新启动后端即可。
+
 另开一个终端：
 
 ```bash
@@ -43,7 +45,7 @@ npm install
 npm run dev
 ```
 
-打开 <http://localhost:3000>。本地初始账号是 `admin` / `Admin@123456`，登录后需要修改密码。这只用于本机，不要带到生产环境。
+打开 <http://localhost:3001> 或 <http://127.0.0.1:3001>（`npm run dev` 默认端口 3001；Next 16 已在 `next.config.ts` 配置 `allowedDevOrigins` 以支持 127.0.0.1）。`localhost` 与 `127.0.0.1` 的登录态（localStorage）不共享，请固定用一种地址。本地初始账号是 `admin` / `Admin@123456`，登录后需要修改密码。这只用于本机，不要带到生产环境。
 
 异步任务：
 

@@ -252,9 +252,15 @@ class EbayAdapter(PlatformAdapter):
     def publish_product(self, account, payload):
         body = payload if isinstance(payload, dict) else {}
         title = str(body.get("title_en") or "").strip()
-        from app.services.listing_description_template import strip_html_text
+        from app.services.listing_description_template import (
+            EBAY_DESCRIPTION_HTML_LIMIT,
+            compact_ebay_description,
+            strip_html_text,
+        )
 
         description = str(body.get("description_html") or body.get("description_en") or "").strip()
+        # Inventory API product.description 上限 4000 字符（含 HTML），超长时按优先级裁剪
+        description = compact_ebay_description(description, EBAY_DESCRIPTION_HTML_LIMIT)
         description_plain = strip_html_text(description)
         if len(title) < 5:
             return self._fail("eBay 标题须为英文且不少于 5 个字符")
@@ -325,7 +331,7 @@ class EbayAdapter(PlatformAdapter):
 
             product_block: dict[str, Any] = {
                 "title": title[:80],
-                    "description": description[:12000],
+                "description": description[:EBAY_DESCRIPTION_HTML_LIMIT],
                 "imageUrls": image_urls[:12],
             }
             aspects = body.get("aspects")
@@ -425,6 +431,28 @@ class EbayAdapter(PlatformAdapter):
             }
         except EbayOpenError as exc:
             return self._fail(str(exc), retryable=exc.retryable)
+
+    def republish_product(self, account, payload):
+        """重新上架：对已存在的 Offer 再次 publish（下架后 relist）。"""
+        body = payload if isinstance(payload, dict) else {}
+        offer_id = str(body.get("offer_id") or "").strip()
+        if not offer_id:
+            return self._fail("payload 需包含 offer_id（平台刊登 ID）")
+        refresh = self._user_refresh_token(account)
+        if not refresh:
+            return self._fail("尚未完成卖家 OAuth 授权")
+        try:
+            client = self.client_for(account)
+            access_token = client.user_access_token(refresh)
+            data = client.publish_offer(access_token, offer_id)
+        except EbayOpenError as exc:
+            return self._fail(str(exc), retryable=exc.retryable)
+        return self._ok(
+            "eBay 已重新上架",
+            remote_status="active",
+            external_id=offer_id,
+            data={**(data if isinstance(data, dict) else {}), "offer_id": offer_id},
+        )
 
     def unpublish_product(self, account, payload):
         body = payload if isinstance(payload, dict) else {}

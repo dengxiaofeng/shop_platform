@@ -52,13 +52,25 @@ _ORDER_SYNC_PARAMS: list[dict[str, Any]] = [
     },
 ]
 
-ORDER_SYNC_TASK_KEYS = frozenset(
-    {
-        "orders.sync_miniprogram",
-        "orders.sync_fen95",
-        "orders.sync_ebay",
-    }
-)
+_ORDER_SYNC_TASK_DEFS: dict[str, tuple[str, str, str]] = {
+    "orders.sync_miniprogram": (
+        "wechat_mp",
+        "同步小程序订单",
+        "拉取微信小程序增量订单写入本地订单表；参数留空时按店铺游标继续。",
+    ),
+    "orders.sync_fen95": (
+        "fen95",
+        "同步 95 分订单",
+        "按已上架 goods_sn 拉取 95 分订单；参数留空时同步全部已启用店铺。",
+    ),
+    "orders.sync_ebay": (
+        "ebay",
+        "同步 eBay 订单",
+        "拉取 eBay Fulfillment 增量订单（sell.fulfillment）；参数留空时按 order_sync_logs 游标继续。",
+    ),
+}
+
+ORDER_SYNC_TASK_KEYS = frozenset(_ORDER_SYNC_TASK_DEFS)
 
 
 def _parse_order_sync_parameters(parameters: dict[str, Any]) -> tuple[int | None, str | None, int]:
@@ -100,30 +112,39 @@ def _run_ping(_parameters: dict[str, Any]) -> dict[str, Any]:
     return {"pong": True, "at": datetime.now().isoformat(timespec="seconds")}
 
 
-TASK_REGISTRY: dict[str, dict[str, Any]] = {
-    "orders.sync_miniprogram": _order_sync_task_spec(
-        "wechat_mp",
-        label="同步小程序订单",
-        description="拉取微信小程序增量订单写入本地订单表；参数留空时按店铺游标继续。",
-    ),
-    "orders.sync_fen95": _order_sync_task_spec(
-        "fen95",
-        label="同步 95 分订单",
-        description="按已上架 goods_sn 拉取 95 分订单；参数留空时同步全部已启用店铺。",
-    ),
-    "orders.sync_ebay": _order_sync_task_spec(
-        "ebay",
-        label="同步 eBay 订单",
-        description="拉取 eBay Fulfillment 增量订单（sell.fulfillment）；参数留空时按 order_sync_logs 游标继续。",
-    ),
-    "system.ping": {
+def ensure_task_registered(task_key: str) -> dict[str, Any] | None:
+    """按 task_key 取注册项；订单同步类任务若缺失则惰性补注册（便于 worker 热更新后自愈）。"""
+    key = str(task_key or "").strip()
+    if not key:
+        return None
+    spec = TASK_REGISTRY.get(key)
+    if spec is not None:
+        return spec
+    meta = _ORDER_SYNC_TASK_DEFS.get(key)
+    if meta is None:
+        return None
+    platform_code, label, description = meta
+    spec = _order_sync_task_spec(platform_code, label=label, description=description)
+    TASK_REGISTRY[key] = spec
+    return spec
+
+
+def _build_task_registry() -> dict[str, dict[str, Any]]:
+    registry: dict[str, dict[str, Any]] = {
+        key: _order_sync_task_spec(platform_code, label=label, description=description)
+        for key, (platform_code, label, description) in _ORDER_SYNC_TASK_DEFS.items()
+    }
+    registry["system.ping"] = {
         "label": "系统心跳",
         "group": "系统",
         "description": "仅用于验证调度链路是否正常，不访问外部服务。",
         "params": [],
         "runner": _run_ping,
-    },
-}
+    }
+    return registry
+
+
+TASK_REGISTRY: dict[str, dict[str, Any]] = _build_task_registry()
 
 
 def task_definitions() -> list[dict[str, Any]]:
@@ -195,7 +216,7 @@ def normalize_job_payload(
         raise ValueError("任务名称不能超过 64 个字符")
 
     task_key = str(payload.get("task_key", current.task_key if current else "") or "").strip()
-    if task_key not in TASK_REGISTRY:
+    if ensure_task_registered(task_key) is None:
         raise ValueError("调用目标未注册")
 
     raw_parameters = payload.get("parameters", current.parameters if current else None) or {}
@@ -351,12 +372,15 @@ def execute_scheduled_job(job_id: int, log_id: int) -> dict[str, Any]:
     try:
         if job is None:
             raise ValueError("任务已删除")
-        spec = TASK_REGISTRY.get(job.task_key)
+        task_key = str(job.task_key or "").strip()
+        if task_key != job.task_key:
+            job.task_key = task_key
+        spec = ensure_task_registered(task_key)
         if spec is None:
-            raise ValueError(f"调用目标 {job.task_key} 未注册")
+            raise ValueError(f"调用目标 {task_key} 未注册")
         parameters = job.parameters if isinstance(job.parameters, dict) else {}
         result = spec["runner"](parameters)
-        message = summarize_result(job.task_key, result)
+        message = summarize_result(task_key, result)
     except Exception as exc:  # noqa: BLE001 - 单次执行失败要落日志而不是抛出
         db.session.rollback()
         job = db.session.get(ScheduledJob, int(job_id))
@@ -382,9 +406,16 @@ def execute_scheduled_job(job_id: int, log_id: int) -> dict[str, Any]:
 
 
 def trigger_job(
-    job: ScheduledJob, trigger_type: str = "manual", allow_inline: bool = True
+    job: ScheduledJob,
+    trigger_type: str = "manual",
+    allow_inline: bool = True,
+    *,
+    sync: bool = False,
 ) -> ScheduledJobLog:
-    """立即执行一次（不影响 cron 计划），返回执行日志。"""
+    """立即执行一次（不影响 cron 计划），返回执行日志。
+
+    sync=True 时在 API 进程内同步跑完（适合任务中心「立即执行」，无 worker 也能看到结果）。
+    """
     if trigger_type not in TRIGGER_TYPES:
         trigger_type = "manual"
     if job.concurrent and has_running_log(job.id):
@@ -401,6 +432,11 @@ def trigger_job(
     )
     db.session.add(log)
     db.session.commit()
+
+    if sync:
+        execute_scheduled_job(job.id, log.id)
+        db.session.refresh(log)
+        return log
 
     from app.tasks.scheduler import run_scheduled_job
 

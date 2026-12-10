@@ -1,7 +1,7 @@
 "use client"
 
 import { FormEvent, useEffect, useState } from "react"
-import { useRouter, useSearchParams } from "next/navigation"
+import { useSearchParams } from "next/navigation"
 import { Check, ChevronDown, Eye, EyeOff, Globe } from "lucide-react"
 import { toast } from "sonner"
 
@@ -15,13 +15,12 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { api } from "@/lib/api"
-import { writeSession, type Session } from "@/lib/session"
+import { type ApiEnvelope } from "@/lib/api"
+import { clearSession, writeSession, type Session } from "@/lib/session"
 
 const rememberedUsernameKey = "listora.remembered-username"
 
 export default function LoginPage() {
-  const router = useRouter()
   const searchParams = useSearchParams()
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
@@ -29,6 +28,7 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState("")
+  const [backendHint, setBackendHint] = useState("")
 
   useEffect(() => {
     const saved = window.localStorage.getItem(rememberedUsernameKey)
@@ -39,8 +39,27 @@ export default function LoginPage() {
     setRemember(true)
   }, [])
 
-  async function onSubmit(event: FormEvent) {
-    event.preventDefault()
+  useEffect(() => {
+    fetch("/api/v1/health")
+      .then(async (response) => {
+        const body = (await response.json()) as { code?: number; data?: { service?: string } }
+        if (body.code !== 0 || body.data?.service !== "mall-erp-api") {
+          setBackendHint(
+            "当前地址连到的不是 shop_platform 后端。请用 http://localhost:3001 或 http://127.0.0.1:3001 打开（二者登录态不互通，请固定一种），并确认 backend 在 5001 已启动。",
+          )
+        }
+      })
+      .catch(() => {
+        setBackendHint("无法连接后端 API，请在 backend 目录运行 flask --app wsgi:app run --port 5001。")
+      })
+  }, [])
+
+  async function performLogin() {
+    if (submitting) return
+    if (!username.trim() || !password) {
+      setError("请输入账号和密码")
+      return
+    }
     setSubmitting(true)
     setError("")
     if (remember) {
@@ -49,25 +68,48 @@ export default function LoginPage() {
       window.localStorage.removeItem(rememberedUsernameKey)
     }
     try {
-      const body = await api<Session>("/auth/login", {
+      clearSession()
+      const response = await fetch("/api/v1/auth/login", {
         method: "POST",
-        body: JSON.stringify({ username, password }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: username.trim(), password }),
       })
-      if (body.code !== 0 || !body.data) {
-        const message = body.message || "登录失败"
+      const raw = await response.text()
+      let body: ApiEnvelope<Session> | null = null
+      try {
+        body = raw ? (JSON.parse(raw) as ApiEnvelope<Session>) : null
+      } catch {
+        body = null
+      }
+      if (!body) {
+        throw new Error(raw.trim().slice(0, 200) || "响应无法解析")
+      }
+      if (body.code !== 0 || !body.data?.access_token) {
+        const wrongService = typeof body.code !== "number"
+        const message = wrongService
+          ? "登录接口不是本系统：请改用 http://localhost:3001 或 http://127.0.0.1:3001 访问。"
+          : body.message || "登录失败"
         setError(message)
         toast.error(message)
         return
       }
       writeSession(body.data)
       const next = searchParams.get("next")
-      router.replace(next && next.startsWith("/") && !next.startsWith("//") ? next : "/dashboard")
-    } catch {
-      setError("无法连接服务器")
-      toast.error("无法连接服务器")
+      const dest = next && next.startsWith("/") && !next.startsWith("//") ? next : "/dashboard"
+      window.location.href = dest
+      return
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "无法连接服务器"
+      setError(message === "正在跳转登录页" ? "无法连接服务器" : message)
+      toast.error(message === "正在跳转登录页" ? "无法连接服务器" : message)
     } finally {
       setSubmitting(false)
     }
+  }
+
+  function onSubmit(event: FormEvent) {
+    event.preventDefault()
+    void performLogin()
   }
 
   return (
@@ -82,7 +124,7 @@ export default function LoginPage() {
 
       <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(360px,0.86fr)_minmax(0,1.14fr)] lg:pr-4 lg:pb-4">
         <section className="flex items-center overflow-y-auto px-6 py-6 sm:px-12 lg:px-16 xl:pl-24">
-          <form className="w-full max-w-[340px]" onSubmit={onSubmit}>
+          <form className="w-full max-w-[340px]" onSubmit={onSubmit} noValidate>
             <h1 className="text-[28px] leading-none font-semibold tracking-tight">登录工作台</h1>
             <p className="mt-3 text-sm text-[#8d8d8d]">请输入您的账号信息以继续</p>
 
@@ -149,6 +191,12 @@ export default function LoginPage() {
               </button>
             </div>
 
+            {backendHint ? (
+              <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-950" role="status">
+                {backendHint}
+              </p>
+            ) : null}
+
             {error ? (
               <p className="mt-3 text-sm text-red-600" role="alert">
                 {error}
@@ -156,9 +204,10 @@ export default function LoginPage() {
             ) : null}
 
             <Button
-              type="submit"
+              type="button"
               disabled={submitting}
               className="mt-4 h-11 w-full rounded-lg bg-[#1c1c1c] text-sm font-medium text-white hover:bg-black"
+              onClick={() => void performLogin()}
             >
               {submitting ? "登录中" : "登录"}
             </Button>

@@ -2,7 +2,7 @@
 
 import Image from "next/image"
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertTriangle, History, Loader2, Package, RefreshCw, RotateCcw, Search, Truck } from "lucide-react"
+import { AlertTriangle, History, Loader2, Package, RefreshCw, RotateCcw, Search, Store, Truck } from "lucide-react"
 import { toast } from "sonner"
 
 import { OrderSubNav, orderViewByPath } from "@/components/layout/order-sub-nav"
@@ -12,6 +12,7 @@ import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { findPage } from "@/config/navigation"
 import { api } from "@/lib/api"
+import { readSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
 
 type OrderSummary = {
@@ -194,8 +195,43 @@ function paymentInfoText(order: OrderRow) {
 }
 
 function LineCover({ src, title }: { src: string | null | undefined; title: string }) {
-  if (src && (src.startsWith("https://") || src.startsWith("http://"))) {
-    return <Image src={src} alt={title} width={72} height={72} unoptimized className="size-full object-cover" />
+  const [url, setUrl] = useState("")
+  useEffect(() => {
+    if (!src) {
+      setUrl("")
+      return
+    }
+    if (src.startsWith("https://") || src.startsWith("http://")) {
+      setUrl(src)
+      return
+    }
+    if (!src.startsWith("/")) {
+      setUrl("")
+      return
+    }
+    // 本地商品图走鉴权接口，带 token 拉取后转 blob URL
+    const controller = new AbortController()
+    let objectUrl = ""
+    const token = readSession()?.access_token
+    fetch(src, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error("Image unavailable")
+        return response.blob()
+      })
+      .then((blob) => {
+        if (!controller.signal.aborted) {
+          objectUrl = URL.createObjectURL(blob)
+          setUrl(objectUrl)
+        }
+      })
+      .catch(() => setUrl(""))
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [src])
+  if (url) {
+    return <Image src={url} alt={title} width={72} height={72} unoptimized className="size-full object-cover" />
   }
   return <Package className="size-7 text-muted-foreground" />
 }
@@ -244,6 +280,8 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
 
   const canShip = permissions.includes("order.ship")
   const canRefund = permissions.includes("order.refund")
+  // 暂时屏蔽订单发货入口：仅隐藏按钮，相关表单与逻辑保留，需要恢复时改为 true
+  const SHOW_SHIP_ACTION = false
 
   const load = useCallback(() => {
     setLoading(true)
@@ -535,6 +573,10 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/30 px-4 py-2.5 text-sm">
                       <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
                         <span className="font-mono text-xs text-foreground">{order.order_no}</span>
+                        <span className="inline-flex items-center gap-1 rounded-full border bg-background px-2 py-0.5 text-xs font-medium text-foreground">
+                          <Store className="size-3 text-muted-foreground" />
+                          {[order.platform, order.shop].filter(Boolean).join(" · ")}
+                        </span>
                         <span>{formatOrderTime(order.created_at)}</span>
                         <span>
                           {order.item_count} 件商品 · {order.sku_count} 个 SKU
@@ -588,7 +630,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                         <button type="button" className="text-right text-primary hover:underline" onClick={() => setDetailId(order.id)}>
                           查看详情
                         </button>
-                        {canShip && (order.fulfillment_status === "pending_shipment" || order.fulfillment_status === "unfulfilled") && order.payment_status === "paid" ? (
+                        {SHOW_SHIP_ACTION && canShip && (order.fulfillment_status === "pending_shipment" || order.fulfillment_status === "unfulfilled") && order.payment_status === "paid" ? (
                           <Button
                             type="button"
                             className="mt-1"
@@ -809,7 +851,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   </form>
                 ) : (
                   <div className="flex gap-2">
-                    {canShip ? (
+                    {SHOW_SHIP_ACTION && canShip ? (
                       <Button
                         type="button"
                         className="flex-1"

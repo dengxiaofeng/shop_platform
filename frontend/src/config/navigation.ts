@@ -67,10 +67,10 @@ export const navigation: NavGroup[] = [
         hidden: true,
       },
       {
-        title: "商品分类",
+        title: "商品类目",
         href: "/products/categories",
         permission: "menu.categories",
-        description: "维护分类树，以及分类上的必填字段规则。",
+        description: "维护类目树，以及类目上的必填字段规则。",
       },
       {
         title: "品牌",
@@ -150,7 +150,7 @@ export const navigation: NavGroup[] = [
         description: "预览数量并二次确认。失败和未知状态不会显示为全部成功。",
       },
       {
-        title: "挂售记录",
+        title: "挂售任务",
         href: "/publishing/records",
         permission: "menu.publishing.records",
         description: "查看外部刊登 ID、期望状态和最近确认的远端状态。",
@@ -195,7 +195,7 @@ export const navigation: NavGroup[] = [
         title: "字段映射",
         href: "/platforms/mappings",
         permission: "menu.platforms.mappings",
-        description: "维护分类、品牌、成色和字段映射。映射不进入商品核心表。",
+        description: "维护类目、品牌、成色和字段映射。映射不进入商品核心表。",
       },
       {
         title: "授权配置",
@@ -242,7 +242,7 @@ export const navigation: NavGroup[] = [
       { title: "操作日志", href: "/system/logs", permission: "menu.system.logs", description: "关键操作审计。普通管理员不能修改历史日志。" },
       { title: "系统设置", href: "/system/settings", permission: "menu.system.settings", description: "站点、上传、识别与任务参数的分组配置。" },
       { title: "接口追踪", href: "/system/traces", permission: "menu.system.traces", description: "API 请求耗时与上下架、订单操作的业务链路。" },
-      { title: "通知", href: "/system/notifications", permission: "menu.system.notifications", description: "授权到期、发布失败、库存冲突和低库存提醒。" },
+      { title: "通知", href: "/system/notifications", permission: "menu.system.notifications", description: "订单、上架与库存消息统一汇总，支持未读筛选和一键已读。" },
     ],
   },
 ]

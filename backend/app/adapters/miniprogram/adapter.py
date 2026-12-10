@@ -143,7 +143,7 @@ class MiniProgramOpenClient:
     def profile(self) -> dict:
         return self._request("GET", "/open/profile")
 
-    # 品牌 / 分类元数据：同步商品前用于 brandId / categoryId 映射
+    # 品牌 / 类目元数据：同步商品前用于 brandId / categoryId 映射
     def catalog_meta(self) -> dict:
         return self._request("GET", "/open/catalog/meta")
 

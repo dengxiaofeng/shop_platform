@@ -70,6 +70,10 @@ type AccountFormState = {
   base_url: string
   token: string
   webhook_secret: string
+  erp_header_name: string
+  merchant_header_name: string
+  erp_secret: string
+  merchant_secret: string
   category_id: string
   fulfillment_policy_id: string
   payment_policy_id: string
@@ -182,6 +186,12 @@ function buildEbayListingSetupFromAccountConfig(
     checks,
     policies: options?.policies ?? { fulfillment: [], payment: [], return: [] },
   }
+}
+
+function isEbayListingSetup(value: unknown): value is EbayListingSetup {
+  if (!value || typeof value !== "object") return false
+  const row = value as EbayListingSetup
+  return typeof row.marketplace_id === "string" && row.checks != null && row.policies != null
 }
 
 function buildEbayListingSetupFromBootstrap(data: EbayBootstrapResult): EbayListingSetup | null {
@@ -308,7 +318,7 @@ export function PlatformWorkspace() {
   const [listingSetup, setListingSetup] = useState<EbayListingSetup | null>(null)
   const [detailListingSetup, setDetailListingSetup] = useState<EbayListingSetup | null>(null)
   const [listingSetupLoading, setListingSetupLoading] = useState(false)
-  const [maskedCredentials, setMaskedCredentials] = useState<{ appId: string | null; certId: string | null; devId: string | null; token: string | null; webhookSecret: string | null }>({ appId: null, certId: null, devId: null, token: null, webhookSecret: null })
+  const [maskedCredentials, setMaskedCredentials] = useState<{ appId: string | null; certId: string | null; devId: string | null; token: string | null; webhookSecret: string | null; erpSecret: string | null; merchantSecret: string | null }>({ appId: null, certId: null, devId: null, token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
   const [form, setForm] = useState<AccountFormState>({
     platform_code: "ebay",
     shop_name: "",
@@ -323,6 +333,10 @@ export function PlatformWorkspace() {
     base_url: "",
     token: "",
     webhook_secret: "",
+    erp_header_name: "",
+    merchant_header_name: "",
+    erp_secret: "",
+    merchant_secret: "",
     category_id: "",
     fulfillment_policy_id: "",
     payment_policy_id: "",
@@ -391,12 +405,6 @@ export function PlatformWorkspace() {
     } finally {
       setConnecting(false)
     }
-  }
-
-  function isEbayListingSetup(value: unknown): value is EbayListingSetup {
-    if (!value || typeof value !== "object") return false
-    const row = value as EbayListingSetup
-    return typeof row.marketplace_id === "string" && row.checks != null && row.policies != null
   }
 
   async function bootstrapEbayPolicies(accountId: number) {
@@ -535,7 +543,7 @@ export function PlatformWorkspace() {
     setEditingId(null)
     setFormSaving(false)
     setListingSetup(null)
-    setMaskedCredentials({ appId: null, certId: null, devId: null, token: null, webhookSecret: null })
+    setMaskedCredentials({ appId: null, certId: null, devId: null, token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
     setForm({
       platform_code: "ebay",
       shop_name: "",
@@ -550,6 +558,10 @@ export function PlatformWorkspace() {
       base_url: "",
       token: "",
       webhook_secret: "",
+      erp_header_name: "",
+      merchant_header_name: "",
+      erp_secret: "",
+      merchant_secret: "",
       category_id: "",
       fulfillment_policy_id: "",
       payment_policy_id: "",
@@ -561,8 +573,8 @@ export function PlatformWorkspace() {
     setForm((current) => ({
       ...current,
       platform_code: platformCode,
-      currency: platformCode === "wechat_mp" ? "CNY" : "USD",
-      market: platformCode === "wechat_mp" ? "" : "US",
+      currency: platformCode === "ebay" ? "USD" : "CNY",
+      market: platformCode === "ebay" ? "US" : "",
     }))
   }
 
@@ -596,6 +608,8 @@ export function PlatformWorkspace() {
         devId: credItem("Dev ID"),
         token: credItem("Token"),
         webhookSecret: credItem("Webhook Secret"),
+        erpSecret: credItem("ERP 密钥"),
+        merchantSecret: credItem("商家密钥"),
       })
       setEditAuthorized(row.credentials.user_authorized)
       if (setupResult && setupResult.code === 0 && setupResult.data) setEditSetup(setupResult.data)
@@ -613,6 +627,10 @@ export function PlatformWorkspace() {
         base_url: configItemValue(row.config_items, "base_url"),
         token: "",
         webhook_secret: "",
+        erp_header_name: configItemValue(row.config_items, "erp_header_name"),
+        merchant_header_name: configItemValue(row.config_items, "merchant_header_name"),
+        erp_secret: "",
+        merchant_secret: "",
         category_id: configItemValue(row.config_items, "category_id"),
         fulfillment_policy_id: configItemValue(row.config_items, "fulfillment_policy_id"),
         payment_policy_id: configItemValue(row.config_items, "payment_policy_id"),
@@ -632,19 +650,24 @@ export function PlatformWorkspace() {
     event.preventDefault()
     const creating = editingId === null
     const isEbay = form.platform_code === "ebay"
+    const isFen95 = form.platform_code === "fen95"
     if (!form.shop_name.trim() || !form.external_shop_id.trim()) {
       toast.error("请填写店铺名称与外部店铺 ID")
       return
     }
     if (!isEbay && !form.base_url.trim()) {
-      toast.error("请填写小程序 API 基址")
+      toast.error(isFen95 ? "请填写 95分 API 基址" : "请填写小程序 API 基址")
       return
     }
     if (isEbay && creating && (!form.app_id.trim() || !form.cert_id.trim())) {
       toast.error("请填写 App ID 与 Cert ID")
       return
     }
-    if (!isEbay && creating && !form.token.trim()) {
+    if (isFen95 && creating && (!form.erp_header_name.trim() || !form.erp_secret.trim())) {
+      toast.error("请填写 ERP 标识与 ERP 密钥")
+      return
+    }
+    if (form.platform_code === "wechat_mp" && creating && !form.token.trim()) {
       toast.error("请填写小程序 Token")
       return
     }
@@ -665,6 +688,13 @@ export function PlatformWorkspace() {
       if (form.fulfillment_policy_id.trim()) payload.fulfillment_policy_id = form.fulfillment_policy_id.trim()
       if (form.payment_policy_id.trim()) payload.payment_policy_id = form.payment_policy_id.trim()
       if (form.return_policy_id.trim()) payload.return_policy_id = form.return_policy_id.trim()
+    } else if (isFen95) {
+      payload.platform_code = "fen95"
+      payload.base_url = form.base_url.trim()
+      payload.erp_header_name = form.erp_header_name.trim()
+      payload.merchant_header_name = form.merchant_header_name.trim()
+      if (form.erp_secret.trim()) payload.erp_secret = form.erp_secret.trim()
+      if (form.merchant_secret.trim()) payload.merchant_secret = form.merchant_secret.trim()
     } else {
       payload.platform_code = "wechat_mp"
       payload.base_url = form.base_url.trim()
@@ -772,9 +802,17 @@ export function PlatformWorkspace() {
                           编辑配置
                         </Button>
                       ) : null}
-                      {account.platform_code === "ebay" && canAuthorize && account.user_authorized !== true ? (
-                        <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => void connectEbay(account.id)}>
-                          卖家授权
+                      {account.platform_code === "ebay" && canAuthorize ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={account.user_authorized === true ? "secondary" : "outline"}
+                          className="h-7 text-xs"
+                          disabled={connecting}
+                          onClick={() => void connectEbay(account.id)}
+                        >
+                          {connecting ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                          {account.user_authorized === true ? "重新授权" : "卖家授权"}
                         </Button>
                       ) : null}
                     </div>
@@ -872,18 +910,24 @@ export function PlatformWorkspace() {
                         </div>
                       ) : null}
                       {detailSetup?.hint ? <p className="leading-relaxed">{detailSetup.hint}</p> : null}
-                      {!detail.credentials.user_authorized && canAuthorize ? (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="mt-1"
-                          disabled={connecting}
-                          onClick={() => void connectEbay(detail.id)}
-                        >
-                          {connecting ? <Loader2 className="size-4 animate-spin" /> : null}
-                          卖家授权
-                        </Button>
+                      {canAuthorize ? (
+                        <div className="mt-2 space-y-2">
+                          {detail.credentials.user_authorized ? (
+                            <p className="text-[11px] leading-relaxed">
+                              在 eBay 开发者中心调整 Scope 或订单同步报 invalid_scope 时，请重新授权以刷新卖家 Token。
+                            </p>
+                          ) : null}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={connecting}
+                            onClick={() => void connectEbay(detail.id)}
+                          >
+                            {connecting ? <Loader2 className="size-4 animate-spin" /> : null}
+                            {detail.credentials.user_authorized ? "重新授权" : "卖家授权"}
+                          </Button>
+                        </div>
                       ) : null}
                     </div>
                   ) : null}
@@ -944,6 +988,7 @@ export function PlatformWorkspace() {
                 >
                   <option value="ebay">eBay</option>
                   <option value="wechat_mp">微信小程序</option>
+                  <option value="fen95">95分</option>
                 </select>
               </div>
             ) : null}
@@ -954,29 +999,43 @@ export function PlatformWorkspace() {
                   id="account-shop-name"
                   value={form.shop_name}
                   onChange={(event) => setForm((current) => ({ ...current, shop_name: event.target.value }))}
-                  placeholder={form.platform_code === "wechat_mp" ? "例如 甄选商城小程序" : "例如 eBay 生产店铺"}
+                  placeholder={
+                    form.platform_code === "wechat_mp"
+                      ? "例如 甄选商城小程序"
+                      : form.platform_code === "fen95"
+                        ? "例如 三奢集"
+                        : "例如 eBay 生产店铺"
+                  }
                   autoFocus
                 />
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="account-environment">运行环境</Label>
-                <select
-                  id="account-environment"
-                  value={form.environment}
-                  onChange={(event) => setForm((current) => ({ ...current, environment: event.target.value }))}
-                  className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <option value="sandbox">沙箱环境（Sandbox）</option>
-                  <option value="production">生产环境（Production）</option>
-                </select>
-              </div>
+              {form.platform_code !== "fen95" ? (
+                <div className="space-y-2">
+                  <Label htmlFor="account-environment">运行环境</Label>
+                  <select
+                    id="account-environment"
+                    value={form.environment}
+                    onChange={(event) => setForm((current) => ({ ...current, environment: event.target.value }))}
+                    className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="sandbox">沙箱环境（Sandbox）</option>
+                    <option value="production">生产环境（Production）</option>
+                  </select>
+                </div>
+              ) : null}
               <div className="space-y-2">
                 <Label htmlFor="account-external-id">外部店铺 ID</Label>
                 <Input
                   id="account-external-id"
                   value={form.external_shop_id}
                   onChange={(event) => setForm((current) => ({ ...current, external_shop_id: event.target.value }))}
-                  placeholder={form.platform_code === "wechat_mp" ? "例如 mp-main" : "例如 production-main"}
+                  placeholder={
+                    form.platform_code === "wechat_mp"
+                      ? "例如 mp-main"
+                      : form.platform_code === "fen95"
+                        ? "例如 sansheji"
+                        : "例如 production-main"
+                  }
                 />
               </div>
               <div className="space-y-2">
@@ -985,7 +1044,7 @@ export function PlatformWorkspace() {
                   id="account-currency"
                   value={form.currency}
                   onChange={(event) => setForm((current) => ({ ...current, currency: event.target.value }))}
-                  placeholder={form.platform_code === "wechat_mp" ? "CNY" : "USD"}
+                  placeholder={form.platform_code === "ebay" ? "USD" : "CNY"}
                 />
               </div>
               {form.platform_code === "ebay" ? (
@@ -1016,7 +1075,11 @@ export function PlatformWorkspace() {
                     id="account-base-url"
                     value={form.base_url}
                     onChange={(event) => setForm((current) => ({ ...current, base_url: event.target.value }))}
-                    placeholder="http://127.0.0.1:5001/api/v1 或 https://<api-host>/api/v1"
+                    placeholder={
+                      form.platform_code === "fen95"
+                        ? "http://www.95fenapp.com"
+                        : "http://127.0.0.1:5001/api/v1 或 https://<api-host>/api/v1"
+                    }
                   />
                 </div>
               )}
@@ -1115,6 +1178,53 @@ export function PlatformWorkspace() {
                 </div>
               </div>
             ) : null}
+            {form.platform_code === "fen95" ? (
+              <div className="rounded-lg border bg-muted/40 p-3">
+                <p className="text-xs font-medium">95分开放平台凭据</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  ERP 标识与 ERP 密钥由 95 分提供；商家标识与商家密钥通过商家入驻获取。
+                  {editingId !== null ? "密钥留空表示不修改。" : ""}
+                </p>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label htmlFor="account-erp-header">ERP 标识</Label>
+                    <Input
+                      id="account-erp-header"
+                      value={form.erp_header_name}
+                      onChange={(event) => setForm((current) => ({ ...current, erp_header_name: event.target.value }))}
+                      placeholder="例如 sansheji"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="account-merchant-header">商家标识</Label>
+                    <Input
+                      id="account-merchant-header"
+                      value={form.merchant_header_name}
+                      onChange={(event) => setForm((current) => ({ ...current, merchant_header_name: event.target.value }))}
+                      placeholder="商家入驻后由 95 分下发"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="account-erp-secret">ERP 密钥</Label>
+                    <Input
+                      id="account-erp-secret"
+                      value={form.erp_secret}
+                      onChange={(event) => setForm((current) => ({ ...current, erp_secret: event.target.value }))}
+                      placeholder={maskedCredentials.erpSecret ? `已保存 ${maskedCredentials.erpSecret}，留空不修改` : "ERP 密钥"}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="account-merchant-secret">商家密钥</Label>
+                    <Input
+                      id="account-merchant-secret"
+                      value={form.merchant_secret}
+                      onChange={(event) => setForm((current) => ({ ...current, merchant_secret: event.target.value }))}
+                      placeholder={maskedCredentials.merchantSecret ? `已保存 ${maskedCredentials.merchantSecret}，留空不修改` : "商家入驻后由 95 分下发"}
+                    />
+                  </div>
+                </div>
+              </div>
+            ) : null}
             {editingId !== null && form.platform_code === "ebay" ? (
               <div className="rounded-lg border bg-muted/40 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1141,18 +1251,24 @@ export function PlatformWorkspace() {
                 {editSetup?.hint ? (
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{editSetup.hint}</p>
                 ) : null}
-                {!editAuthorized && canAuthorize ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="mt-3"
-                    disabled={connecting}
-                    onClick={() => void connectEbay(editingId)}
-                  >
-                    {connecting ? <Loader2 className="size-4 animate-spin" /> : null}
-                    卖家授权
-                  </Button>
+                {canAuthorize ? (
+                  <div className="mt-3 space-y-2">
+                    {editAuthorized ? (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        Scope 变更或 Token 失效时，保存配置后也可直接重新授权（无需清空凭据）。
+                      </p>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={connecting}
+                      onClick={() => void connectEbay(editingId)}
+                    >
+                      {connecting ? <Loader2 className="size-4 animate-spin" /> : null}
+                      {editAuthorized ? "重新授权" : "卖家授权"}
+                    </Button>
+                  </div>
                 ) : null}
               </div>
             ) : null}

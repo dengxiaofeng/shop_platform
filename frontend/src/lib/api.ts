@@ -17,13 +17,18 @@ function skipSessionRecovery(path: string) {
   return path.startsWith("/auth/login") || path.startsWith("/auth/refresh") || path.startsWith("/auth/logout")
 }
 
-function redirectToLogin(): Promise<never> {
+function isPublicAuthPath(path: string) {
+  return path.startsWith("/auth/login") || path.startsWith("/auth/logout")
+}
+
+function redirectToLogin(): never {
   clearSession()
   if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
     const next = `${window.location.pathname}${window.location.search}`
     window.location.assign(`/login?next=${encodeURIComponent(next)}`)
+    throw new Error("正在跳转登录页")
   }
-  return new Promise(() => {})
+  throw new Error("登录已过期，请重新登录")
 }
 
 async function refreshSession() {
@@ -53,7 +58,7 @@ async function refreshSession() {
 async function request<T>(path: string, init: RequestInit, retry: boolean): Promise<ApiEnvelope<T>> {
   const headers = new Headers(init.headers)
   const session = readSession()
-  if (session?.access_token) {
+  if (session?.access_token && !isPublicAuthPath(path)) {
     headers.set("Authorization", `Bearer ${session.access_token}`)
   }
   const response = await fetch(`/api/v1${path}`, { ...init, headers })

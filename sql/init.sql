@@ -543,6 +543,25 @@ CREATE TABLE IF NOT EXISTS platform_field_mappings (
   CONSTRAINT fk_platform_field_mappings_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS fen95_base_data (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  account_id BIGINT UNSIGNED NOT NULL,
+  data_type VARCHAR(16) NOT NULL,
+  remote_id BIGINT UNSIGNED NOT NULL,
+  biz_line VARCHAR(16) NOT NULL DEFAULT '',
+  name VARCHAR(128) NOT NULL,
+  parent_remote_id BIGINT UNSIGNED NULL,
+  level INT NOT NULL DEFAULT 0,
+  sort_order INT NOT NULL DEFAULT 0,
+  extra JSON NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_fen95_base_data (account_id, data_type, remote_id, biz_line),
+  CONSTRAINT fk_fen95_base_data_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id),
+  CONSTRAINT chk_fen95_base_data_type CHECK (data_type IN ('category', 'brand', 'quality'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS platform_products (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   sku_id BIGINT UNSIGNED NOT NULL,
@@ -994,7 +1013,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.publishing.batch', '批量上架', 'menu'),
   ('menu.publishing.unpublish', '批量下架', 'menu'),
   ('menu.publishing.store_unpublish', '整店下架', 'menu'),
-  ('menu.publishing.records', '挂售记录', 'menu'),
+  ('menu.publishing.records', '挂售任务', 'menu'),
   ('menu.platforms', '店铺账号', 'menu'),
   ('menu.platforms.wechat', '小程序', 'menu'),
   ('menu.platforms.fen95', '95分', 'menu'),
@@ -1125,6 +1144,7 @@ INSERT IGNORE INTO system_configs (config_key, `value`, description) VALUES
   ('upload.max_files', CAST(20 AS JSON), '单组识别图片数量上限'),
   ('upload.max_bytes', CAST(10485760 AS JSON), '单张图片大小上限，字节'),
   ('upload.allowed_mime', JSON_ARRAY('image/jpeg', 'image/png', 'image/webp'), '允许的图片类型'),
+  ('upload.product_storage', JSON_QUOTE('both'), '商品主图默认存储：local 仅本地、cos 仅腾讯云 COS、both 本地与 COS 双写'),
   ('task.batch_sku_limit', CAST(1000 AS JSON), '单批任务 SKU 上限'),
   ('page.default_size', CAST(20 AS JSON), '默认分页大小'),
   ('page.max_size', CAST(100 AS JSON), '最大分页大小'),

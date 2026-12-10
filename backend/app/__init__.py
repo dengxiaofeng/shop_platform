@@ -37,7 +37,22 @@ def create_app(config_class=Config):
     register_commands(app)
     _register_hooks(app)
     _register_errors(app)
+    _log_product_media_storage(app)
     return app
+
+
+def _log_product_media_storage(app: Flask) -> None:
+    with app.app_context():
+        try:
+            from app.services.product_media_storage import cos_is_configured, default_storage_driver
+
+            app.logger.info(
+                "商品图存储 driver=%s cos_configured=%s",
+                default_storage_driver(),
+                cos_is_configured(),
+            )
+        except Exception as exc:
+            app.logger.warning("商品图存储配置未就绪: %s", exc)
 
 
 def _register_hooks(app: Flask) -> None:

@@ -115,7 +115,7 @@ RECOGNITION_PROMPT = """你是一名专业的二手奢侈品及服装鞋包商�
 不允许输出 Markdown，不允许输出解释性文字，不允许猜测缺失信息。
 
 识别要求：
-1. 商品基础信息：识别品牌、商品分类、商品名称，并尽可能识别系列和具体型号。不允许凭空编造品牌、系列或型号。无法确定时返回 UNKNOWN。
+1. 商品基础信息：识别品牌、商品类目、商品名称，并尽可能识别系列和具体型号。不允许凭空编造品牌、系列或型号。无法确定时返回 UNKNOWN。
 2. 商品外观：识别主颜色、辅助颜色、材质、图案、款式、结构。尺寸标识只有在图片中明确可见时才填写。每个外观字段用 basis 区分 visual（图片直接可见）和 inference（推测）。无法确定时 value 返回 UNKNOWN。
 3. 成色只允许：S 全新或未使用，A 近全新，B 轻微使用痕迹，C 明显使用痕迹，D 严重磨损或损坏，UNKNOWN 无法判断。
 4. 瑕疵只记录图片中能够观察到的问题，检查项固定为：四角磨损、表面划痕、污渍、褪色、开裂、变形、五金氧化、鞋底磨损、衣物起球、线头及破损。status 只允许 观察到、未见、未检查。无法观察的部位必须标记为未检查，不允许写成没有瑕疵。
@@ -159,7 +159,7 @@ def _resolve_brand_id(name: str | None) -> int | None:
 
 
 def _resolve_category_id(category_id: int | None, category_name: str | None, *hints: str | None) -> int | None:
-    """按分类名匹配字典。名称不完全一致时，用标题和外观里出现的最具体分类。"""
+    """按类目名匹配字典。名称不完全一致时，用标题和外观里出现的最具体类目。"""
     try:
         category_id = int(category_id) if category_id not in (None, "") else None
     except (TypeError, ValueError):
@@ -275,7 +275,7 @@ def create_product_from_fields(
         _clip_text(fields.get("structure"), 255),
     )
     if submit_review and not category_id:
-        raise ValueError("提交审核前请选择分类")
+        raise ValueError("提交审核前请选择类目")
     brand_id = fields.get("brand_id") or _resolve_brand_id(_clip_text(fields.get("brand"), 128))
 
     stamp = date.today().strftime("%Y%m%d")
@@ -661,7 +661,7 @@ def recognize_with_model(settings: dict[str, Any], images: list[AiRecognitionIma
     ).all()
     instruction = "这些图片属于同一件商品。只根据可见内容识别，无法确定的字段返回 UNKNOWN。"
     if category_names:
-        instruction += " 商品分类必须从以下已有分类中选择最具体的一项，不要自造名称：" + "、".join(category_names) + "。"
+        instruction += " 商品类目必须从以下已有类目中选择最具体的一项，不要自造名称：" + "、".join(category_names) + "。"
     content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
     for image in images[:8]:
         payload = (recognition_media_root() / image.object_key).read_bytes()
@@ -706,7 +706,7 @@ def recognize_with_model(settings: dict[str, Any], images: list[AiRecognitionIma
 
 
 def apply_product_profile(product: Product, profile: dict[str, Any] | None) -> None:
-    """把识别出的基本信息写到商品上。字典里没有的品牌和分类保留原文，不新建字典项。"""
+    """把识别出的基本信息写到商品上。字典里没有的品牌和类目保留原文，不新建字典项。"""
     if not profile:
         return
     brand_name = _clip_text(profile.get("brand"), 128)

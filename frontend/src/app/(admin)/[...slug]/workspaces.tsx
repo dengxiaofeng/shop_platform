@@ -3,6 +3,7 @@ import type { ReactElement } from "react"
 import { CatalogTaxonomyWorkspace } from "@/components/layout/catalog-taxonomy-workspace"
 import { CollectionWorkspace } from "@/components/layout/collection-workspace"
 import { InventoryWorkspace } from "@/components/layout/inventory-workspace"
+import { NotificationsWorkspace } from "@/components/layout/notifications-workspace"
 import { OrdersWorkspace } from "@/components/layout/orders-workspace"
 import { PlatformWorkspace } from "@/components/layout/platform-workspace"
 import { ProductCreateWorkspace } from "@/components/layout/product-create-workspace"
@@ -76,6 +77,10 @@ const registrations: WorkspaceRegistration[] = [
   {
     paths: ["/system/users", "/system/roles", "/system/menus", "/system/logs", "/system/settings", "/system/traces"],
     render: (pathname) => <SystemWorkspace pathname={pathname} />,
+  },
+  {
+    paths: ["/system/notifications"],
+    render: () => <NotificationsWorkspace />,
   },
   {
     paths: ["/platforms"],

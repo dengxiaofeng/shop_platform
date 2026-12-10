@@ -3,7 +3,7 @@
 import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
 import { FormEvent, useEffect, useState } from "react"
-import { Bell, KeyRound, LogOut, Moon, Sun, X } from "lucide-react"
+import { KeyRound, LogOut, Moon, Sun, X } from "lucide-react"
 import { useTheme } from "next-themes"
 import { toast } from "sonner"
 
@@ -13,6 +13,7 @@ import { api } from "@/lib/api"
 import { clearSession, readSession, writeSession, type AuthUser, type Session } from "@/lib/session"
 import { AppSidebar } from "@/components/layout/app-sidebar"
 import { GlobalSearch } from "@/components/layout/global-search"
+import { NotificationBell } from "@/components/layout/notification-bell"
 import { PermissionsContext } from "@/components/layout/permissions-context"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import {
@@ -49,8 +50,15 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const [passwordDialogOpen, setPasswordDialogOpen] = useState(false)
 
   useEffect(() => {
+    if (!loading && !session) {
+      router.replace("/login")
+    }
+  }, [loading, session, router])
+
+  useEffect(() => {
     const stored = readSession()
     if (!stored) {
+      setLoading(false)
       router.replace("/login")
       return
     }
@@ -132,12 +140,16 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     }
   }
 
-  if (loading || !session) {
+  if (loading) {
     return (
       <div className="flex min-h-svh items-center justify-center text-sm text-muted-foreground">
         正在验证登录
       </div>
     )
+  }
+
+  if (!session) {
+    return null
   }
 
   const current = findPage(pathname)
@@ -172,9 +184,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           <div className="ml-auto flex items-center gap-2">
             <GlobalSearch permissions={session.user.permissions} />
             <Button variant="ghost" size="icon" aria-label="切换深浅主题" onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}>{resolvedTheme === "dark" ? <Sun /> : <Moon />}</Button>
-            <Button variant="ghost" size="icon" aria-label="查看通知" render={<Link href="/system/notifications" />}>
-              <Bell />
-            </Button>
+            <NotificationBell />
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={

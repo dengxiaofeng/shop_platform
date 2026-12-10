@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import secrets
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from pathlib import Path
 from typing import Any
 
-from flask import Blueprint, current_app, g, request
+from app.services.product_image_update import (
+    read_upload_image as _read_upload_image,
+    read_upload_images as _read_upload_images,
+    store_detail_images as _store_detail_images,
+    store_primary_image as _store_primary_image,
+)
+from app.services.product_media_storage import (
+    StoredProductImage,
+    revert_stored_image,
+)
+
+from flask import Blueprint, g, request
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 
@@ -43,12 +52,6 @@ PAGE_SIZE = 20
 MAX_QUANTITY = 1_000_000
 MAX_UNIT_COST = Decimal("99999999999999")
 MAX_BATCH_ITEMS = 50
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
-ALLOWED_IMAGE_MIME = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-}
 
 
 def _actor_id() -> int | None:
@@ -148,61 +151,21 @@ def _resolve_warehouse(warehouse_id: int | None) -> tuple[Warehouse | None, str 
     return warehouse, None
 
 
-def _read_upload_image(file) -> tuple[bytes, str, str] | str:
-    mime = str(getattr(file, "mimetype", "") or "").split(";")[0].strip().lower()
-    suffix = ALLOWED_IMAGE_MIME.get(mime)
-    if suffix is None:
-        filename = str(getattr(file, "filename", "") or "").lower()
-        if filename.endswith(".png"):
-            mime, suffix = "image/png", ".png"
-        elif filename.endswith(".webp"):
-            mime, suffix = "image/webp", ".webp"
-        elif filename.endswith(".jpg") or filename.endswith(".jpeg"):
-            mime, suffix = "image/jpeg", ".jpg"
-        else:
-            return "仅支持 JPG、PNG、WebP 图片"
-    payload = file.read()
-    if not payload:
-        return "图片文件为空"
-    if len(payload) > MAX_IMAGE_BYTES:
-        return "单张图片不能超过 10 MB"
-    return payload, mime, suffix
-
-
-def _store_primary_image(product: Product, payload: bytes, mime: str, suffix: str) -> Path:
-    digest = hashlib.sha256(payload).hexdigest()
-    object_key = f"{product.id}/{digest[:16]}{suffix}"
-    root = Path(current_app.config["PRODUCT_MEDIA_ROOT"]).resolve()
-    absolute = (root / object_key).resolve()
-    if not absolute.is_relative_to(root):
-        raise ValueError("图片路径无效")
-    absolute.parent.mkdir(parents=True, exist_ok=True)
-    absolute.write_bytes(payload)
-    existing_primary = db.session.scalar(
-        select(ProductImage.id).where(ProductImage.product_id == product.id, ProductImage.is_primary.is_(True))
-    )
-    db.session.add(
-        ProductImage(
-            product_id=product.id,
-            object_key=object_key,
-            sha256=digest,
-            mime_type=mime,
-            size_bytes=len(payload),
-            image_role="primary" if existing_primary is None else "detail",
-            sort_order=0 if existing_primary is None else 1,
-            is_primary=existing_primary is None,
-        )
-    )
-    return absolute
-
-
 def _product_profile(payload: dict) -> dict | None:
     profile = payload.get("profile")
     return profile if isinstance(profile, dict) else None
 
 
-def _sync_procurement_product(order: ProcurementOrder, payload: dict, image: tuple[bytes, str, str] | None) -> Path | None:
-    """编辑采购单时，把同一套商品资料写回商品。空字段会清掉，不再保留旧值。"""
+def _sync_procurement_product(
+    order: ProcurementOrder,
+    payload: dict,
+    image: tuple[bytes, str, str] | None,
+    detail_images: list[tuple[bytes, str, str]] | None = None,
+) -> list[StoredProductImage]:
+    """编辑采购单时，把同一套商品资料写回商品。空字段会清掉，不再保留旧值。
+
+    返回本次新写入的图片（用于失败回滚）。image 替换主图，detail_images 追加为细节图。
+    """
     product = db.session.get(Product, order.product_id)
     if product is None:
         raise ValueError("采购商品不存在")
@@ -244,7 +207,7 @@ def _sync_procurement_product(order: ProcurementOrder, payload: dict, image: tup
                 if sale_price is None:
                     raise ValueError("参考售价必须为非负数字")
                 sku.sale_price = sale_price
-    written: Path | None = None
+    written: list[StoredProductImage] = []
     if image is not None:
         data, mime, suffix = image
         for current in db.session.scalars(
@@ -252,7 +215,9 @@ def _sync_procurement_product(order: ProcurementOrder, payload: dict, image: tup
         ).all():
             current.is_primary = False
         db.session.flush()
-        written = _store_primary_image(product, data, mime, suffix)
+        written.append(_store_primary_image(product, data, mime, suffix))
+    if detail_images:
+        written.extend(_store_detail_images(product, detail_images))
     product.updated_by = _actor_id()
     return written
 
@@ -329,6 +294,7 @@ def _serialize_order(
     warehouse: Warehouse | None,
     *,
     has_image: bool = False,
+    image_url: str | None = None,
     brand_name: str | None = None,
     category_name: str | None = None,
 ) -> dict:
@@ -339,6 +305,7 @@ def _serialize_order(
         "product_no": product.product_no,
         "product_title": product.title,
         "has_image": has_image,
+        "image_url": image_url,
         "category_name": category_name,
         "brand_name": brand_name,
         "series": product.series,
@@ -378,10 +345,21 @@ def _load_order_snapshot(order_id: int) -> dict | None:
     ).first()
     if row is None:
         return None
-    has_image = db.session.scalar(
-        select(ProductImage.id).where(ProductImage.product_id == row[1].id).limit(1)
-    ) is not None
-    return _serialize_order(row[0], row[1], row[2], row[3], has_image=has_image, brand_name=row[4], category_name=row[5])
+    from app.services.product_media_storage import primary_images_by_product, product_image_access_url
+
+    primary = primary_images_by_product([row[1].id]).get(row[1].id)
+    has_image = primary is not None
+    image_url = product_image_access_url(row[1].id, primary) if primary else None
+    return _serialize_order(
+        row[0],
+        row[1],
+        row[2],
+        row[3],
+        has_image=has_image,
+        image_url=image_url,
+        brand_name=row[4],
+        category_name=row[5],
+    )
 
 
 def register_procurement_routes(bp: Blueprint) -> None:
@@ -429,11 +407,9 @@ def register_procurement_routes(bp: Blueprint) -> None:
         ).all()
 
         product_ids = [row[1].id for row in rows]
-        image_product_ids = set(
-            db.session.scalars(
-                select(ProductImage.product_id).where(ProductImage.product_id.in_(product_ids))
-            ).all()
-        ) if product_ids else set()
+        from app.services.product_media_storage import primary_images_by_product, product_image_access_url
+
+        primary_images = primary_images_by_product(product_ids)
 
         summary = {
             "total": db.session.scalar(select(func.count(ProcurementOrder.id))) or 0,
@@ -473,7 +449,8 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 "items": [
                     _serialize_order(
                         row[0], row[1], row[2], row[3],
-                        has_image=row[1].id in image_product_ids,
+                        has_image=row[1].id in primary_images,
+                        image_url=product_image_access_url(row[1].id, primary_images.get(row[1].id)),
                         brand_name=row[4],
                         category_name=row[5],
                     ) for row in rows
@@ -532,12 +509,14 @@ def register_procurement_routes(bp: Blueprint) -> None:
     @permission_required("procurement.create")
     def create_procurement():
         upload = None
+        detail_uploads: list[Any] = []
         if request.content_type and "multipart/form-data" in request.content_type:
             try:
                 payload = json.loads(request.form.get("payload") or "{}")
             except json.JSONDecodeError:
                 return fail("采购单数据格式无效", 42201, 422)
             upload = request.files.get("image")
+            detail_uploads = request.files.getlist("images")
         else:
             payload = request.get_json(silent=True) or {}
         if not isinstance(payload, dict):
@@ -549,6 +528,12 @@ def register_procurement_routes(bp: Blueprint) -> None:
             if isinstance(parsed, str):
                 return fail(parsed, 42201, 422)
             image = parsed
+        detail_images, error = _read_upload_images(detail_uploads)
+        if error is not None:
+            return fail(error, 42201, 422)
+        # 未单独上传主图时，第一张细节图兜底为主图
+        if image is None and detail_images:
+            image, detail_images = detail_images[0], detail_images[1:]
 
         product = None
         sku = None
@@ -630,7 +615,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
             return fail("备注不能超过 1000 字", 42201, 422)
 
         user_id = _actor_id()
-        written_image: Path | None = None
+        written_images: list[StoredProductImage] = []
         try:
             if product is None or sku is None:
                 product, sku, error = _create_product_from_image(
@@ -644,7 +629,9 @@ def register_procurement_routes(bp: Blueprint) -> None:
                     raise ValueError(error or "创建商品失败")
             if image is not None:
                 data, mime, suffix = image
-                written_image = _store_primary_image(product, data, mime, suffix)
+                written_images.append(_store_primary_image(product, data, mime, suffix))
+            if detail_images:
+                written_images.extend(_store_detail_images(product, detail_images))
             procurement_no = _generate_procurement_no()
             if procurement_no is None:
                 raise ValueError("生成采购单号失败，请重试")
@@ -685,13 +672,13 @@ def register_procurement_routes(bp: Blueprint) -> None:
             db.session.commit()
         except ValueError as exc:
             db.session.rollback()
-            if written_image is not None:
-                written_image.unlink(missing_ok=True)
+            for stored in written_images:
+                revert_stored_image(stored)
             return fail(str(exc), 42201, 422)
         except IntegrityError:
             db.session.rollback()
-            if written_image is not None:
-                written_image.unlink(missing_ok=True)
+            for stored in written_images:
+                revert_stored_image(stored)
             return fail("采购单号冲突，请重试", 40901, 409)
         return ok(_load_order_snapshot(order.id))
 
@@ -838,7 +825,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
 
         user_id = _actor_id()
         created_ids: list[int] = []
-        written_images: list[Path] = []
+        written_images: list[StoredProductImage] = []
         try:
             for row in prepared:
                 product = row["product"]
@@ -900,13 +887,13 @@ def register_procurement_routes(bp: Blueprint) -> None:
             db.session.commit()
         except ValueError as exc:
             db.session.rollback()
-            for path in written_images:
-                path.unlink(missing_ok=True)
+            for stored in written_images:
+                revert_stored_image(stored)
             return fail(str(exc), 42201, 422)
         except IntegrityError:
             db.session.rollback()
-            for path in written_images:
-                path.unlink(missing_ok=True)
+            for stored in written_images:
+                revert_stored_image(stored)
             return fail("采购单号冲突，请重试", 40901, 409)
 
         snapshots = [snapshot for order_id in created_ids if (snapshot := _load_order_snapshot(order_id))]
@@ -924,12 +911,14 @@ def register_procurement_routes(bp: Blueprint) -> None:
             return fail("已入库或已取消的采购单不能修改", 42201, 422)
 
         upload = None
+        detail_uploads: list[Any] = []
         if request.content_type and "multipart/form-data" in request.content_type:
             try:
                 payload = json.loads(request.form.get("payload") or "{}")
             except json.JSONDecodeError:
                 return fail("采购单数据格式无效", 42201, 422)
             upload = request.files.get("image")
+            detail_uploads = request.files.getlist("images")
         else:
             payload = request.get_json(silent=True) or {}
         if not isinstance(payload, dict):
@@ -940,6 +929,9 @@ def register_procurement_routes(bp: Blueprint) -> None:
             if isinstance(parsed_image, str):
                 return fail(parsed_image, 42201, 422)
             image = parsed_image
+        detail_images, error = _read_upload_images(detail_uploads)
+        if error is not None:
+            return fail(error, 42201, 422)
         changes: dict[str, Any] = {}
 
         if "product_id" in payload:
@@ -1068,10 +1060,10 @@ def register_procurement_routes(bp: Blueprint) -> None:
 
         order.total_cost = _money(order.unit_cost * order.quantity)
         order.updated_by = _actor_id()
-        written_image: Path | None = None
+        written_images: list[StoredProductImage] = []
         try:
-            written_image = _sync_procurement_product(order, payload, image)
-            if changes or payload.get("title") or _product_profile(payload) or image is not None:
+            written_images = _sync_procurement_product(order, payload, image, detail_images)
+            if changes or payload.get("title") or _product_profile(payload) or image is not None or detail_images:
                 record_event(
                     "procurement",
                     order.id,
@@ -1083,13 +1075,13 @@ def register_procurement_routes(bp: Blueprint) -> None:
             db.session.commit()
         except ValueError as exc:
             db.session.rollback()
-            if written_image is not None:
-                written_image.unlink(missing_ok=True)
+            for stored in written_images:
+                revert_stored_image(stored)
             return fail(str(exc), 42201, 422)
         except IntegrityError:
             db.session.rollback()
-            if written_image is not None:
-                written_image.unlink(missing_ok=True)
+            for stored in written_images:
+                revert_stored_image(stored)
             return fail("保存采购单失败", 40901, 409)
         return ok(_load_order_snapshot(order.id))
 

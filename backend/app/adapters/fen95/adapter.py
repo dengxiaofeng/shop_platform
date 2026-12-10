@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import uuid
 from decimal import Decimal, ROUND_HALF_UP
@@ -45,6 +44,7 @@ FEN95_GOODS_STATUS_MAP = {
 }
 
 PATH_ADD_GOODS = "/api_tob/addOrderGoods/v1.0"
+PATH_UPDATE_ORDER_GOODS = "/api_tob/updateOrderGoods/v1.0"
 PATH_GOODS_INFO = "/api_tob/goodsInfo/v1.0"
 PATH_UPDATE_PRICE = "/api_tob/updatePrice/v1.0"
 PATH_CANCEL_ORDER = "/api_tob/cancelOrder/v1.0"
@@ -126,23 +126,41 @@ class Fen95OpenClient:
             timeout=timeout,
         )
 
-    def _signed_query(self, params: dict[str, Any]) -> dict[str, Any]:
-        signed = dict(params)
-        signed["timestamp"] = int(time.time())
-        signed["token"] = generate_token(
-            signed,
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        auth_in_query: bool = False,
+    ) -> Any:
+        """签名规则与官方 SDK 一致；addOrderGoods 等老接口只从 URL 参数读取 token。
+
+        - 默认（SDK 方式）：timestamp 与 token 放入请求体参与签名。
+        - auth_in_query=True：token/timestamp 放 URL query（服务端 PHP 老接口），
+          请求体仅业务参数；签名参数集 = 业务参数 + timestamp。
+        """
+        data: dict[str, Any] = dict(payload or {})
+        data["timestamp"] = str(int(time.time()))
+        token = generate_token(
+            data,
             merchant_secret=self.merchant_secret,
             erp_secret=self.erp_secret,
         )
-        return signed
+        if auth_in_query:
+            from urllib.parse import urlencode
 
-    def _request(self, method: str, path: str, *, payload: dict[str, Any] | None = None) -> Any:
-        query = self._signed_query({})
-        url = f"{self.base_url}{path}?{urllib.parse.urlencode(query)}"
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+            query = urlencode({"token": token, "timestamp": data["timestamp"]})
+            url = f"{self.base_url}{path}?{query}"
+            body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        else:
+            data["token"] = token
+            url = f"{self.base_url}{path}"
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "x-request-sign-version": "m1",
             "fen95-external-third-erp-name": self.erp_header_name,
             "fen95-external-third": self.merchant_header_name,
             "fen95-external-third-trace-id": uuid.uuid4().hex[:24],
@@ -198,8 +216,28 @@ class Fen95OpenClient:
     def token_check(self) -> dict:
         return self._request("POST", PATH_TOKEN_CHECK, payload={})
 
+    def brand_identify_ability(
+        self,
+        l1_category_id: int,
+        brand_name: str = "",
+        l2_category_id: int | None = None,
+    ) -> list[dict]:
+        """按一级类目 + 品牌名查询 95分 可鉴品牌（返回品牌 ID/名称，最多 100 个）。"""
+        payload: dict[str, Any] = {"l1_category_id": int(l1_category_id)}
+        if l2_category_id not in (None, ""):
+            payload["l2_category_id"] = int(l2_category_id)
+        if brand_name.strip():
+            payload["brand_name"] = brand_name.strip()
+        data = self._request("POST", "/api_tob/get_brand_identify_ability/v1.0", payload=payload)
+        return data.get("list") if isinstance(data, dict) else []
+
     def add_order_goods(self, payload: dict[str, Any]) -> dict:
-        return self._request("POST", PATH_ADD_GOODS, payload=payload)
+        # 该接口为 95分 老 PHP 接口：token/timestamp 只认 URL 参数，放 body 会报 6004 token error
+        return self._request("POST", PATH_ADD_GOODS, payload=payload, auth_in_query=True)
+
+    def update_order_goods(self, payload: dict[str, Any]) -> dict:
+        # 审核模式修改商品信息（仅已下架/审核中退回修改）：同为老 PHP 接口，token 放 URL 参数
+        return self._request("POST", PATH_UPDATE_ORDER_GOODS, payload=payload, auth_in_query=True)
 
     def goods_info(self, goods_sn: str) -> dict:
         data = self._request("POST", PATH_GOODS_INFO, payload={"goods_sn": goods_sn})
@@ -209,10 +247,14 @@ class Fen95OpenClient:
         return self._request("POST", PATH_UPDATE_PRICE, payload={"goods_sn": goods_sn, "price": price_yuan})
 
     def cancel_order(self, goods_sn: str) -> dict:
-        return self._request("POST", PATH_CANCEL_ORDER, payload={"goods_sn": goods_sn})
+        # 老 PHP 接口：token/timestamp 只认 URL 参数（放 body 报 6004 token error）
+        return self._request("POST", PATH_CANCEL_ORDER, payload={"goods_sn": goods_sn}, auth_in_query=True)
 
     def update_stock(self, goods_sn: str, stock: int) -> dict:
-        return self._request("POST", PATH_UPDATE_STOCK, payload={"goods_sn": goods_sn, "stock": stock})
+        # 老 PHP 接口：token/timestamp 只认 URL 参数（放 body 报 6004 token error）
+        return self._request(
+            "POST", PATH_UPDATE_STOCK, payload={"goods_sn": goods_sn, "stock": stock}, auth_in_query=True
+        )
 
     def get_order_list(self, goods_sn_list: list[str]) -> list[dict]:
         if not goods_sn_list:
@@ -368,6 +410,33 @@ class Fen95Adapter(PlatformAdapter):
         except Exception as exc:  # noqa: BLE001
             return self._fail(exc, action="unpublish_product")
         return self._ok("95分已下架", remote_status="inactive", external_id=goods_sn, data=data)
+
+    def update_product(self, account, payload) -> dict:
+        """审核模式修改商品信息：仅【已下架】或【审核中退回修改】状态可用，提交后进内审。"""
+        goods_sn = self._goods_sn(payload)
+        if not goods_sn:
+            return self._fail(RuntimeError("payload 需包含 goods_sn / externalId"), action="update_product")
+        body: dict[str, Any] = {"goods_sn": goods_sn}
+        for key, limit in (("title", 128), ("size", 128), ("parts", 32), ("code", 64), ("remark", 64)):
+            if payload.get(key) not in (None, ""):
+                body[key] = str(payload[key])[:limit]
+        for key in ("brand_id", "l1_category_id", "l2_category_id", "quality", "price"):
+            if payload.get(key) not in (None, ""):
+                try:
+                    body[key] = int(payload[key])
+                except (TypeError, ValueError):
+                    return self._fail(RuntimeError(f"{key} 须为整数"), action="update_product")
+        if payload.get("first_img"):
+            body["first_img"] = str(payload["first_img"]).strip()[:256]
+        for key in ("general_imgs", "flaw_imgs"):
+            value = payload.get(key)
+            if isinstance(value, list) and value:
+                body[key] = [str(url).strip() for url in value if str(url).strip()]
+        try:
+            data = self.client_for(account).update_order_goods(body)
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(exc, action="update_product")
+        return self._ok("95分商品信息已提交审核", remote_status="pending", external_id=goods_sn, data=data)
 
     def update_price(self, account, payload) -> dict:
         goods_sn = self._goods_sn(payload)

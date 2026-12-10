@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, Computed, DateTime, ForeignKey, Integer, JSON, LargeBinary, Numeric, String, Text, text
+from sqlalchemy import BigInteger, Boolean, Computed, DateTime, ForeignKey, Integer, JSON, LargeBinary, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.extensions import db
@@ -373,6 +373,30 @@ class PlatformFieldMapping(TimestampMixin, db.Model):
     local_key: Mapped[str] = mapped_column(String(128), nullable=False)
     remote_key: Mapped[str] = mapped_column(String(128), nullable=False)
     mapping_rule: Mapped[Any | None] = mapped_column(JSON)
+
+
+class Fen95BaseData(TimestampMixin, db.Model):
+    """95分开放平台基础数据：成色 / 品牌 / 类目（远端 ID 与名称）。
+
+    成色按业务线（鞋服潮玩美妆 / 包表配 / 3c）区分，同一 ID 在不同业务线含义不同，
+    因此唯一键包含 biz_line；品牌与类目的 biz_line 为空字符串。
+    """
+
+    __tablename__ = "fen95_base_data"
+    __table_args__ = (
+        UniqueConstraint("account_id", "data_type", "remote_id", "biz_line", name="uq_fen95_base_data"),
+    )
+
+    id: Mapped[int] = _pk()
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
+    data_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    remote_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    biz_line: Mapped[str] = mapped_column(String(16), nullable=False, server_default="")
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    parent_remote_id: Mapped[int | None] = mapped_column(BigInteger)
+    level: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    extra: Mapped[Any | None] = mapped_column(JSON)
 
 
 class PlatformProduct(TimestampMixin, db.Model):
