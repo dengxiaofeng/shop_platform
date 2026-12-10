@@ -78,3 +78,13 @@ def sync_fen95_orders(self, job_id=None, account_id=None, since=None, max_pages=
     finally:
         if ctx is not None:
             ctx.pop()
+
+
+@celery.task(name="app.tasks.sync_ebay_orders", bind=True)
+def sync_ebay_orders(self, job_id=None, account_id=None, since=None, max_pages=MAX_PAGES, trigger="schedule"):
+    ctx = push_app_context()
+    try:
+        return _sync_platform_orders("ebay", job_id, account_id, since, max_pages, trigger)
+    finally:
+        if ctx is not None:
+            ctx.pop()

@@ -1,4 +1,4 @@
-from app.adapters.fen95_sign import build_sign_payload, generate_token
+from app.adapters.fen95 import build_sign_payload, generate_token
 
 
 def test_sign_payload_sorts_and_concatenates_values():

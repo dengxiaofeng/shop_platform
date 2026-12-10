@@ -105,6 +105,64 @@ def test_ebay_adapter_publish_calls_inventory_api():
     client.publish_offer.assert_called_once_with("user-token", "offer-123")
 
 
+def test_ebay_adapter_unpublish_idempotent_when_already_unpublished():
+    adapter = EbayAdapter()
+    account = MagicMock()
+    account.credentials_ciphertext = b"cipher"
+    client = MagicMock()
+    client.user_access_token.return_value = "user-token"
+    client.get_offer.return_value = {"offerId": "offer-1", "status": "UNPUBLISHED"}
+    with patch.object(adapter, "client_for", return_value=client), patch(
+        "app.common.credentials.decrypt_credentials",
+        return_value={"user_refresh_token": "refresh-abc"},
+    ):
+        result = adapter.unpublish_product(account, {"offer_id": "offer-1"})
+    assert result["success"] is True
+    assert result["data"]["idempotent"] is True
+    client.withdraw_offer.assert_not_called()
+
+
+def test_ebay_adapter_update_stock_skips_when_quantity_unchanged():
+    adapter = EbayAdapter()
+    account = MagicMock()
+    account.credentials_ciphertext = b"cipher"
+    client = MagicMock()
+    client.user_access_token.return_value = "user-token"
+    client.get_inventory_item.return_value = {
+        "availability": {"shipToLocationAvailability": {"quantity": 3}},
+    }
+    client.get_offer.return_value = {"offerId": "offer-9", "availableQuantity": 3}
+    with patch.object(adapter, "client_for", return_value=client), patch(
+        "app.common.credentials.decrypt_credentials",
+        return_value={"user_refresh_token": "refresh-abc"},
+    ):
+        result = adapter.update_stock(account, {"sku": "SKU001", "offer_id": "offer-9", "stock": 3})
+    assert result["success"] is True
+    assert result["data"]["idempotent"] is True
+    client.bulk_update_price_quantity.assert_not_called()
+
+
+def test_ebay_adapter_update_stock_calls_bulk_update():
+    adapter = EbayAdapter()
+    account = MagicMock()
+    account.credentials_ciphertext = b"cipher"
+    client = MagicMock()
+    client.user_access_token.return_value = "user-token"
+    client.get_inventory_item.return_value = {
+        "availability": {"shipToLocationAvailability": {"quantity": 1}},
+    }
+    client.get_offer.return_value = {"offerId": "offer-9", "availableQuantity": 1}
+    client.bulk_update_price_quantity.return_value = {"responses": [{"statusCode": "200"}]}
+    with patch.object(adapter, "client_for", return_value=client), patch(
+        "app.common.credentials.decrypt_credentials",
+        return_value={"user_refresh_token": "refresh-abc"},
+    ):
+        result = adapter.update_stock(account, {"sku": "SKU001", "offer_id": "offer-9", "stock": 5})
+    assert result["success"] is True
+    assert result["data"]["idempotent"] is False
+    client.bulk_update_price_quantity.assert_called_once()
+
+
 def test_ebay_adapter_publish_requires_oauth():
     adapter = EbayAdapter()
     account = MagicMock()

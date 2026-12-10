@@ -1746,7 +1746,7 @@ def _register_publishing(bp: Blueprint) -> None:
 
         from flask import request
 
-        from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+        from app.adapters.ebay import EbayOpenClient, EbayOpenError
 
         account_id = request.args.get("account_id", type=int)
         stmt = (
@@ -1828,7 +1828,7 @@ def _register_publishing(bp: Blueprint) -> None:
     def ebay_oauth_setup():
         from flask import current_app, request as flask_request
 
-        from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+        from app.adapters.ebay import EbayOpenClient, EbayOpenError
         from app.services.ebay_policies import detect_ebay_listing_setup
         from app.services.order_sync import get_ebay_account
 
@@ -2694,6 +2694,7 @@ def _register_orders(bp: Blueprint) -> None:
 
         from app.services.order_sync import (
             create_order_sync_job,
+            get_ebay_account,
             get_fen95_account,
             get_platform_account,
             get_wechat_mp_account,
@@ -2712,12 +2713,19 @@ def _register_orders(bp: Blueprint) -> None:
             account = get_platform_account(platform_code, account_id)
         elif platform_code == "fen95":
             account = get_fen95_account()
+        elif platform_code == "ebay":
+            account = get_ebay_account()
         else:
             account = get_wechat_mp_account(account_id)
         if account is None:
             return fail(f"未找到已启用的 {platform_code} 店铺，请先绑定凭据", 40901, 409)
         job = create_order_sync_job(account, since=since, trigger="manual")
-        celery_task = "app.tasks.sync_fen95_orders" if platform_code == "fen95" else "app.tasks.sync_miniprogram_orders"
+        celery_task_by_platform = {
+            "fen95": "app.tasks.sync_fen95_orders",
+            "ebay": "app.tasks.sync_ebay_orders",
+            "wechat_mp": "app.tasks.sync_miniprogram_orders",
+        }
+        celery_task = celery_task_by_platform.get(platform_code, "app.tasks.sync_miniprogram_orders")
         try:
             from app.celery_app import celery
 

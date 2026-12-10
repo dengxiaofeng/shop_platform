@@ -2,6 +2,7 @@
 
 - 小程序：`GET /open/orders`，`updatedSince` 游标
 - 95分挂售：`POST /api_tob/getOrderList/v1.0`，按已上架 goods_sn 批量查询（≤20）
+- eBay：`GET /sell/fulfillment/v1/order`，`lastmodifieddate` 增量（游标存于 `order_sync_logs.sync_cursor`）
 - 落库：`orders` 按 `(account_id, external_order_id)` 唯一；`order_items` 按行号幂等更新
 """
 
@@ -237,7 +238,7 @@ def _upsert_order(
     order.fulfillment_status = fulfillment
     order.aftersale_status = aftersale
     order.amount = _money(remote.get("total"))
-    order.currency = "CNY"
+    order.currency = str(remote.get("currency") or "CNY").strip().upper() or "CNY"
     order.buyer_name_masked = _mask_name(remote.get("buyer"))
     order.buyer_contact_masked = _mask_phone(remote.get("phone"))
     paid_at = _parse_dt(remote.get("paidAt"))
@@ -261,7 +262,7 @@ def _upsert_order(
             db.session.add(item)
         item.quantity = max(1, int(line.get("quantity") or 1))
         item.unit_price = _money(line.get("price"))
-        item.currency = "CNY"
+        item.currency = order.currency
         item.sku_id = _sku_id_by_code(code or None, sku_cache)
         ship_addr = str(remote.get("shipping_address") or "").strip()
         item.snapshot = {

@@ -328,7 +328,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   async function handleSync() {
     setSyncing(true)
     try {
-      const platforms = ["wechat_mp", "fen95"]
+      const platforms = ["wechat_mp", "fen95", "ebay"]
       let anyOk = false
       for (const platform_code of platforms) {
         const result = await api("/orders/sync", {

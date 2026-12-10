@@ -11,7 +11,8 @@ from typing import Any
 
 from flask import current_app
 
-from app.common.credentials import decrypt_credentials
+from app.adapters.ebay.orders import ebay_filter_datetime
+from app.common.credentials import CredentialError, decrypt_credentials
 
 DEFAULT_SCOPE = "https://api.ebay.com/oauth/api_scope"
 DEFAULT_USER_SCOPES = " ".join(
@@ -21,6 +22,8 @@ DEFAULT_USER_SCOPES = " ".join(
         "https://api.ebay.com/oauth/api_scope/sell.inventory.readonly",
         "https://api.ebay.com/oauth/api_scope/sell.account",
         "https://api.ebay.com/oauth/api_scope/sell.account.readonly",
+        "https://api.ebay.com/oauth/api_scope/sell.fulfillment",
+        "https://api.ebay.com/oauth/api_scope/sell.fulfillment.readonly",
     ]
 )
 
@@ -73,11 +76,12 @@ class EbayOpenClient:
     def from_account(cls, account) -> "EbayOpenClient":
         settings = current_app.config
         config = account.config if account is not None and isinstance(account.config, dict) else {}
-        creds = (
-            decrypt_credentials(account.credentials_ciphertext)
-            if account is not None and account.credentials_ciphertext
-            else {}
-        ) or {}
+        creds: dict[str, Any] = {}
+        if account is not None and account.credentials_ciphertext:
+            try:
+                creds = decrypt_credentials(account.credentials_ciphertext) or {}
+            except CredentialError as exc:
+                raise EbayOpenError(str(exc)) from exc
         app_id = str(creds.get("app_id") or settings.get("EBAY_APP_ID") or "").strip()
         cert_id = str(creds.get("cert_id") or settings.get("EBAY_CERT_ID") or "").strip()
         dev_id = str(creds.get("dev_id") or config.get("dev_id") or settings.get("EBAY_DEV_ID") or "").strip()
@@ -242,6 +246,45 @@ class EbayOpenClient:
             raise EbayOpenError(f"无法连接 eBay：{exc.reason}", retryable=True) from exc
         except json.JSONDecodeError as exc:
             raise EbayOpenError("eBay API 响应不是合法 JSON") from exc
+
+    def get_inventory_item(self, access_token: str, sku: str) -> dict[str, Any] | None:
+        encoded = urllib.parse.quote(str(sku or "").strip(), safe="")
+        if not encoded:
+            raise EbayOpenError("sku 不能为空")
+        try:
+            payload = self._api_request("GET", f"/sell/inventory/v1/inventory_item/{encoded}", access_token)
+        except EbayOpenError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return payload if isinstance(payload, dict) else {}
+
+    def bulk_update_price_quantity(
+        self,
+        access_token: str,
+        *,
+        sku: str,
+        quantity: int,
+        offer_id: str | None = None,
+    ) -> dict[str, Any]:
+        sku_value = str(sku or "").strip()
+        if not sku_value:
+            raise EbayOpenError("sku 不能为空")
+        qty = max(0, int(quantity))
+        request: dict[str, Any] = {
+            "sku": sku_value,
+            "shipToLocationAvailability": {"quantity": qty},
+        }
+        offer = str(offer_id or "").strip()
+        if offer:
+            request["offers"] = [{"offerId": offer, "availableQuantity": qty}]
+        payload = self._api_request(
+            "POST",
+            "/sell/inventory/v1/bulk_update_price_quantity",
+            access_token,
+            json_body={"requests": [request]},
+        )
+        return payload if isinstance(payload, dict) else {}
 
     def get_inventory_location(self, access_token: str, merchant_location_key: str) -> dict[str, Any] | None:
         key = urllib.parse.quote(merchant_location_key.strip(), safe="")
@@ -492,4 +535,43 @@ class EbayOpenClient:
             access_token,
             json_body={"programType": program_type},
         )
+        return payload if isinstance(payload, dict) else {}
+
+    def list_orders(
+        self,
+        access_token: str,
+        *,
+        updated_since: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        extra_filter: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /sell/fulfillment/v1/order（分页与 lastmodifieddate 增量）。"""
+        page_size = min(max(int(limit), 1), 200)
+        query: dict[str, str] = {
+            "limit": str(page_size),
+            "offset": str(max(int(offset), 0)),
+        }
+        filters: list[str] = []
+        since = ebay_filter_datetime(updated_since)
+        if since:
+            filters.append(f"lastmodifieddate:[{since}..]")
+        extra = str(extra_filter or "").strip()
+        if extra:
+            filters.append(extra)
+        if filters:
+            query["filter"] = ",".join(filters)
+        payload = self._api_request("GET", "/sell/fulfillment/v1/order", access_token, query=query)
+        if not isinstance(payload, dict):
+            return {"orders": [], "total": 0}
+        orders = payload.get("orders")
+        if not isinstance(orders, list):
+            payload["orders"] = []
+        return payload
+
+    def get_order(self, access_token: str, order_id: str) -> dict[str, Any]:
+        encoded = urllib.parse.quote(str(order_id or "").strip(), safe="")
+        if not encoded:
+            raise EbayOpenError("order_id 不能为空")
+        payload = self._api_request("GET", f"/sell/fulfillment/v1/order/{encoded}", access_token)
         return payload if isinstance(payload, dict) else {}

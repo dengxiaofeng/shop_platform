@@ -75,6 +75,9 @@ async function request<T>(path: string, init: RequestInit, retry: boolean): Prom
     if (response.status === 404 || raw.includes("was not found on the server")) {
       throw new Error("API 路由未找到 (404)：请确认后端已重启，且 Next 代理指向正确端口")
     }
+    if (response.status >= 500 || raw.trim() === "Internal Server Error") {
+      throw new Error("后端 API 未响应，请在 backend 目录启动服务（默认 :5001）")
+    }
     throw new Error(raw.trim().slice(0, 200) || "响应无法解析")
   }
   return body

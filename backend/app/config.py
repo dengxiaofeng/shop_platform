@@ -20,6 +20,8 @@ _REDIS_URL = str(_REDIS.get("url", "redis://127.0.0.1:6379/0"))
 
 class Config:
     SECRET_KEY = str(_APP.get("secret_key", "dev-change-me"))
+    # 店铺凭据加密专用；未配置时与 secret_key 相同（勿在已有凭据后随意更换）
+    CREDENTIALS_KEY = str(_APP.get("credentials_key") or _APP.get("secret_key", "dev-change-me"))
     SQLALCHEMY_DATABASE_URI = database_uri(_SETTINGS)
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = {

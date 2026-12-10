@@ -17,6 +17,7 @@ dist/
 
 backend/.env
 backend/config.yml
+.dev/
 .cloudflare-api-url.txt
 tools/bin/cloudflared
 .cloudflare-frontend-url.txt

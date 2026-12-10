@@ -7,7 +7,7 @@ from typing import Any
 
 from sqlalchemy import select
 
-from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+from app.adapters.ebay import EbayOpenClient, EbayOpenError
 from app.common.credentials import decrypt_credentials, encrypt_credentials
 from app.common.time import utcnow
 from app.extensions import db

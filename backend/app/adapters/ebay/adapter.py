@@ -9,7 +9,8 @@ from typing import Any
 from flask import current_app, has_app_context
 
 from app.adapters.base import PlatformAdapter
-from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+from app.adapters.ebay.open import EbayOpenClient, EbayOpenError
+from app.adapters.ebay.orders import normalize_ebay_order
 
 _CJK = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
 _MARKETPLACE_BY_MARKET = {
@@ -28,6 +29,7 @@ _OFFER_STATUS_MAP = {
     "ENDED": "inactive",
     "NOT_STARTED": "pending",
 }
+_OFFER_INACTIVE_STATUSES = frozenset({"UNPUBLISHED", "ENDED"})
 _ASPECT_DEFAULTS = {
     "Department": "Women",
     "Exterior Material": "Leather",
@@ -41,6 +43,33 @@ _CATEGORY_ASPECTS_CACHE: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
 
 def contains_cjk(text: str) -> bool:
     return bool(_CJK.search(text))
+
+
+def _withdraw_error_idempotent(message: str) -> bool:
+    lowered = str(message or "").lower()
+    markers = (
+        "already",
+        "withdrawn",
+        "unpublished",
+        "not published",
+        "not active",
+        "ended",
+        "no published offer",
+    )
+    return any(marker in lowered for marker in markers)
+
+
+def _inventory_item_quantity(item: dict[str, Any]) -> int | None:
+    availability = item.get("availability") if isinstance(item.get("availability"), dict) else {}
+    ship = (
+        availability.get("shipToLocationAvailability")
+        if isinstance(availability.get("shipToLocationAvailability"), dict)
+        else {}
+    )
+    try:
+        return int(ship.get("quantity"))
+    except (TypeError, ValueError):
+        return None
 
 
 def _ebay_inventory_sku(raw: str, fallback: str) -> str:
@@ -398,7 +427,8 @@ class EbayAdapter(PlatformAdapter):
             return self._fail(str(exc), retryable=exc.retryable)
 
     def unpublish_product(self, account, payload):
-        offer_id = str((payload or {}).get("offer_id") or (payload or {}).get("externalId") or "").strip()
+        body = payload if isinstance(payload, dict) else {}
+        offer_id = str(body.get("offer_id") or body.get("externalId") or "").strip()
         if not offer_id:
             return self._fail("payload 需包含 offer_id（平台刊登 ID）")
         refresh = self._user_refresh_token(account)
@@ -407,19 +437,94 @@ class EbayAdapter(PlatformAdapter):
         try:
             client = self.client_for(account)
             access_token = client.user_access_token(refresh)
+            offer = client.get_offer(access_token, offer_id)
+            status = str(offer.get("status") or "").upper()
+            if status in _OFFER_INACTIVE_STATUSES:
+                return self._ok(
+                    "eBay 刊登已下架（幂等跳过）",
+                    remote_status="inactive",
+                    external_id=offer_id,
+                    data={"idempotent": True, "offer_id": offer_id, "offer_status": status, "offer": offer},
+                )
             data = client.withdraw_offer(access_token, offer_id)
         except EbayOpenError as exc:
+            if exc.status in (400, 404, 409) and _withdraw_error_idempotent(exc.message):
+                return self._ok(
+                    "eBay 刊登已下架（幂等跳过）",
+                    remote_status="inactive",
+                    external_id=offer_id,
+                    data={"idempotent": True, "offer_id": offer_id},
+                )
             return self._fail(str(exc), retryable=exc.retryable)
-        return {
-            "success": True,
-            "remote_status": "inactive",
-            "platform_code": self.code,
-            "external_id": offer_id,
-            "message": "eBay 刊登已下架",
-            "request_id": None,
-            "retryable": False,
-            "data": data,
-        }
+        return self._ok(
+            "eBay 刊登已下架",
+            remote_status="inactive",
+            external_id=offer_id,
+            data={**(data if isinstance(data, dict) else {}), "idempotent": False, "offer_id": offer_id},
+        )
+
+    def update_stock(self, account, payload) -> dict:
+        body = payload if isinstance(payload, dict) else {}
+        raw_sku = str(body.get("sku") or body.get("externalId") or "").strip()
+        sku = _ebay_inventory_sku(raw_sku, "")
+        if not sku:
+            return self._fail("payload 需包含 sku / externalId（inventory SKU）")
+        try:
+            quantity = int(body.get("stock"))
+        except (TypeError, ValueError):
+            return self._fail("payload 需包含有效 stock")
+        if quantity < 0:
+            return self._fail("库存不能为负数")
+        offer_id = str(body.get("offer_id") or body.get("external_listing_id") or "").strip() or None
+
+        refresh = self._user_refresh_token(account)
+        if not refresh:
+            return self._fail("尚未完成卖家 OAuth 授权")
+        try:
+            client = self.client_for(account)
+            access_token = client.user_access_token(refresh)
+            item = client.get_inventory_item(access_token, sku)
+            if item is None:
+                return self._fail(f"eBay 未找到 inventory item：{sku}")
+            current_qty = _inventory_item_quantity(item)
+            offer_qty: int | None = None
+            if offer_id:
+                offer = client.get_offer(access_token, offer_id)
+                try:
+                    offer_qty = int(offer.get("availableQuantity"))
+                except (TypeError, ValueError):
+                    offer_qty = None
+            if current_qty == quantity and (offer_id is None or offer_qty == quantity):
+                return self._ok(
+                    "库存未变化（幂等跳过）",
+                    data={"idempotent": True, "sku": sku, "stock": quantity, "offer_id": offer_id},
+                )
+            data = client.bulk_update_price_quantity(
+                access_token,
+                sku=sku,
+                quantity=quantity,
+                offer_id=offer_id,
+            )
+            responses = data.get("responses") if isinstance(data, dict) and isinstance(data.get("responses"), list) else []
+            for row in responses:
+                if not isinstance(row, dict):
+                    continue
+                errors = row.get("errors")
+                if isinstance(errors, list) and errors:
+                    first = errors[0] if isinstance(errors[0], dict) else {}
+                    message = str(first.get("message") or first.get("longMessage") or "bulk_update_price_quantity 失败")
+                    return self._fail(message)
+                status = str(row.get("statusCode") or row.get("status") or "").upper()
+                if status and status not in {"200", "201", "SUCCESS", "ACCEPTED"}:
+                    return self._fail(f"eBay 库存同步失败（{status}）")
+        except EbayOpenError as exc:
+            return self._fail(str(exc), retryable=exc.retryable)
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(str(exc))
+        return self._ok(
+            "eBay 库存已同步",
+            data={"idempotent": False, "sku": sku, "stock": quantity, "offer_id": offer_id, "response": data},
+        )
 
     def get_product_status(self, account, external_listing_id):
         offer_id = str(external_listing_id or "").strip()
@@ -445,6 +550,102 @@ class EbayAdapter(PlatformAdapter):
             "request_id": None,
             "retryable": False,
             "data": offer,
+        }
+
+    def get_orders(self, account, **kwargs) -> dict:
+        refresh = self._user_refresh_token(account)
+        if not refresh:
+            return self._fail("尚未完成卖家 OAuth 授权")
+        try:
+            page = max(1, int(kwargs.get("page") or 1))
+            page_size = min(max(int(kwargs.get("pageSize") or 50), 1), 200)
+        except (TypeError, ValueError):
+            page, page_size = 1, 50
+        updated_since = kwargs.get("updatedSince")
+        try:
+            client = self.client_for(account)
+            access_token = client.user_access_token(refresh)
+            raw = client.list_orders(
+                access_token,
+                updated_since=str(updated_since).strip() if updated_since not in (None, "") else None,
+                limit=page_size,
+                offset=(page - 1) * page_size,
+            )
+        except EbayOpenError as exc:
+            return self._fail(str(exc), retryable=exc.retryable)
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(str(exc))
+
+        normalized: list[dict] = []
+        server_time = str(updated_since or "").strip()
+        for row in raw.get("orders") or []:
+            item = normalize_ebay_order(row if isinstance(row, dict) else {})
+            if not item:
+                continue
+            normalized.append(item)
+            modified = str((item.get("ebay") or {}).get("last_modified_date") or "").strip()
+            if modified and modified > server_time:
+                server_time = modified
+        total = int(raw.get("total") or 0)
+        has_more = bool(raw.get("next")) or (page * page_size < total)
+        return self._ok(
+            "订单拉取成功",
+            data={
+                "list": normalized,
+                "serverTime": server_time,
+                "hasMore": has_more,
+                "total": total or len(normalized),
+                "page": page,
+                "pageSize": page_size,
+            },
+        )
+
+    def get_order_detail(self, account, external_order_id) -> dict:
+        order_id = str(external_order_id or "").strip()
+        if not order_id:
+            return self._fail("缺少 order_id")
+        refresh = self._user_refresh_token(account)
+        if not refresh:
+            return self._fail("尚未完成卖家 OAuth 授权")
+        try:
+            client = self.client_for(account)
+            access_token = client.user_access_token(refresh)
+            remote = client.get_order(access_token, order_id)
+        except EbayOpenError as exc:
+            return self._fail(str(exc), retryable=exc.retryable)
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(str(exc))
+        item = normalize_ebay_order(remote)
+        if item is None:
+            return self._fail("未找到订单")
+        return {
+            "success": True,
+            "remote_status": "unknown",
+            "platform_code": self.code,
+            "message": "订单详情",
+            "external_id": order_id,
+            "request_id": None,
+            "retryable": False,
+            "data": item,
+        }
+
+    def _ok(
+        self,
+        message: str,
+        *,
+        data: Any = None,
+        remote_status: str = "unknown",
+        external_id: str | None = None,
+    ) -> dict:
+        return {
+            "success": True,
+            "remote_status": remote_status,
+            "platform_code": self.code,
+            "message": message,
+            "external_id": external_id,
+            "request_id": None,
+            "retryable": False,
+            "data": data,
         }
 
     def _fail(self, message: str, *, retryable: bool = False) -> dict:

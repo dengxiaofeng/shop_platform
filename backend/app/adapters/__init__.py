@@ -1,7 +1,7 @@
 from app.adapters.base import PlatformAdapter, get_adapter, register_adapter
-from app.adapters.ebay import EbayAdapter
+from app.adapters.ebay import EbayAdapter, EbayOpenClient, EbayOpenError
 from app.adapters.fen95 import Fen95Adapter, Fen95OpenClient, Fen95OpenError
-from app.adapters.manual_listing import HongbulinAdapter
+from app.adapters.manual import HongbulinAdapter
 from app.adapters.miniprogram import MiniProgramAdapter, MiniProgramOpenClient, MiniProgramOpenError
 
 register_adapter(MiniProgramAdapter.code, MiniProgramAdapter)
@@ -13,10 +13,14 @@ __all__ = [
     "PlatformAdapter",
     "get_adapter",
     "register_adapter",
+    "EbayAdapter",
+    "EbayOpenClient",
+    "EbayOpenError",
     "MiniProgramAdapter",
     "MiniProgramOpenClient",
     "MiniProgramOpenError",
     "Fen95Adapter",
     "Fen95OpenClient",
     "Fen95OpenError",
+    "HongbulinAdapter",
 ]

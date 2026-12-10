@@ -10,7 +10,7 @@ from typing import Any, TypedDict
 from flask import current_app, jsonify
 from sqlalchemy import or_, select
 
-from app.adapters.fen95_sign import verify_token
+from app.adapters.fen95 import verify_token
 from app.common.credentials import decrypt_credentials
 from app.common.time import utcnow
 from app.extensions import db

@@ -1,5 +1,7 @@
 app:
   secret_key: change-me
+  # 店铺 Token / eBay 密钥加密专用；留空则等同 secret_key。绑定凭据后请勿随意改此项。
+  # credentials_key: change-me-credentials
   # 使用 Cloudflare Tunnel 时填写公网 API 根地址（无末尾斜杠），供 eBay 回调等生成正确 URL
   # public_api_url: https://erp-api.yourdomain.com
 

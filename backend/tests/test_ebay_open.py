@@ -1,7 +1,7 @@
 import json
 from unittest.mock import MagicMock, patch
 
-from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+from app.adapters.ebay import EbayOpenClient, EbayOpenError
 
 
 def test_ebay_application_token_parses_response():

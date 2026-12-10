@@ -21,7 +21,7 @@ from typing import Any
 from flask import current_app
 
 from app.adapters.base import PlatformAdapter
-from app.adapters.fen95_sign import generate_token
+from app.adapters.fen95.sign import generate_token
 from app.common.credentials import decrypt_credentials
 
 # 挂售订单远程状态 -> (payment_status, fulfillment_status)

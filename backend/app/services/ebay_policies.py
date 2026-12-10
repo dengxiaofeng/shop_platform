@@ -7,7 +7,7 @@ from typing import Any
 from flask import current_app, has_app_context
 
 from app.adapters.ebay import _marketplace_id
-from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+from app.adapters.ebay import EbayOpenClient, EbayOpenError
 from app.common.credentials import decrypt_credentials
 from app.models.entities import PlatformAccount
 

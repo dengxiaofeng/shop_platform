@@ -1,4 +1,4 @@
-from app.adapters.fen95_sign import generate_token, verify_token
+from app.adapters.fen95 import generate_token, verify_token
 from app.services.fen95_webhook import (
     external_event_id,
     external_event_id_for_unit,

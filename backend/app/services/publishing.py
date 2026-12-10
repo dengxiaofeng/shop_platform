@@ -382,19 +382,24 @@ def unpublish_platform_product(listing_id: int, *, actor_id: int | None = None) 
     platform = db.session.get(Platform, account.platform_id) if account else None
     if account is None or platform is None:
         raise PublishingError("店铺或平台无效")
-    goods_sn = listing.external_listing_id
-    if not goods_sn:
+    external_id = (listing.external_listing_id or "").strip()
+    if not external_id:
         raise PublishingError("缺少平台刊登 ID，无法下架")
+    if listing.desired_status == "inactive" and listing.remote_status == "inactive":
+        return listing
 
     adapter = get_adapter(platform.code)
     if platform.code == "ebay":
-        payload = {"offer_id": goods_sn, "externalId": goods_sn}
+        payload_meta = listing.payload if isinstance(listing.payload, dict) else {}
+        offer_id = external_id or str(payload_meta.get("ebay_offer_id") or "").strip()
+        inventory_sku = (listing.external_sku or str(payload_meta.get("sku") or "")).strip()
+        payload = {"offer_id": offer_id, "externalId": offer_id, "sku": inventory_sku}
     else:
-        payload = {"goods_sn": goods_sn, "externalId": goods_sn}
+        payload = {"goods_sn": external_id, "externalId": external_id}
     log = PlatformProductLog(
         platform_product_id=listing.id,
         action="unpublish",
-        idempotency_key=f"unpublish:{listing.id}:{uuid4().hex}",
+        idempotency_key=f"unpublish:{listing.id}",
         result="running",
         actor_id=actor_id,
         started_at=utcnow(),

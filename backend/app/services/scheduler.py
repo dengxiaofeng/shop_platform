@@ -31,9 +31,38 @@ MISFIRE_POLICIES = (
 TRIGGER_TYPES = {"cron": "定时触发", "manual": "手动触发"}
 
 
-def _run_order_sync(parameters: dict[str, Any]) -> dict[str, Any]:
+_ORDER_SYNC_PARAMS: list[dict[str, Any]] = [
+    {
+        "key": "account_id",
+        "label": "店铺 ID",
+        "type": "number",
+        "placeholder": "留空同步全部已启用店铺",
+    },
+    {
+        "key": "since",
+        "label": "增量起点",
+        "type": "text",
+        "placeholder": "2026-12-01T00:00:00，留空用游标",
+    },
+    {
+        "key": "max_pages",
+        "label": "最大页数",
+        "type": "number",
+        "placeholder": "默认 20",
+    },
+]
+
+ORDER_SYNC_TASK_KEYS = frozenset(
+    {
+        "orders.sync_miniprogram",
+        "orders.sync_fen95",
+        "orders.sync_ebay",
+    }
+)
+
+
+def _parse_order_sync_parameters(parameters: dict[str, Any]) -> tuple[int | None, str | None, int]:
     from app.services.order_sync import MAX_PAGES
-    from app.tasks.orders import _sync_miniprogram_orders
 
     account_id = parameters.get("account_id") or None
     since = str(parameters.get("since") or "").strip() or None
@@ -45,9 +74,26 @@ def _run_order_sync(parameters: dict[str, Any]) -> dict[str, Any]:
         account_id = int(account_id) if account_id else None
     except (TypeError, ValueError) as exc:
         raise ValueError("店铺 ID 必须是数字") from exc
-    return _sync_miniprogram_orders(
-        None, account_id, since, max_pages, trigger="schedule"
+    return account_id, since, max_pages
+
+
+def _run_platform_order_sync(platform_code: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    from app.tasks.orders import _sync_platform_orders
+
+    account_id, since, max_pages = _parse_order_sync_parameters(parameters)
+    return _sync_platform_orders(
+        platform_code, None, account_id, since, max_pages, trigger="schedule"
     )
+
+
+def _order_sync_task_spec(platform_code: str, *, label: str, description: str) -> dict[str, Any]:
+    return {
+        "label": label,
+        "group": "订单同步",
+        "description": description,
+        "params": _ORDER_SYNC_PARAMS,
+        "runner": lambda parameters, pc=platform_code: _run_platform_order_sync(pc, parameters),
+    }
 
 
 def _run_ping(_parameters: dict[str, Any]) -> dict[str, Any]:
@@ -55,32 +101,21 @@ def _run_ping(_parameters: dict[str, Any]) -> dict[str, Any]:
 
 
 TASK_REGISTRY: dict[str, dict[str, Any]] = {
-    "orders.sync_miniprogram": {
-        "label": "同步小程序订单",
-        "group": "订单同步",
-        "description": "拉取微信小程序增量订单写入本地订单表；参数留空时按店铺游标继续。",
-        "params": [
-            {
-                "key": "account_id",
-                "label": "店铺 ID",
-                "type": "number",
-                "placeholder": "留空同步全部已启用店铺",
-            },
-            {
-                "key": "since",
-                "label": "增量起点",
-                "type": "text",
-                "placeholder": "2026-12-01T00:00:00，留空用游标",
-            },
-            {
-                "key": "max_pages",
-                "label": "最大页数",
-                "type": "number",
-                "placeholder": "默认 20",
-            },
-        ],
-        "runner": _run_order_sync,
-    },
+    "orders.sync_miniprogram": _order_sync_task_spec(
+        "wechat_mp",
+        label="同步小程序订单",
+        description="拉取微信小程序增量订单写入本地订单表；参数留空时按店铺游标继续。",
+    ),
+    "orders.sync_fen95": _order_sync_task_spec(
+        "fen95",
+        label="同步 95 分订单",
+        description="按已上架 goods_sn 拉取 95 分订单；参数留空时同步全部已启用店铺。",
+    ),
+    "orders.sync_ebay": _order_sync_task_spec(
+        "ebay",
+        label="同步 eBay 订单",
+        description="拉取 eBay Fulfillment 增量订单（sell.fulfillment）；参数留空时按 order_sync_logs 游标继续。",
+    ),
     "system.ping": {
         "label": "系统心跳",
         "group": "系统",
@@ -267,12 +302,13 @@ def serialize_log(log: ScheduledJobLog) -> dict[str, Any]:
 
 
 def summarize_result(task_key: str, result: Any) -> str:
-    if task_key == "orders.sync_miniprogram" and isinstance(result, dict):
+    if task_key in ORDER_SYNC_TASK_KEYS and isinstance(result, dict):
         results = result.get("results") or []
         created = sum(int(item.get("created") or 0) for item in results if isinstance(item, dict))
         updated = sum(int(item.get("updated") or 0) for item in results if isinstance(item, dict))
-        failed = sum(int(item.get("failed") or 0) for item in results if isinstance(item, dict))
+        row_failed = sum(int(item.get("failed") or 0) for item in results if isinstance(item, dict))
         errors = [item for item in results if isinstance(item, dict) and item.get("error")]
+        failed = row_failed + len(errors)
         message = (
             f"同步 {result.get('accounts', 0)} 个店铺：新增 {created}，更新 {updated}，失败 {failed}"
         )

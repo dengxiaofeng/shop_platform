@@ -35,6 +35,8 @@ def register_commands(app) -> None:
     app.cli.add_command(ebay_oauth_exchange)
     app.cli.add_command(ebay_test_publish)
     app.cli.add_command(ebay_bootstrap_policies)
+    app.cli.add_command(ebay_sync_orders)
+    app.cli.add_command(ebay_orders)
 
 
 @click.command("seed-admin")
@@ -347,6 +349,58 @@ def fen95_check():
     click.echo(f"95分连接正常（凭据来源：{source}）")
 
 
+@click.command("ebay-orders")
+@click.option("--since", default="", help="增量游标（ISO 或 Unix 秒），留空表示全量或沿用上次游标")
+@click.option("--page", default=1, type=int)
+@click.option("--page-size", default=20, type=int)
+@click.option("--account-id", default=0, type=int, help="店铺 ID")
+@with_appcontext
+def ebay_orders(since, page, page_size, account_id):
+    """预览 eBay Fulfillment 订单（不落库）。"""
+    from app.adapters import get_adapter
+
+    from app.services.order_sync import get_ebay_account
+
+    account = get_ebay_account(account_id or None)
+    if account is None:
+        raise click.ClickException("未找到已启用的 eBay 店铺")
+    params: dict = {"page": page, "pageSize": page_size}
+    if since:
+        params["updatedSince"] = since
+    result = get_adapter("ebay").get_orders(account, **params)
+    if not result.get("success"):
+        raise click.ClickException(str(result.get("message") or "拉取失败"))
+    data = result.get("data") or {}
+    click.echo(
+        f"page={data.get('page')} hasMore={data.get('hasMore')} total={data.get('total')} cursor={data.get('serverTime')}"
+    )
+    for row in data.get("list") or []:
+        click.echo(f"- {row.get('no')} paid={row.get('payment_status')} ship={row.get('fulfillment_status')} {row.get('total')}")
+
+
+@click.command("ebay-sync-orders")
+@click.option("--since", default="", help="增量游标，留空则使用 order_sync_logs 中上次游标")
+@click.option("--max-pages", default=20, type=int, help="最多分页次数")
+@click.option("--account-id", default=0, type=int, help="店铺 ID，默认第一个已启用的 eBay 店铺")
+@with_appcontext
+def ebay_sync_orders(since, max_pages, account_id):
+    """同步 eBay Fulfillment 订单（需卖家 OAuth 含 fulfillment 权限）。"""
+    from app.services.order_sync import create_order_sync_job, get_ebay_account, sync_account_orders
+
+    account = get_ebay_account(account_id or None)
+    if account is None:
+        raise click.ClickException("未找到已启用的 eBay 店铺")
+    job = create_order_sync_job(account, since=since or None, trigger="cli")
+    try:
+        stats = sync_account_orders(account, since=since or None, max_pages=max_pages, job=job)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"订单同步失败：{exc}")
+    click.echo(
+        f"任务 #{job.id} {stats['status']}：拉取 {stats['fetched']} 单，"
+        f"新增 {stats['created']}，更新 {stats['updated']}，失败 {stats['failed']}，游标 {stats.get('cursor')}"
+    )
+
+
 @click.command("fen95-sync-orders")
 @click.option("--account-id", default=0, type=int, help="店铺 ID，默认第一个已启用的 95 分店铺")
 @with_appcontext
@@ -544,7 +598,7 @@ def ebay_oauth_url(account_id):
     """输出卖家 OAuth 登录链接（需已配置 ru_name）。"""
     import secrets
 
-    from app.adapters.ebay_open import EbayOpenClient, EbayOpenError
+    from app.adapters.ebay import EbayOpenClient, EbayOpenError
     from app.services.order_sync import get_ebay_account
 
     account = get_ebay_account(account_id or None)

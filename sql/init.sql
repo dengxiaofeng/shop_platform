@@ -1148,4 +1148,6 @@ INSERT IGNORE INTO scheduled_jobs
   (name, job_group, task_key, parameters, cron_expression, misfire_policy, concurrent, status, remark)
 VALUES
   ('小程序订单同步', '订单同步', 'orders.sync_miniprogram', NULL, '*/5 * * * *', 'immediate', 1, 'running',
-   '每 5 分钟拉取微信小程序订单增量，游标由同步日志维护');
+   '每 5 分钟拉取微信小程序订单增量，游标由同步日志维护'),
+  ('eBay 订单同步', '订单同步', 'orders.sync_ebay', NULL, '*/5 * * * *', 'immediate', 1, 'running',
+   '每 5 分钟拉取 eBay Fulfillment 订单增量，游标由 order_sync_logs 维护');

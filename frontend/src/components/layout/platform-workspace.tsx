@@ -386,8 +386,8 @@ export function PlatformWorkspace() {
         return
       }
       window.location.href = result.data.authorize_url
-    } catch {
-      toast.error("无法连接授权服务")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "无法连接授权服务")
     } finally {
       setConnecting(false)
     }

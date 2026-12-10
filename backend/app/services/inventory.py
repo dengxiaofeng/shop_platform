@@ -543,8 +543,32 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
         if account is None or platform is None or account.status != "enabled":
             results.append({"sku_id": sku_id, "listing_id": listing.id, "success": False, "message": "店铺未启用"})
             continue
+        if int(listing.remote_stock or -1) == available:
+            results.append(
+                {
+                    "sku_id": sku_id,
+                    "listing_id": listing.id,
+                    "platform": platform.code,
+                    "success": True,
+                    "stock": available,
+                    "skipped": True,
+                    "message": "库存未变化，已跳过",
+                }
+            )
+            continue
         if platform.code == "wechat_mp":
             payload = {"externalId": listing.external_sku or external, "stock": available}
+        elif platform.code == "ebay":
+            payload_meta = listing.payload if isinstance(listing.payload, dict) else {}
+            inventory_sku = (listing.external_sku or str(payload_meta.get("sku") or "")).strip()
+            if not inventory_sku:
+                inventory_sku = external
+            payload = {
+                "sku": inventory_sku,
+                "offer_id": listing.external_listing_id,
+                "stock": available,
+                "externalId": inventory_sku,
+            }
         else:
             payload = {"goods_sn": external, "stock": available, "externalId": listing.external_sku or external}
         try:
@@ -559,7 +583,7 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
             PlatformProductLog(
                 platform_product_id=listing.id,
                 action="update_stock",
-                idempotency_key=f"stock:{listing.id}:{available}:{uuid4().hex[:8]}",
+                idempotency_key=f"stock:{listing.id}:{available}",
                 result="succeeded" if success else "failed",
                 error=None if success else str(result.get("message") or "库存同步失败")[:1000],
                 request_snapshot=payload,
