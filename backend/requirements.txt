@@ -6,6 +6,7 @@ PyMySQL>=1.1.1
 cryptography>=43.0.3,<45
 PyYAML>=6.0.2
 celery>=5.4.0
+packaging>=23.0
 redis>=5.2.0
 croniter>=2.0.0
 PyJWT>=2.10.0

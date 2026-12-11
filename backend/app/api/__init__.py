@@ -594,21 +594,7 @@ def _register_catalog(bp: Blueprint) -> None:
             "total": total, "page": page, "page_size": 20, "summary": summary,
         })
 
-    def _product_shelf_actions(product: Product, platform_status: str | None) -> tuple[bool, bool]:
-        if product.lifecycle_status == "sold":
-            return False, False
-        offline = (
-            product.archived_at is not None
-            or product.lifecycle_status == "archived"
-            or platform_status == "offline"
-        )
-        if offline:
-            return True, False
-        if platform_status == "selling":
-            return False, True
-        if platform_status in {None, "unknown"} and product.lifecycle_status == "available":
-            return True, False
-        return False, False
+    from app.services.publishing import product_shelf_actions as _product_shelf_actions
 
     def _apply_product_shelf(product: Product, action: str):
         if product.lifecycle_status == "sold":

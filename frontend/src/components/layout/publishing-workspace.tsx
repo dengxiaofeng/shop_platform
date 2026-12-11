@@ -430,14 +430,6 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     }
   }, [isRecords, presetIdsKey])
 
-  useEffect(() => {
-    if (!presetPlatform) return
-    // 从商品库带入平台时锁定选择：只保留该平台，不允许再选其它平台
-    setSelectedPlatformCodes((current) =>
-      current.length === 1 && current[0] === presetPlatform ? current : [presetPlatform],
-    )
-  }, [presetPlatform])
-
   const activePlatforms = useMemo(() => {
     if (!overview) return []
     return overview.platforms.filter((platform) => SELL_PLATFORM_CODES.includes(platform.code as (typeof SELL_PLATFORM_CODES)[number]))
@@ -610,9 +602,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const hasListFilters = listAppliedQuery.trim() !== "" || platformFilter !== "all"
 
   function togglePlatform(code: string) {
-    if (presetPlatform && code !== presetPlatform) return
-    // 挂售一次只能选择一个平台：点击其它平台直接替换，点击已选平台取消
-    setSelectedPlatformCodes((current) => (current.includes(code) ? [] : [code]))
+    setSelectedPlatformCodes((current) =>
+      current.includes(code) ? current.filter((selected) => selected !== code) : [...current, code],
+    )
   }
 
   function toggleAccount(accountId: number, checked: boolean) {
@@ -1123,14 +1115,13 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                 number={1}
                 title="选择挂售平台与店铺"
                 hint={presetPlatform
-                  ? `已从商品库指定「${presetPlatformName}」平台，不能选择其它平台；确认店铺后填写配置即可。`
-                  : "挂售一次只能选择一个平台；选择平台后默认勾选其下已启用店铺，多店铺时可单独取消。eBay 使用英文刊登。"}
+                  ? `已默认选择「${presetPlatformName}」，可继续选择其他平台；各平台店铺和售价分别配置。`
+                  : "可同时选择多个平台；选择平台后默认勾选其下已启用店铺，多店铺时可单独取消。eBay 使用英文刊登。"}
               >
                 <div className="grid gap-3 sm:grid-cols-2">
                   {activePlatforms.map((platform) => {
                     const selected = selectedPlatformCodes.includes(platform.code)
                     const enabledAccounts = platform.accounts.filter((account) => account.status === "enabled")
-                    const locked = Boolean(presetPlatform) && platform.code !== presetPlatform
                     return (
                       <div
                         key={platform.id}
@@ -1138,14 +1129,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                           "rounded-xl border p-4 transition-colors",
                           selected ? "border-foreground/30 bg-muted/30 ring-1 ring-foreground/10" : "",
                           presetPlatform === platform.code && selected && "border-primary/40",
-                          locked && "opacity-55",
                         )}
                       >
                         <button
                           type="button"
-                          disabled={locked}
                           onClick={() => togglePlatform(platform.code)}
-                          className={cn("w-full text-left", !selected && !locked && "hover:opacity-90", locked && "cursor-not-allowed")}
+                          className={cn("w-full text-left", !selected && "hover:opacity-90")}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <p className="font-medium">{platform.name}</p>
@@ -1154,9 +1143,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                           <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{PLATFORM_HINT[platform.code]}</p>
                           {!selected && (
                             <p className="mt-3 text-xs text-muted-foreground">
-                              {locked
-                                ? `已指定挂售平台，仅可选择「${presetPlatformName}」`
-                                : enabledAccounts.length ? `${enabledAccounts.length} 个可用店铺` : "暂无已启用店铺"}
+                              {enabledAccounts.length ? `${enabledAccounts.length} 个可用店铺` : "暂无已启用店铺"}
                             </p>
                           )}
                         </button>

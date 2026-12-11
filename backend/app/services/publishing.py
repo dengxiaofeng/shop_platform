@@ -1064,3 +1064,20 @@ def unpublish_product_listings(
                 {"listing_id": listing.id, "platform": platform_code, "ok": False, "error": str(exc)}
             )
     return results
+
+def product_shelf_actions(product: Product, platform_status: str | None) -> tuple[bool, bool]:
+    if product.lifecycle_status == "sold":
+        return False, False
+    offline = (
+        product.archived_at is not None
+        or product.lifecycle_status == "archived"
+        or platform_status == "offline"
+    )
+    if offline:
+        return True, False
+    if platform_status == "selling":
+        # 上架只影响当前渠道，不占用其他渠道的挂售资格。
+        return True, True
+    if platform_status in {None, "unknown"} and product.lifecycle_status == "available":
+        return True, False
+    return False, False

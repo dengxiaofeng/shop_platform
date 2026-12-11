@@ -1,0 +1,131 @@
+# shop_platform 生产编排：www.usedluxury.cn 由 zhenxuan-nginx 反代到本栈
+#
+# 部署：
+#   docker compose -f docker-compose.production.yml up -d --build
+#
+# 前置条件：外部网络 zhenxuan-shop_frontend 已存在（zhenxuan-shop 栈创建），
+# zhenxuan-nginx 容器在该网络内，通过 DNS 名访问 shop-platform-frontend:3000 /
+# shop-platform-backend:5000。
+name: shop-platform
+
+services:
+  mysql:
+    # 国内服务器走 daocloud 代理；已有本地缓存时无需重新拉取
+    image: m.daocloud.io/docker.io/library/mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD 未设置}
+      MYSQL_DATABASE: shop_platform
+      MYSQL_USER: shop
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD 未设置}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+00:00
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+  redis:
+    image: m.daocloud.io/docker.io/library/redis:7-alpine
+    restart: unless-stopped
+
+  minio:
+    image: mirror.ccs.tencentyun.com/minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD 未设置}
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: mirror.ccs.tencentyun.com/minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD}; do sleep 1; done;
+      mc mb -p local/shop-platform || true;
+      exit 0;
+      "
+
+  backend:
+    build:
+      context: ./backend
+      args:
+        PYTHON_IMAGE: m.daocloud.io/docker.io/library/python:3.12-slim
+        PIP_INDEX_URL: http://mirrors.tencentyun.com/pypi/simple
+        PIP_TRUSTED_HOST: mirrors.tencentyun.com
+    image: shop-platform-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    volumes:
+      - ./backend/config.yml:/app/config.yml:ro
+      - ./backend/media:/app/media
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      default:
+      edge:
+        aliases:
+          - shop-platform-backend
+
+  worker:
+    image: shop-platform-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    command: ["celery", "-A", "app.worker:celery", "worker", "--loglevel=info", "--concurrency=2"]
+    volumes:
+      - ./backend/config.yml:/app/config.yml:ro
+      - ./backend/media:/app/media
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  beat:
+    image: shop-platform-backend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    command: ["celery", "-A", "app.worker:celery", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule"]
+    volumes:
+      - ./backend/config.yml:/app/config.yml:ro
+    depends_on:
+      - redis
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NODE_IMAGE: m.daocloud.io/docker.io/library/node:22-alpine
+        NPM_REGISTRY: https://mirrors.tencentyun.com/npm
+    image: shop-platform-frontend:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      API_PROXY_TARGET: http://backend:5000
+    depends_on:
+      - backend
+    networks:
+      default:
+      edge:
+        aliases:
+          - shop-platform-frontend
+
+networks:
+  # zhenxuan-shop 栈创建的网络，nginx 在其中；本栈加入后由 nginx 反代。
+  edge:
+    name: zhenxuan-shop_frontend
+    external: true
+
+volumes:
+  mysql_data:
+  minio_data:
