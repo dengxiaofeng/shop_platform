@@ -342,6 +342,78 @@ class EbayOpenClient:
             raise EbayOpenError("eBay taxonomy 未返回 categoryTreeId")
         return str(payload["categoryTreeId"])
 
+    def get_default_category_tree(self, access_token: str, marketplace_id: str) -> dict[str, Any]:
+        """返回默认类目树标识（含 categoryTreeVersion 用于版本检查）。"""
+        payload = self._api_request(
+            "GET",
+            "/commerce/taxonomy/v1/get_default_category_tree_id",
+            access_token,
+            query={"marketplace_id": marketplace_id},
+        )
+        if not isinstance(payload, dict) or not payload.get("categoryTreeId"):
+            raise EbayOpenError("eBay taxonomy 未返回 categoryTreeId")
+        return {
+            "category_tree_id": str(payload["categoryTreeId"]),
+            "category_tree_version": str(payload.get("categoryTreeVersion") or ""),
+        }
+
+    def get_category_tree(self, access_token: str, category_tree_id: str) -> dict[str, Any]:
+        """GET /commerce/taxonomy/v1/category_tree/{category_tree_id}（完整类目树，体积较大）。"""
+        tree = urllib.parse.quote(str(category_tree_id).strip(), safe="")
+        payload = self._api_request(
+            "GET",
+            f"/commerce/taxonomy/v1/category_tree/{tree}",
+            access_token,
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    def get_category_suggestions(
+        self,
+        access_token: str,
+        category_tree_id: str,
+        query: str,
+    ) -> list[dict[str, Any]]:
+        """GET /commerce/taxonomy/v1/category_tree/{category_tree_id}/get_category_suggestions。"""
+        tree = urllib.parse.quote(str(category_tree_id).strip(), safe="")
+        payload = self._api_request(
+            "GET",
+            f"/commerce/taxonomy/v1/category_tree/{tree}/get_category_suggestions",
+            access_token,
+            query={"q": str(query or "").strip()},
+        )
+        if not isinstance(payload, dict):
+            return []
+        rows = payload.get("categorySuggestions")
+        return rows if isinstance(rows, list) else []
+
+    def get_expired_categories(self, access_token: str, category_tree_id: str) -> list[str]:
+        """GET /commerce/taxonomy/v1/category_tree/{category_tree_id}/get_expired_categories。"""
+        tree = urllib.parse.quote(str(category_tree_id).strip(), safe="")
+        try:
+            payload = self._api_request(
+                "GET",
+                f"/commerce/taxonomy/v1/category_tree/{tree}/get_expired_categories",
+                access_token,
+            )
+        except EbayOpenError as exc:
+            if exc.status == 404:
+                return []
+            raise
+        if not isinstance(payload, dict):
+            return []
+        rows = payload.get("expiredCategories") or payload.get("categoryIds")
+        if not isinstance(rows, list):
+            return []
+        result: list[str] = []
+        for row in rows:
+            if isinstance(row, dict):
+                value = str(row.get("categoryId") or "").strip()
+            else:
+                value = str(row or "").strip()
+            if value:
+                result.append(value)
+        return result
+
     def get_item_aspects_for_category(
         self,
         access_token: str,

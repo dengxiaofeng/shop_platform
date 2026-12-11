@@ -17,7 +17,7 @@ import {
 import { toast } from "sonner"
 
 import { usePermissions } from "@/components/layout/permissions-context"
-import { CategorySearchSelect } from "@/components/layout/category-search-select"
+import { BAG_CATEGORY_ROOT_CODE, CategorySearchSelect } from "@/components/layout/category-search-select"
 import {
   ENTRY_TEXTAREA_CLASS,
   EntryChecklist,
@@ -555,7 +555,7 @@ export function ProductRecognitionWorkspace() {
             <div>
               <Label htmlFor="confirm-category">商品类目</Label>
               <div className="mt-1.5">
-                <CategorySearchSelect id="confirm-category" value={categoryId} required onValueChange={setCategoryId} />
+                <CategorySearchSelect id="confirm-category" value={categoryId} required rootCode={BAG_CATEGORY_ROOT_CODE} onValueChange={setCategoryId} />
               </div>
             </div>
             <p className="pt-1 text-xs text-muted-foreground">基础与外观</p>

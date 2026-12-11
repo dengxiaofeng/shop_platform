@@ -2,6 +2,7 @@ import type { Metadata } from "next"
 import { Geist, Geist_Mono } from "next/font/google"
 import { ThemeProvider } from "next-themes"
 
+import { ConfirmProvider } from "@/components/layout/confirm-provider"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster } from "@/components/ui/sonner"
 import "./globals.css"
@@ -34,8 +35,10 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="min-h-full bg-background font-sans text-foreground">
         <ThemeProvider attribute="class" defaultTheme="light" enableSystem>
           <TooltipProvider>
-            {children}
-            <Toaster />
+            <ConfirmProvider>
+              {children}
+              <Toaster />
+            </ConfirmProvider>
           </TooltipProvider>
         </ThemeProvider>
       </body>

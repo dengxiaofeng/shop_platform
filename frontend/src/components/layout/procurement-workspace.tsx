@@ -1,13 +1,14 @@
 "use client"
 
 import Link from "next/link"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ImagePlus, Loader2, PackageCheck, PackageSearch, Plus, Search, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { BrandSearchSelect } from "@/components/layout/brand-search-select"
-import { CategorySearchSelect } from "@/components/layout/category-search-select"
-import { CONDITION_OPTIONS, ENTRY_FIELD_CLASS, ENTRY_TEXTAREA_CLASS } from "@/components/layout/product-entry-ui"
+import { BAG_CATEGORY_ROOT_CODE, CategorySearchSelect } from "@/components/layout/category-search-select"
+import { useConfirm } from "@/components/layout/confirm-provider"
+import { CONDITION_OPTIONS, ENTRY_TEXTAREA_CLASS } from "@/components/layout/product-entry-ui"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
@@ -35,6 +36,7 @@ type ProductDetail = {
   defects: string | unknown
   description: string | unknown
   sale_price: string | null
+  ebay_aspects?: Record<string, string[] | string>
   images?: { id: number; is_primary: boolean; url?: string | null }[]
   detail_images?: { url: string; label: string }[]
 }
@@ -140,6 +142,8 @@ type ProductProfile = {
   defects: string | null
   description: string | null
   defect_checks: DefectCheck[] | null
+  /** 类目动态属性的值（本地字段未覆盖的 eBay 属性），上架时直接复用 */
+  ebay_aspects?: Record<string, string>
 }
 
 type RecognitionField = { code: string; suggested_value: string | null }
@@ -188,6 +192,67 @@ const emptyProductDraft = (): ProductDraft => ({
   salePrice: "",
 })
 
+type CatalogAssociations = {
+  marketplace_id: string
+  ebay_category: {
+    marketplace_id: string
+    category_id: string
+    name: string
+    name_zh: string
+    path: string
+    path_zh: string
+  } | null
+  ebay_category_note: string
+  ebay_brand: string
+  fen95_category: {
+    nodes: { id: number; name: string }[]
+    biz_line: string
+  } | null
+  fen95_brand: { id: number; name: string } | null
+  fen95_brand_candidates: { id: number; name: string }[]
+}
+
+type AttributeEbayLink = {
+  aspect_name: string
+  aspect_name_zh: string
+  usage: string
+  required: boolean
+  mode: string
+  value_count: number
+  raw: string
+  values: { value: string; value_zh: string }[]
+  sample_values: { value: string; value_zh: string }[]
+  matched: { value: string; value_zh: string; match: string } | null
+}
+
+type AttributeFieldLink = {
+  field: string
+  ebay: AttributeEbayLink | null
+  fen95: { field: string | null; label: string; note: string } | null
+}
+
+type CatalogAttributeRow = {
+  name: string
+  name_zh: string
+  usage: string
+  required: boolean
+  mode: string
+  value_count: number
+  values: { value: string; value_zh: string }[]
+  sample_values: { value: string; value_zh: string }[]
+  local_field: string | null
+  local_field_label: string
+  fen95: { field: string | null; label: string; note: string } | null
+}
+
+type CatalogAttributes = {
+  marketplace_id: string
+  ebay_category_id: string
+  ebay_category_note: string
+  fields: AttributeFieldLink[]
+  attributes: CatalogAttributeRow[]
+}
+
 const recognitionConditionToEntry: Record<string, (typeof CONDITION_OPTIONS)[number]> = {
   S: "N",
   A: "NS",
@@ -223,6 +288,120 @@ async function findCategoryId(hints: Array<string | null>) {
   const contained = items.filter((item) => haystack.includes(item.name.trim().toLowerCase()))
   contained.sort((left, right) => right.name.length - left.name.length)
   return contained[0] ? String(contained[0].id) : ""
+}
+
+function FieldPlatformHint({ link }: { link?: AttributeFieldLink }) {
+  if (!link) return null
+  const ebay = link.ebay
+  const fen95 = link.fen95
+  const usageText =
+    ebay?.usage === "REQUIRED"
+      ? " · 必填"
+      : ebay?.usage === "RECOMMENDED"
+        ? " · 推荐"
+        : ebay?.usage === "LISTING"
+          ? " · 挂售字段"
+          : ""
+  return (
+    <p className="text-xs leading-5 text-muted-foreground">
+      {ebay ? (
+        <span>
+          eBay {ebay.aspect_name}
+          {ebay.aspect_name_zh ? `（${ebay.aspect_name_zh}）` : ""}
+          {usageText}
+          {ebay.matched ? (
+            <span className="text-emerald-600">
+              ：{ebay.matched.value}
+              {ebay.matched.value_zh ? `（${ebay.matched.value_zh}）` : ""}
+            </span>
+          ) : ebay.raw && (ebay.values?.length ?? 0) > 0 ? (
+            <span className="text-amber-600">
+              ：当前值不在可选值内（如 {ebay.sample_values.slice(0, 3).map((item) => item.value).join(" / ")}）
+            </span>
+          ) : ebay.sample_values.length ? (
+            <span>
+              ：{ebay.sample_values.slice(0, 4).map((item) => item.value).join(" / ")}
+              {ebay.value_count > 4 ? " …" : ""}
+            </span>
+          ) : null}
+        </span>
+      ) : (
+        <span>eBay：该类目无对应属性</span>
+      )}
+      {fen95 ? (
+        <>
+          <span className="px-1.5 text-muted-foreground/50">|</span>
+          <span>
+            95分 {fen95.field ? fen95.label : "无独立属性"}
+            {fen95.note ? `（${fen95.note}）` : ""}
+          </span>
+        </>
+      ) : null}
+    </p>
+  )
+}
+
+type LocalAspectField = {
+  field: "series" | "articleNo" | "modelName" | "color" | "material" | "specification"
+  label: string
+  id: string
+  placeholder: string
+  wide?: boolean
+}
+
+// 本地商品资料字段：类目属性未映射时作为补充项展示（值仍会写回商品资料）
+const LOCAL_ASPECT_FIELDS: LocalAspectField[] = [
+  { field: "series", label: "系列", id: "procurement-series", placeholder: "例如：Neverfull" },
+  { field: "articleNo", label: "货号", id: "procurement-article", placeholder: "吊牌或包身可见编号" },
+  { field: "modelName", label: "型号", id: "procurement-model", placeholder: "例如：M41177" },
+  { field: "color", label: "颜色", id: "procurement-color", placeholder: "例如：老花 / 黑色" },
+  { field: "material", label: "材质", id: "procurement-material", placeholder: "例如：涂层帆布" },
+  { field: "specification", label: "规格", id: "procurement-spec", placeholder: "尺寸、容量等可见规格", wide: true },
+]
+
+function AspectValueHint({ row, value }: { row: CatalogAttributeRow; value: string }) {
+  const usageText = row.required || row.usage === "REQUIRED" ? " · 必填" : row.usage === "RECOMMENDED" ? " · 推荐" : ""
+  const text = value.trim()
+  const exact = text
+    ? row.values.find(
+        (item) => item.value.toLowerCase() === text.toLowerCase() || (Boolean(item.value_zh) && item.value_zh === text),
+      )
+    : undefined
+  return (
+    <p className="text-xs leading-5 text-muted-foreground">
+      <span>
+        eBay {row.name}
+        {row.name_zh && row.name_zh !== row.name ? `（${row.name_zh}）` : ""}
+        {usageText}
+        {exact ? (
+          <span className="text-emerald-600">
+            ：{exact.value}
+            {exact.value_zh ? `（${exact.value_zh}）` : ""}
+          </span>
+        ) : text && row.values.length ? (
+          <span className="text-amber-600">
+            ：当前值不在可选值内（如 {row.sample_values.slice(0, 3).map((item) => item.value).join(" / ")}）
+          </span>
+        ) : row.sample_values.length ? (
+          <span>
+            ：{row.sample_values.slice(0, 4).map((item) => item.value).join(" / ")}
+            {row.value_count > 4 ? " …" : ""}
+          </span>
+        ) : (
+          <span>：自由填写</span>
+        )}
+      </span>
+      {row.fen95 ? (
+        <>
+          <span className="px-1.5 text-muted-foreground/50">|</span>
+          <span>
+            95分 {row.fen95.field ? row.fen95.label : "无独立属性"}
+            {row.fen95.note ? `（${row.fen95.note}）` : ""}
+          </span>
+        </>
+      ) : null}
+    </p>
+  )
 }
 
 type BatchLine = {
@@ -314,7 +493,7 @@ function knownText(value: unknown) {
 function profileFromFields(fields: RecognitionField[], defects: DefectCheck[] | null) {
   const values = new Map(fields.map((field) => [field.code, field.suggested_value]))
   const profile = emptyProfile()
-  const textCodes = Object.keys(profile).filter((code) => code !== "defect_checks") as Exclude<keyof ProductProfile, "defect_checks">[]
+  const textCodes = Object.keys(profile).filter((code) => code !== "defect_checks" && code !== "ebay_aspects") as Exclude<keyof ProductProfile, "defect_checks" | "ebay_aspects">[]
   for (const code of textCodes) {
     profile[code] = knownText(values.get(code))
   }
@@ -440,6 +619,7 @@ function StatusBadge({ status }: { status: ProcurementStatus }) {
 
 export function ProcurementWorkspace() {
   const permissions = usePermissions()
+  const confirm = useConfirm()
   const canCreate = permissions.includes("procurement.create")
   const canUpdate = permissions.includes("procurement.update")
   const canReceive = permissions.includes("procurement.receive")
@@ -480,6 +660,70 @@ export function ProcurementWorkspace() {
   const productCache = useRef(new Map<string, ProductOption>())
   const supplierCache = useRef(new Map<string, SupplierOption>())
   const primaryUploadSeq = useRef(0)
+  const [associations, setAssociations] = useState<CatalogAssociations | null>(null)
+  const [associationLoading, setAssociationLoading] = useState(false)
+  const associationKeyRef = useRef("")
+  const associationSeqRef = useRef(0)
+  const [attributeFields, setAttributeFields] = useState<Record<string, AttributeFieldLink>>({})
+  const [attributeNote, setAttributeNote] = useState("")
+  const [catalogAttributes, setCatalogAttributes] = useState<CatalogAttributeRow[]>([])
+  // 本地字段未覆盖的类目属性值（按 eBay 属性名存储，上架时写入 aspects）
+  const [extraAspectValues, setExtraAspectValues] = useState<Record<string, string>>({})
+  const attributeSeqRef = useRef(0)
+
+  // 属性字段的可搜索候选：值来自类目关联出的 eBay 属性（含中文对照），最多展示 50 条
+  const aspectValueLoaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
+    const build = (field: string) => async (query: string) => {
+      const link = attributeFields[field]?.ebay
+      if (!link) return []
+      const text = query.trim()
+      const lowered = text.toLowerCase()
+      const matched = text
+        ? link.values.filter(
+            (item) => item.value.toLowerCase().includes(lowered) || (item.value_zh || "").includes(text),
+          )
+        : link.values
+      return matched.slice(0, 50).map((item) => ({
+        value: item.value,
+        label: item.value_zh ? `${item.value_zh}（${item.value}）` : item.value,
+      }))
+    }
+    return {
+      series: build("series"),
+      articleNo: build("articleNo"),
+      modelName: build("modelName"),
+      color: build("color"),
+      material: build("material"),
+      specification: build("specification"),
+    }
+  }, [attributeFields])
+
+  // 随类目变化的动态属性候选：每个 eBay 属性一个 loader（本地过滤，最多 50 条）
+  const dynamicAspectLoaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
+    const loaders: Record<string, (query: string) => Promise<SearchableSelectOption[]>> = {}
+    for (const row of catalogAttributes) {
+      loaders[row.name] = async (query: string) => {
+        const text = query.trim()
+        const lowered = text.toLowerCase()
+        const matched = text
+          ? row.values.filter(
+              (item) => item.value.toLowerCase().includes(lowered) || (item.value_zh || "").includes(text),
+            )
+          : row.values
+        return matched.slice(0, 50).map((item) => ({
+          value: item.value,
+          label: item.value_zh ? `${item.value_zh}（${item.value}）` : item.value,
+        }))
+      }
+    }
+    return loaders
+  }, [catalogAttributes])
+
+  // 类目属性尚未映射的本地商品资料字段（作为补充项展示）
+  const leftoverLocalFields = useMemo(() => {
+    const mapped = new Set(catalogAttributes.map((row) => row.local_field).filter((field): field is string => Boolean(field)))
+    return LOCAL_ASPECT_FIELDS.filter((meta) => !mapped.has(meta.field))
+  }, [catalogAttributes])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -510,6 +754,87 @@ export function ProcurementWorkspace() {
     const pages = Math.max(1, Math.ceil(data.total / (data.page_size || PAGE_SIZE)))
     if (page > pages) setPage(pages)
   }, [data, page])
+
+  // 类目/品牌变化时自动关联 eBay 与 95分（250ms 去抖，连续选择只发最后一次请求）
+  useEffect(() => {
+    if (!dialogOpen) {
+      associationKeyRef.current = ""
+      return
+    }
+    const categoryId = productDraft.categoryId
+    const brandId = productDraft.brandId
+    if (!categoryId && !brandId) {
+      associationKeyRef.current = ""
+      return
+    }
+    const key = `${categoryId}:${brandId}`
+    if (associationKeyRef.current === key) return
+    associationKeyRef.current = key
+    const seq = associationSeqRef.current + 1
+    associationSeqRef.current = seq
+    const params = new URLSearchParams()
+    if (categoryId) params.set("category_id", categoryId)
+    if (brandId) params.set("brand_id", brandId)
+    const timer = window.setTimeout(() => {
+      setAssociationLoading(true)
+      setAssociations(null)
+      void api<CatalogAssociations>(`/procurements/catalog-associations?${params}`)
+        .then((result) => {
+          if (associationSeqRef.current !== seq) return
+          if (result.code === 0) setAssociations(result.data)
+        })
+        .catch(() => {
+          if (associationSeqRef.current !== seq) return
+          toast.error("关联 eBay 与 95分 失败，请稍后重试")
+        })
+        .finally(() => {
+          if (associationSeqRef.current === seq) setAssociationLoading(false)
+        })
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [dialogOpen, productDraft.categoryId, productDraft.brandId])
+
+  // 类目变化（含关联成功后）按当前字段值刷新「字段 → eBay 属性 / 95分 字段」提示（400ms 去抖）
+  useEffect(() => {
+    if (!dialogOpen || !productDraft.categoryId) {
+      return
+    }
+    const params = new URLSearchParams({ category_id: productDraft.categoryId })
+    if (productDraft.series.trim()) params.set("series", productDraft.series.trim())
+    if (productDraft.articleNo.trim()) params.set("article_no", productDraft.articleNo.trim())
+    if (productDraft.modelName.trim()) params.set("model", productDraft.modelName.trim())
+    if (productDraft.color.trim()) params.set("color", productDraft.color.trim())
+    if (productDraft.material.trim()) params.set("material", productDraft.material.trim())
+    if (productDraft.specification.trim()) params.set("specification", productDraft.specification.trim())
+    if (productDraft.conditionGrade) params.set("condition", productDraft.conditionGrade)
+    const seq = attributeSeqRef.current + 1
+    attributeSeqRef.current = seq
+    const timer = window.setTimeout(() => {
+      void api<CatalogAttributes>(`/procurements/catalog-attributes?${params}`)
+        .then((result) => {
+          if (attributeSeqRef.current !== seq) return
+          if (result.code !== 0) return
+          const next: Record<string, AttributeFieldLink> = {}
+          for (const row of result.data.fields) next[row.field] = row
+          setAttributeFields(next)
+          setAttributeNote(result.data.ebay_category_note || "")
+          setCatalogAttributes(result.data.attributes ?? [])
+        })
+        .catch(() => {})
+    }, 400)
+    return () => window.clearTimeout(timer)
+  }, [
+    dialogOpen,
+    associations?.ebay_category,
+    productDraft.categoryId,
+    productDraft.series,
+    productDraft.articleNo,
+    productDraft.modelName,
+    productDraft.color,
+    productDraft.material,
+    productDraft.specification,
+    productDraft.conditionGrade,
+  ])
 
   const loadProductOptions = useCallback(async (search: string) => {
     const params = new URLSearchParams()
@@ -660,6 +985,15 @@ export function ProcurementWorkspace() {
     setRecognizeSource(null)
     setExistingImages([])
     setRemovedImageIds([])
+    setAssociations(null)
+    setAssociationLoading(false)
+    associationKeyRef.current = ""
+    associationSeqRef.current += 1
+    setAttributeFields({})
+    setAttributeNote("")
+    setCatalogAttributes([])
+    setExtraAspectValues({})
+    attributeSeqRef.current += 1
     clearCreateImage()
     clearDetailImages()
   }
@@ -964,6 +1298,16 @@ export function ProcurementWorkspace() {
     setCreateSummary("")
     const product = result.code === 0 ? result.data : null
     const grade = product?.condition_grade || ""
+    // 回填已保存的类目动态属性值（上架时写入 eBay aspects）
+    const storedAspects: Record<string, string> = {}
+    const rawAspects = product?.ebay_aspects
+    if (rawAspects && typeof rawAspects === "object") {
+      for (const [name, value] of Object.entries(rawAspects)) {
+        const text = Array.isArray(value) ? String(value[0] ?? "") : String(value ?? "")
+        if (text) storedAspects[name] = text
+      }
+    }
+    setExtraAspectValues(storedAspects)
     setProductDraft(product ? {
       categoryId: product.category_id ? String(product.category_id) : "",
       brandId: product.brand_id ? String(product.brand_id) : "",
@@ -987,6 +1331,14 @@ export function ProcurementWorkspace() {
     setDialogOpen(true)
   }
 
+  // 切换类目时清空旧的类目属性提示与动态属性值（新类目的属性稍后由接口拉取）
+  function handleCategoryChange(value: string) {
+    setProductDraft((current) => ({ ...current, categoryId: value }))
+    setAttributeFields({})
+    setCatalogAttributes([])
+    setExtraAspectValues({})
+  }
+
   function handleSupplierChange(value: string) {
     const option = supplierCache.current.get(value)
     setForm((current) => ({
@@ -995,6 +1347,29 @@ export function ProcurementWorkspace() {
       supplierLabel: option?.name ?? (value ? current.supplierLabel : ""),
       supplierContact: option ? (option.contact || "") : value ? current.supplierContact : "",
     }))
+  }
+
+  // 本地商品资料字段（类目动态属性未映射或 eBay 类目未匹配时展示）
+  function renderLocalField(meta: LocalAspectField, markLocal: boolean) {
+    return (
+      <div key={meta.field} className={meta.wide ? "space-y-2 sm:col-span-2" : "space-y-2"}>
+        <Label htmlFor={meta.id}>
+          {meta.label}
+          {markLocal ? <span className="ml-1 text-xs font-normal text-muted-foreground">本地资料</span> : null}
+        </Label>
+        <SearchableSelect
+          id={meta.id}
+          value={productDraft[meta.field]}
+          onValueChange={(value) => setProductDraft((current) => ({ ...current, [meta.field]: value }) as typeof current)}
+          placeholder={meta.placeholder}
+          searchPlaceholder={`搜索类目关联的${meta.label}，或直接输入`}
+          loadOptions={aspectValueLoaders[meta.field] ?? (async () => [])}
+          allowCustom
+          emptyText="无匹配值，输入后回车保留"
+        />
+        {attributeNote ? null : <FieldPlatformHint link={attributeFields[meta.field]} />}
+      </div>
+    )
   }
 
   async function submit(event: React.FormEvent) {
@@ -1035,6 +1410,13 @@ export function ProcurementWorkspace() {
       return
     }
     setSaving(true)
+    // 本地字段未覆盖的类目属性值：只保留当前类目属性列表中的项
+    const ebayAspectValues: Record<string, string> = {}
+    for (const row of catalogAttributes) {
+      if (row.local_field) continue
+      const value = (extraAspectValues[row.name] || "").trim()
+      if (value) ebayAspectValues[row.name] = value
+    }
     const profile = editing && !editProductLoaded ? null : {
       ...createProfile,
       brand_id: productDraft.brandId ? Number(productDraft.brandId) : null,
@@ -1051,6 +1433,7 @@ export function ProcurementWorkspace() {
       defects: productDraft.defects.trim() || null,
       description: productDraft.description.trim() || null,
       sale_price: productDraft.salePrice.trim() || null,
+      ebay_aspects: Object.keys(ebayAspectValues).length ? ebayAspectValues : undefined,
       recognized: Boolean(createProfile),
     }
     const body = {
@@ -1095,7 +1478,12 @@ export function ProcurementWorkspace() {
   }
 
   async function handleConfirmOrder(row: ProcurementRow) {
-    if (!window.confirm(`确认「${row.procurement_no}」已下单？确认后可执行到货入库。`)) return
+    const confirmed = await confirm({
+      title: "确认下单",
+      description: `确认「${row.procurement_no}」已下单？确认后可执行到货入库。`,
+      confirmText: "确认下单",
+    })
+    if (!confirmed) return
     setActingId(row.id)
     try {
       const result = await api<ProcurementRow>(`/procurements/${row.id}`, {
@@ -1116,7 +1504,12 @@ export function ProcurementWorkspace() {
   }
 
   async function handleReceive(row: ProcurementRow) {
-    if (!window.confirm(`确认「${row.procurement_no}」到货入库？将入库 ${row.quantity} 件到${row.warehouse_name || "默认仓"}，并写入库存流水。`)) return
+    const confirmed = await confirm({
+      title: "到货入库",
+      description: `确认「${row.procurement_no}」到货入库？将入库 ${row.quantity} 件到${row.warehouse_name || "默认仓"}，并写入库存流水。`,
+      confirmText: "确认入库",
+    })
+    if (!confirmed) return
     setActingId(row.id)
     try {
       const result = await api<ProcurementRow & { inventory_on_hand: number }>(`/procurements/${row.id}/receive`, { method: "POST" })
@@ -1134,7 +1527,13 @@ export function ProcurementWorkspace() {
   }
 
   async function handleDelete(row: ProcurementRow) {
-    if (!window.confirm(`确定删除已取消的采购单「${row.procurement_no}」？删除后不可恢复。`)) return
+    const confirmed = await confirm({
+      title: "删除采购单",
+      description: `确定删除已取消的采购单「${row.procurement_no}」？删除后不可恢复。`,
+      confirmText: "删除",
+      destructive: true,
+    })
+    if (!confirmed) return
     setActingId(row.id)
     try {
       const result = await api<{ id: number }>(`/procurements/${row.id}`, { method: "DELETE" })
@@ -1153,7 +1552,14 @@ export function ProcurementWorkspace() {
   }
 
   async function handleCancel(row: ProcurementRow) {
-    if (!window.confirm(`确定取消采购单「${row.procurement_no}」？取消后不能入库。`)) return
+    const confirmed = await confirm({
+      title: "取消采购单",
+      description: `确定取消采购单「${row.procurement_no}」？取消后不能入库。`,
+      confirmText: "取消采购单",
+      cancelText: "返回",
+      destructive: true,
+    })
+    if (!confirmed) return
     setActingId(row.id)
     try {
       const result = await api<ProcurementRow>(`/procurements/${row.id}/cancel`, { method: "POST" })
@@ -1400,7 +1806,59 @@ export function ProcurementWorkspace() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+            <div className="space-y-4">
+              <h3 className="border-b pb-2 text-sm font-semibold">基础信息</h3>
+            <div className="space-y-2">
+              <Label htmlFor="procurement-category">商品类目</Label>
+              <CategorySearchSelect id="procurement-category" value={productDraft.categoryId} onValueChange={handleCategoryChange} rootCode={BAG_CATEGORY_ROOT_CODE} />
+              {productDraft.categoryId ? (
+                <div className="space-y-1 rounded-lg border border-dashed bg-muted/40 px-3 py-2 text-xs leading-relaxed">
+                  {associationLoading ? (
+                    <p className="flex items-center gap-1.5 text-muted-foreground">
+                      <Loader2 className="size-3 animate-spin" aria-hidden />
+                      正在关联 eBay 类目与 95分 …
+                    </p>
+                  ) : associations ? (
+                    <>
+                      {associations.ebay_category ? (
+                        <>
+                          <p>
+                            <span className="text-muted-foreground">eBay 类目：</span>
+                            <span className="font-medium">
+                              {associations.ebay_category.name_zh
+                                ? `${associations.ebay_category.name_zh}（${associations.ebay_category.name}）`
+                                : associations.ebay_category.name}
+                            </span>
+                            <span className="ml-1 text-muted-foreground">#{associations.ebay_category.category_id}</span>
+                          </p>
+                          {associations.ebay_category.path_zh || associations.ebay_category.path ? (
+                            <p className="break-words text-muted-foreground">
+                              {associations.ebay_category.path_zh || associations.ebay_category.path}
+                              {associations.ebay_category.path_zh && associations.ebay_category.path ? (
+                                <span className="block break-words">{associations.ebay_category.path}</span>
+                              ) : null}
+                            </p>
+                          ) : null}
+                        </>
+                      ) : associations.ebay_category_note ? (
+                        <p className="text-amber-600">{associations.ebay_category_note}</p>
+                      ) : null}
+                      {associations.fen95_category ? (
+                        <p>
+                          <span className="text-muted-foreground">95分 类目：</span>
+                          <span className="font-medium">{associations.fen95_category.nodes.map((node) => node.name).join(" / ")}</span>
+                          <span className="ml-1 text-muted-foreground">
+                            #{associations.fen95_category.nodes.map((node) => node.id).join(" / ")}
+                          </span>
+                        </p>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             {!hasImageSections ? (
+              productDraft.categoryId ? (
               <div className="space-y-2">
                 <Label>商品图片</Label>
                 <div className="flex items-center gap-3">
@@ -1422,7 +1880,8 @@ export function ProcurementWorkspace() {
                   </p>
                 </div>
               </div>
-            ) : (
+              ) : null
+            ) : productDraft.categoryId ? (
               <>
             <div className="space-y-2">
                 <Label>商品图片</Label>
@@ -1594,20 +2053,58 @@ export function ProcurementWorkspace() {
               </div>
             ) : null}
               </>
-            )}
-            <div className="space-y-4">
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-2 sm:col-span-2">
+            ) : null}
+                  {productDraft.categoryId ? (
+                  <div className="space-y-2">
                     <Label htmlFor="procurement-title">商品名称</Label>
                     <Input id="procurement-title" value={createTitle} onChange={(event) => setCreateTitle(event.target.value)} placeholder="品牌 + 系列 + 关键规格" maxLength={255} />
                   </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="procurement-category">商品类目</Label>
-                    <CategorySearchSelect id="procurement-category" value={productDraft.categoryId} onValueChange={(value) => setProductDraft((current) => ({ ...current, categoryId: value }))} />
-                  </div>
+                  ) : null}
+                  {productDraft.categoryId ? (
                   <div className="space-y-2">
                     <Label htmlFor="procurement-brand">品牌</Label>
                     <BrandSearchSelect id="procurement-brand" value={productDraft.brandId} onValueChange={(value) => setProductDraft((current) => ({ ...current, brandId: value }))} />
+                    {productDraft.brandId ? (
+                      <div className="space-y-1 rounded-lg border border-dashed bg-muted/40 px-3 py-2 text-xs leading-relaxed">
+                        {associationLoading ? (
+                          <p className="flex items-center gap-1.5 text-muted-foreground">
+                            <Loader2 className="size-3 animate-spin" aria-hidden />
+                            正在关联 eBay 品牌与 95分 …
+                          </p>
+                        ) : associations ? (
+                          <>
+                            {associations.ebay_brand ? (
+                              <p>
+                                <span className="text-muted-foreground">eBay Brand：</span>
+                                <span className="font-medium">{associations.ebay_brand}</span>
+                              </p>
+                            ) : null}
+                            {associations.fen95_brand ? (
+                              <p>
+                                <span className="text-muted-foreground">95分 品牌：</span>
+                                <span className="font-medium">
+                                  {associations.fen95_brand.name || `#${associations.fen95_brand.id}`}
+                                </span>
+                                {associations.fen95_brand.name ? (
+                                  <span className="ml-1 text-muted-foreground">#{associations.fen95_brand.id}</span>
+                                ) : null}
+                              </p>
+                            ) : associations.fen95_brand_candidates.length ? (
+                              <p className="text-amber-600">
+                                95分 品牌未唯一匹配，候选：
+                                {associations.fen95_brand_candidates
+                                  .map((candidate) =>
+                                    candidate.name ? `${candidate.name}（#${candidate.id}）` : `#${candidate.id}`
+                                  )
+                                  .join("、")}
+                              </p>
+                            ) : (
+                              <p className="text-muted-foreground">95分 品牌：未匹配</p>
+                            )}
+                          </>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {createProfile && !productDraft.brandId ? (
                       <p className="text-xs text-muted-foreground">
                         {createProfile.brand
@@ -1618,30 +2115,59 @@ export function ProcurementWorkspace() {
                       </p>
                     ) : null}
                   </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="procurement-series">系列</Label>
-                    <Input id="procurement-series" value={productDraft.series} onChange={(event) => setProductDraft((current) => ({ ...current, series: event.target.value }))} placeholder="例如：Neverfull" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="procurement-article">货号</Label>
-                    <Input id="procurement-article" value={productDraft.articleNo} onChange={(event) => setProductDraft((current) => ({ ...current, articleNo: event.target.value }))} placeholder="吊牌或包身可见编号" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="procurement-model">型号</Label>
-                    <Input id="procurement-model" value={productDraft.modelName} onChange={(event) => setProductDraft((current) => ({ ...current, modelName: event.target.value }))} placeholder="例如：M41177" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="procurement-color">颜色</Label>
-                    <Input id="procurement-color" value={productDraft.color} onChange={(event) => setProductDraft((current) => ({ ...current, color: event.target.value }))} placeholder="例如：老花 / 黑色" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="procurement-material">材质</Label>
-                    <Input id="procurement-material" value={productDraft.material} onChange={(event) => setProductDraft((current) => ({ ...current, material: event.target.value }))} placeholder="例如：涂层帆布" />
-                  </div>
-                  <div className="space-y-2 sm:col-span-2">
-                    <Label htmlFor="procurement-spec">规格</Label>
-                    <Input id="procurement-spec" value={productDraft.specification} onChange={(event) => setProductDraft((current) => ({ ...current, specification: event.target.value }))} placeholder="尺寸、容量等可见规格" />
-                  </div>
+                  ) : null}
+            </div>
+
+            {productDraft.categoryId ? (
+            <div className="space-y-4">
+              <h3 className="border-b pb-2 text-sm font-semibold">商品属性</h3>
+              <div className="grid gap-4 sm:grid-cols-2">
+                  {catalogAttributes.length ? (
+                    <>
+                      {/* 类目动态属性：字段、候选值与需求等级均随 eBay 类目变化 */}
+                      {catalogAttributes.map((row) => {
+                        const localField = (row.local_field as LocalAspectField["field"] | null) || null
+                        const rawValue = localField ? productDraft[localField] : extraAspectValues[row.name] || ""
+                        return (
+                          <div key={row.name} className="space-y-2">
+                            <Label htmlFor={`procurement-aspect-${row.name}`}>
+                              {row.name_zh || row.name}
+                              {row.name_zh && row.name_zh !== row.name ? (
+                                <span className="ml-1 text-xs font-normal text-muted-foreground">{row.name}</span>
+                              ) : null}
+                              {row.required ? <span className="ml-0.5 text-red-500">*</span> : null}
+                            </Label>
+                            <SearchableSelect
+                              id={`procurement-aspect-${row.name}`}
+                              value={rawValue}
+                              onValueChange={(value) => {
+                                if (localField) {
+                                  setProductDraft((current) => ({ ...current, [localField]: value }) as typeof current)
+                                } else {
+                                  setExtraAspectValues((current) => ({ ...current, [row.name]: value }))
+                                }
+                              }}
+                              placeholder={`选择或输入${row.name_zh || row.name}`}
+                              searchPlaceholder="搜索类目属性值，或直接输入"
+                              loadOptions={dynamicAspectLoaders[row.name] ?? (async () => [])}
+                              allowCustom
+                              emptyText="无匹配值，输入后回车保留"
+                            />
+                            <AspectValueHint row={row} value={rawValue} />
+                          </div>
+                        )
+                      })}
+                      {/* 本地商品资料补充项：该类目未映射为 eBay 属性的字段 */}
+                      {leftoverLocalFields.map((meta) => renderLocalField(meta, true))}
+                    </>
+                  ) : (
+                    <>
+                      {LOCAL_ASPECT_FIELDS.map((meta) => renderLocalField(meta, false))}
+                      {attributeNote ? (
+                        <p className="text-xs leading-5 text-amber-600 sm:col-span-2">{attributeNote}</p>
+                      ) : null}
+                    </>
+                  )}
                   <div className="space-y-2">
                     <Label htmlFor="procurement-condition">成色等级</Label>
                     <FilterSelect
@@ -1655,6 +2181,7 @@ export function ProcurementWorkspace() {
                         ...CONDITION_OPTIONS.map((grade) => ({ value: grade, label: grade })),
                       ]}
                     />
+                    {attributeNote ? null : <FieldPlatformHint link={attributeFields.conditionGrade} />}
                   </div>
                   <div className="space-y-2 sm:col-span-2">
                     <Label htmlFor="procurement-defects">瑕疵说明</Label>
@@ -1670,8 +2197,9 @@ export function ProcurementWorkspace() {
                       className={ENTRY_TEXTAREA_CLASS}
                     />
                   </div>
-                </div>
               </div>
+            </div>
+            ) : null}
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">

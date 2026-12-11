@@ -162,6 +162,31 @@ def _product_profile(payload: dict) -> dict | None:
     return profile if isinstance(profile, dict) else None
 
 
+def _apply_ebay_aspects(product: Product, profile: dict) -> None:
+    """把采购表单的动态 eBay 属性写入 attributes.ebay_publish.aspects，上架时直接复用。"""
+    raw = profile.get("ebay_aspects")
+    if not isinstance(raw, dict):
+        return
+    cleaned: dict[str, list[str]] = {}
+    for name, value in raw.items():
+        key = str(name or "").strip()[:128]
+        text = str(value or "").strip()[:512]
+        if key and text:
+            cleaned[key] = [text]
+    attrs = dict(product.attributes or {})
+    publish = attrs.get("ebay_publish")
+    publish = dict(publish) if isinstance(publish, dict) else {}
+    if cleaned:
+        publish["aspects"] = cleaned
+    else:
+        publish.pop("aspects", None)
+    if publish:
+        attrs["ebay_publish"] = publish
+    else:
+        attrs.pop("ebay_publish", None)
+    product.attributes = attrs
+
+
 def _parse_image_keys(raw: Any) -> tuple[list[str], str | None]:
     """解析先上传图片的对象键列表（数组或 JSON 字符串），去重且保序。"""
     if raw in (None, ""):
@@ -228,6 +253,7 @@ def _sync_procurement_product(
             product.brand_id = None
         if profile.get("category_id") in (None, "") and not _clip_text(profile.get("category"), 128):
             product.category_id = None
+        _apply_ebay_aspects(product, profile)
     sku = db.session.get(ProductSku, order.sku_id) if order.sku_id else None
     if sku is not None:
         sku.cost_price = order.unit_cost
@@ -344,6 +370,8 @@ def _create_product_from_image(
     db.session.add(sku)
     db.session.flush()
     apply_product_profile(product, profile)
+    if profile:
+        _apply_ebay_aspects(product, profile)
     return product, sku, None
 
 
@@ -435,6 +463,46 @@ def _load_order_snapshot(order_id: int) -> dict | None:
 
 
 def register_procurement_routes(bp: Blueprint) -> None:
+    @bp.get("/procurements/catalog-associations")
+    @permission_required("menu.procurement", "product.create", mode="any")
+    def procurement_catalog_associations():
+        from app.services.catalog_associations import build_catalog_associations
+
+        category_id = request.args.get("category_id", type=int)
+        brand_id = request.args.get("brand_id", type=int)
+        if not category_id and not brand_id:
+            return fail("category_id 与 brand_id 至少传一个", 42201, 422)
+        payload = build_catalog_associations(
+            category_id=category_id,
+            brand_id=brand_id,
+            marketplace_id=(request.args.get("marketplace_id") or "").strip() or None,
+        )
+        return ok(payload)
+
+    @bp.get("/procurements/catalog-attributes")
+    @permission_required("menu.procurement", "product.create", mode="any")
+    def procurement_catalog_attributes():
+        from app.services.catalog_associations import build_attribute_associations
+
+        category_id = request.args.get("category_id", type=int)
+        if not category_id:
+            return fail("category_id 必填", 42201, 422)
+        values = {
+            "series": request.args.get("series", ""),
+            "articleNo": request.args.get("article_no", ""),
+            "modelName": request.args.get("model", ""),
+            "color": request.args.get("color", ""),
+            "material": request.args.get("material", ""),
+            "specification": request.args.get("specification", ""),
+            "conditionGrade": request.args.get("condition", ""),
+        }
+        payload = build_attribute_associations(
+            category_id,
+            marketplace_id=(request.args.get("marketplace_id") or "").strip() or None,
+            values=values,
+        )
+        return ok(payload)
+
     @bp.get("/procurements")
     @permission_required("menu.procurement")
     def list_procurements():

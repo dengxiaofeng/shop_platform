@@ -4,6 +4,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
+import { useConfirm } from "@/components/layout/confirm-provider"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -89,6 +90,7 @@ function subtreeIds(node: PermNode): number[] {
 
 export function MenusPanel() {
   const permissions = usePermissions()
+  const confirm = useConfirm()
   const canManage = permissions.includes("menu.manage")
   const [tree, setTree] = useState<PermNode[]>([])
   const [loading, setLoading] = useState(true)
@@ -139,7 +141,13 @@ export function MenusPanel() {
   }
 
   async function remove(node: PermNode) {
-    if (!window.confirm(`确定删除「${node.name}」？角色上已授予的该权限会一并移除。`)) return
+    const confirmed = await confirm({
+      title: "删除菜单",
+      description: `确定删除「${node.name}」？角色上已授予的该权限会一并移除。`,
+      confirmText: "删除",
+      destructive: true,
+    })
+    if (!confirmed) return
     setBusyId(node.id)
     try {
       const result = await api<{ id: number }>(`/permissions/${node.id}`, { method: "DELETE" })

@@ -51,6 +51,7 @@ PATH_CANCEL_ORDER = "/api_tob/cancelOrder/v1.0"
 PATH_UPDATE_STOCK = "/api_tob/updateStock/v1.0"
 PATH_GET_ORDER_LIST = "/api_tob/getOrderList/v1.0"
 PATH_TOKEN_CHECK = "/api_tob/tokenCheck/v1.0"
+PATH_QUERY_PROPERTIES = "/api_tob/query_properties/v1.0"
 PATH_MERCHANT_ORDERS = "/api_tob/merchantOrderInfo/v1.0"
 BATCH_GOODS_SN_LIMIT = 20
 
@@ -239,6 +240,13 @@ class Fen95OpenClient:
         # 审核模式修改商品信息（仅已下架/审核中退回修改）：同为老 PHP 接口，token 放 URL 参数
         return self._request("POST", PATH_UPDATE_ORDER_GOODS, payload=payload, auth_in_query=True)
 
+    def query_properties(self, child_category_id: int) -> dict:
+        """按 95分 叶子类目查询属性定义（该接口走新签名方式，token 在 body）。"""
+        data = self._request(
+            "POST", PATH_QUERY_PROPERTIES, payload={"child_category_id": int(child_category_id)}
+        )
+        return data if isinstance(data, dict) else {}
+
     def goods_info(self, goods_sn: str) -> dict:
         data = self._request("POST", PATH_GOODS_INFO, payload={"goods_sn": goods_sn})
         return data if isinstance(data, dict) else {}
@@ -411,6 +419,14 @@ class Fen95Adapter(PlatformAdapter):
             return self._fail(exc, action="unpublish_product")
         return self._ok("95分已下架", remote_status="inactive", external_id=goods_sn, data=data)
 
+    def query_category_properties(self, account, child_category_id: int) -> dict:
+        """查询 95分 叶子类目属性定义（挂售表单填写 property_list 使用）。"""
+        try:
+            data = self.client_for(account).query_properties(int(child_category_id))
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(exc, action="query_properties")
+        return self._ok("属性列表已获取", data=data)
+
     def update_product(self, account, payload) -> dict:
         """审核模式修改商品信息：仅【已下架】或【审核中退回修改】状态可用，提交后进内审。"""
         goods_sn = self._goods_sn(payload)
@@ -432,6 +448,17 @@ class Fen95Adapter(PlatformAdapter):
             value = payload.get(key)
             if isinstance(value, list) and value:
                 body[key] = [str(url).strip() for url in value if str(url).strip()]
+        if payload.get("flaw_desc"):
+            body["flaw_desc"] = str(payload["flaw_desc"])[:64]
+        for key in ("support_bargain", "fit_id"):
+            if payload.get(key) not in (None, ""):
+                try:
+                    body[key] = int(payload[key])
+                except (TypeError, ValueError):
+                    return self._fail(RuntimeError(f"{key} 须为整数"), action="update_product")
+        property_list = payload.get("property_list")
+        if isinstance(property_list, list) and property_list:
+            body["property_list"] = [row for row in property_list if isinstance(row, dict)]
         try:
             data = self.client_for(account).update_order_goods(body)
         except Exception as exc:  # noqa: BLE001

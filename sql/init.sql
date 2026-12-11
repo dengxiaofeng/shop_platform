@@ -562,6 +562,59 @@ CREATE TABLE IF NOT EXISTS fen95_base_data (
   CONSTRAINT chk_fen95_base_data_type CHECK (data_type IN ('category', 'brand', 'quality'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS ebay_categories (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  marketplace_id VARCHAR(16) NOT NULL,
+  category_tree_id VARCHAR(32) NOT NULL,
+  category_id VARCHAR(32) NOT NULL,
+  parent_category_id VARCHAR(32) NULL,
+  name VARCHAR(255) NOT NULL,
+  path VARCHAR(768) NOT NULL DEFAULT '',
+  name_zh VARCHAR(255) NOT NULL DEFAULT '',
+  path_zh VARCHAR(768) NOT NULL DEFAULT '',
+  level INT NOT NULL DEFAULT 0,
+  is_leaf BOOL NOT NULL DEFAULT 0,
+  tree_version VARCHAR(32) NOT NULL DEFAULT '',
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_ebay_categories (marketplace_id, category_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS ebay_category_aspects (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  marketplace_id VARCHAR(16) NOT NULL,
+  category_id VARCHAR(32) NOT NULL,
+  aspect_name VARCHAR(128) NOT NULL,
+  aspect_name_zh VARCHAR(128) NOT NULL DEFAULT '',
+  aspect_required BOOL NOT NULL DEFAULT 0,
+  aspect_usage VARCHAR(32) NOT NULL DEFAULT '',
+  aspect_data_type VARCHAR(32) NOT NULL DEFAULT '',
+  aspect_mode VARCHAR(32) NOT NULL DEFAULT '',
+  aspect_values JSON NULL,
+  aspect_values_zh JSON NULL,
+  synced_at DATETIME(6) NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_ebay_category_aspects (marketplace_id, category_id, aspect_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS ebay_category_mappings (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  local_category_id BIGINT UNSIGNED NOT NULL,
+  marketplace_id VARCHAR(16) NOT NULL,
+  ebay_category_id VARCHAR(32) NOT NULL,
+  ebay_category_name VARCHAR(255) NOT NULL DEFAULT '',
+  ebay_category_path VARCHAR(768) NOT NULL DEFAULT '',
+  is_default BOOL NOT NULL DEFAULT 0,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_ebay_category_mappings (local_category_id, marketplace_id),
+  CONSTRAINT fk_ebay_category_mappings_local FOREIGN KEY (local_category_id) REFERENCES product_categories (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE IF NOT EXISTS platform_products (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   sku_id BIGINT UNSIGNED NOT NULL,

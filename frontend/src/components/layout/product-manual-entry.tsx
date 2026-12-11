@@ -8,7 +8,7 @@ import { toast } from "sonner"
 
 import { usePermissions } from "@/components/layout/permissions-context"
 import { BrandSearchSelect } from "@/components/layout/brand-search-select"
-import { CategorySearchSelect } from "@/components/layout/category-search-select"
+import { BAG_CATEGORY_ROOT_CODE, CategorySearchSelect } from "@/components/layout/category-search-select"
 import {
   CONDITION_OPTIONS,
   ENTRY_TEXTAREA_CLASS,
@@ -238,6 +238,7 @@ export function ProductManualEntry() {
               id="manual-category"
               value={draft.category_id}
               required
+              rootCode={BAG_CATEGORY_ROOT_CODE}
               onValueChange={(next) => updateField("category_id", next)}
             />
           </Field>

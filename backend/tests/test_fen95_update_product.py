@@ -55,9 +55,9 @@ def test_adapter_update_product_builds_payload():
     assert body["price"] == 2999
     assert body["general_imgs"] == ["https://cdn.example.com/1.jpg", "https://cdn.example.com/2.jpg"]
     assert body["flaw_imgs"] == ["https://cdn.example.com/f1.jpg"]
-    # updateOrderGoods 文档字段之外的不透传
-    assert "support_bargain" not in body
-    assert "fit_id" not in body
+    # updateOrderGoods 支持 support_bargain / fit_id，按整数透传
+    assert body["support_bargain"] == 1
+    assert body["fit_id"] == 9
 
 
 def test_adapter_update_product_requires_goods_sn():

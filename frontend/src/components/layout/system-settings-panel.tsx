@@ -21,6 +21,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { useConfirm } from "@/components/layout/confirm-provider"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -139,6 +140,7 @@ function hintOf(key: string, draft: DraftValue | undefined) {
 
 export function SettingsPanel() {
   const permissions = usePermissions()
+  const confirm = useConfirm()
   const canManage = permissions.includes("settings.manage")
   const [items, setItems] = useState<SettingItem[]>([])
   const [draft, setDraft] = useState<Record<string, DraftValue>>({})
@@ -241,9 +243,15 @@ export function SettingsPanel() {
     toast.success("已还原当前分组的修改")
   }
 
-  function refresh() {
-    if (dirtyItems.length && !window.confirm(`有 ${dirtyItems.length} 项未保存的修改，刷新将丢弃这些修改，确定继续？`)) {
-      return
+  async function refresh() {
+    if (dirtyItems.length) {
+      const confirmed = await confirm({
+        title: "刷新配置",
+        description: `有 ${dirtyItems.length} 项未保存的修改，刷新将丢弃这些修改，确定继续？`,
+        confirmText: "继续刷新",
+        destructive: true,
+      })
+      if (!confirmed) return
     }
     void load()
   }

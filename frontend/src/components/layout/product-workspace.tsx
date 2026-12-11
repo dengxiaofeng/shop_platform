@@ -8,6 +8,7 @@ import { useRouter } from "next/navigation"
 import { ChevronDown, Package, Search, X } from "lucide-react"
 import { toast } from "sonner"
 import { CatalogSubNav } from "@/components/layout/catalog-sub-nav"
+import { useConfirm } from "@/components/layout/confirm-provider"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
 import {
@@ -357,6 +358,7 @@ export function ProductThumbnail({
 
 export function ProductWorkspace({ pathname }: { pathname: string }) {
   const permissions = usePermissions()
+  const confirm = useConfirm()
   const router = useRouter()
   const searchParams = useSearchParams()
   const brandFilterId = searchParams.get("brand_id")
@@ -517,7 +519,13 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
   }
 
   async function handleArchiveProduct(item: ProductRow) {
-    if (!window.confirm(`确定删除商品「${item.title}」？删除后商品进入已归档；若来自采购管理，关联采购单会保留。`)) return
+    const confirmed = await confirm({
+      title: "删除商品",
+      description: `确定删除商品「${item.title}」？删除后商品进入已归档；若来自采购管理，关联采购单会保留。`,
+      confirmText: "删除",
+      destructive: true,
+    })
+    if (!confirmed) return
     setActingProductId(item.id)
     try {
       const result = await api<{ id: number; procurement_orders?: number }>(`/products/${item.id}`, { method: "DELETE" })

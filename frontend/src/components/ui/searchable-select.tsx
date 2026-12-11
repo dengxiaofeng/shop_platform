@@ -23,6 +23,10 @@ type SearchableSelectProps = {
   loadOptions: (query: string) => Promise<SearchableSelectOption[]>
   /** 已选 id 对应展示名（父级已知时传入，避免额外请求） */
   selectedLabel?: string
+  /** 展开/收起时回调（可用于下拉展开时按需加载数据） */
+  onOpenChange?: (open: boolean) => void
+  /** 允许自由输入：候选无精确匹配时，回车/失焦保留输入值 */
+  allowCustom?: boolean
 }
 
 export function SearchableSelect({
@@ -36,6 +40,8 @@ export function SearchableSelect({
   className,
   loadOptions,
   selectedLabel,
+  onOpenChange,
+  allowCustom,
 }: SearchableSelectProps) {
   const autoId = useId()
   const inputId = idProp ?? autoId
@@ -51,6 +57,14 @@ export function SearchableSelect({
   const [displayLabel, setDisplayLabel] = useState(selectedLabel ?? "")
 
   const selected = options.find((option) => option.value === value)
+
+  const onOpenChangeRef = useRef(onOpenChange)
+  useEffect(() => {
+    onOpenChangeRef.current = onOpenChange
+  }, [onOpenChange])
+  useEffect(() => {
+    onOpenChangeRef.current?.(open)
+  }, [open])
 
   useEffect(() => {
     if (selectedLabel) setDisplayLabel(selectedLabel)
@@ -122,6 +136,18 @@ export function SearchableSelect({
     setOpen(false)
   }
 
+  const customText = query.trim()
+  const showCustom =
+    Boolean(allowCustom) &&
+    open &&
+    customText !== "" &&
+    !options.some((option) => option.value.toLowerCase() === customText.toLowerCase())
+  const totalRows = options.length + (showCustom ? 1 : 0)
+
+  function chooseCustom(text: string) {
+    choose({ value: text, label: text })
+  }
+
   function clearSelection(event: React.MouseEvent) {
     event.stopPropagation()
     onValueChange("")
@@ -163,24 +189,39 @@ export function SearchableSelect({
             setQuery(event.target.value)
             if (!open) setOpen(true)
           }}
+          onBlur={(event) => {
+            // 失焦到组件外时，自由输入有内容则保留为自定义值
+            const next = event.relatedTarget as Node | null
+            if (rootRef.current?.contains(next)) return
+            if (allowCustom && customText) chooseCustom(customText)
+          }}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               setOpen(false)
               setQuery("")
               return
             }
-            if (!options.length) return
+            if (event.key === "Enter") {
+              if (options[activeIndex]) {
+                event.preventDefault()
+                choose(options[activeIndex])
+              } else if (showCustom && activeIndex >= options.length) {
+                event.preventDefault()
+                chooseCustom(customText)
+              } else if (allowCustom && customText) {
+                event.preventDefault()
+                chooseCustom(customText)
+              }
+              return
+            }
+            if (!totalRows) return
             if (event.key === "ArrowDown") {
               event.preventDefault()
-              setActiveIndex((current) => (current + 1) % options.length)
+              setActiveIndex((current) => (current + 1) % totalRows)
             }
             if (event.key === "ArrowUp") {
               event.preventDefault()
-              setActiveIndex((current) => (current - 1 + options.length) % options.length)
-            }
-            if (event.key === "Enter" && activeIndex >= 0 && options[activeIndex]) {
-              event.preventDefault()
-              choose(options[activeIndex])
+              setActiveIndex((current) => (current - 1 + totalRows) % totalRows)
             }
           }}
         />
@@ -219,7 +260,7 @@ export function SearchableSelect({
           {loading && !options.length ? (
             <li className="px-3 py-2 text-sm text-muted-foreground">加载中…</li>
           ) : null}
-          {!loading && !options.length ? (
+          {!loading && !options.length && !showCustom ? (
             <li className="px-3 py-2 text-sm text-muted-foreground">{emptyText}</li>
           ) : null}
           {options.map((option, index) => (
@@ -239,6 +280,21 @@ export function SearchableSelect({
               </button>
             </li>
           ))}
+          {showCustom ? (
+            <li role="option" aria-selected={false}>
+              <button
+                type="button"
+                className={cn(
+                  "flex w-full items-center gap-1 px-3 py-2 text-left text-sm hover:bg-muted",
+                  activeIndex === options.length && "bg-muted",
+                )}
+                onMouseEnter={() => setActiveIndex(options.length)}
+                onClick={() => chooseCustom(customText)}
+              >
+                使用自定义值「{customText}」
+              </button>
+            </li>
+          ) : null}
         </ul>
       ) : null}
     </div>

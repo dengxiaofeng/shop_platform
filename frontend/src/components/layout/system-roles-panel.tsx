@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { ChevronDown, ChevronRight, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
+import { useConfirm } from "@/components/layout/confirm-provider"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -70,6 +71,7 @@ function nodeKind(node: PermNode) {
 
 export function RolesPanel() {
   const permissions = usePermissions()
+  const confirm = useConfirm()
   const canManage = permissions.includes("role.manage")
   const [roles, setRoles] = useState<RoleRow[]>([])
   const [tree, setTree] = useState<PermNode[]>([])
@@ -175,7 +177,13 @@ export function RolesPanel() {
 
   async function removeRole() {
     if (!selected) return
-    if (!window.confirm(`确定删除角色「${selected.name}」？该角色的权限配置会一并删除。`)) return
+    const confirmed = await confirm({
+      title: "删除角色",
+      description: `确定删除角色「${selected.name}」？该角色的权限配置会一并删除。`,
+      confirmText: "删除",
+      destructive: true,
+    })
+    if (!confirmed) return
     try {
       const result = await api<{ id: number }>(`/roles/${selected.id}`, { method: "DELETE" })
       if (result.code !== 0) {

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react"
 import { KeyRound, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
+import { useConfirm } from "@/components/layout/confirm-provider"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
@@ -43,6 +44,7 @@ function formatTime(value: string | null) {
 
 export function UsersPanel() {
   const permissions = usePermissions()
+  const confirm = useConfirm()
   const canManage = permissions.includes("user.manage")
   const [query, setQuery] = useState("")
   const [status, setStatus] = useState("all")
@@ -87,7 +89,15 @@ export function UsersPanel() {
 
   async function toggleStatus(user: UserRow) {
     const next = user.status === "active" ? "disabled" : "active"
-    if (next === "disabled" && !window.confirm(`确定停用账号「${user.display_name}」？停用后无法登录。`)) return
+    if (next === "disabled") {
+      const confirmed = await confirm({
+        title: "停用账号",
+        description: `确定停用账号「${user.display_name}」？停用后无法登录。`,
+        confirmText: "停用",
+        destructive: true,
+      })
+      if (!confirmed) return
+    }
     setBusyId(user.id)
     try {
       const result = await api<UserRow>(`/users/${user.id}/status`, {
@@ -108,7 +118,13 @@ export function UsersPanel() {
   }
 
   async function remove(user: UserRow) {
-    if (!window.confirm(`确定删除账号「${user.display_name}」（${user.username}）？删除后该账号无法登录。`)) return
+    const confirmed = await confirm({
+      title: "删除账号",
+      description: `确定删除账号「${user.display_name}」（${user.username}）？删除后该账号无法登录。`,
+      confirmText: "删除",
+      destructive: true,
+    })
+    if (!confirmed) return
     setBusyId(user.id)
     try {
       const result = await api<{ id: number }>(`/users/${user.id}`, { method: "DELETE" })

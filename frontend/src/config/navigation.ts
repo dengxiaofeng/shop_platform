@@ -186,6 +186,12 @@ export const navigation: NavGroup[] = [
         description: "eBay 店铺。需要开发者账号、卖家授权和市场政策。",
       },
       {
+        title: "eBay 类目",
+        href: "/platforms/ebay/categories",
+        permission: "menu.platforms.ebay",
+        description: "同步 eBay 官方类目树，维护本地类目映射与类目必填属性。",
+      },
+      {
         title: "红布林",
         href: "/platforms/hongbulin",
         permission: "menu.platforms.hongbulin",

@@ -2,18 +2,20 @@
 
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, Languages, Search, Store } from "lucide-react"
 import { toast } from "sonner"
 import { api } from "@/lib/api"
 import { stripHtmlText, type ListingTemplatePayload } from "@/lib/listing-template"
 import { parsePublishProductIds } from "@/lib/publishing-nav"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
+import { useConfirm } from "@/components/layout/confirm-provider"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
 import { FilterSelect } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select"
 import { cn } from "@/lib/utils"
 
 type Account = { id: number; name: string; status: string; health: string; currency: string; market: string | null }
@@ -26,6 +28,7 @@ type Product = {
   product_no: string
   brand: string | null
   category?: string | null
+  category_id?: number | null
   series?: string | null
   color?: string | null
   material?: string | null
@@ -94,6 +97,72 @@ type ListingDraft = {
   descriptionZh: string
   brandEn: string
   listingImageUrls: string[]
+  fen95Properties: Record<string, string>
+  ebayCategoryId: string
+  ebayCategoryLabel: string
+  ebayAspects: Record<string, string>
+}
+
+type Fen95PropertyRow = {
+  id: number
+  name: string
+  property_type: number
+  value_options: string
+  is_required: number
+}
+
+type Fen95PropertyMeta = {
+  loading: boolean
+  error: string
+  childCategoryId: number | null
+  list: Fen95PropertyRow[]
+}
+
+type EbayAspectRow = {
+  name: string
+  name_zh?: string | null
+  required: boolean
+  usage: string
+  data_type: string
+  mode: string
+  values: string[]
+  values_zh?: Record<string, string> | null
+  synced_at: string | null
+}
+
+type EbayAspectMeta = {
+  loading: boolean
+  error: string
+  list: EbayAspectRow[]
+}
+
+function aspectRowNeedsTranslation(row: EbayAspectRow) {
+  return (
+    !row.name_zh ||
+    (Array.isArray(row.values) && row.values.some((value) => !(row.values_zh && row.values_zh[value])))
+  )
+}
+
+function aspectsNeedTranslation(rows: EbayAspectRow[]) {
+  return rows.some(aspectRowNeedsTranslation)
+}
+
+type EbayCategoryOptionRow = {
+  category_id: string
+  name: string
+  name_zh?: string | null
+  path: string
+  path_zh?: string | null
+  is_leaf: boolean
+}
+
+/** 本地类目 → 默认 eBay 类目映射（挂售表单自动预填） */
+type EbayCategoryMappingRow = {
+  ebay_category_id: string
+  ebay_category_name: string
+  ebay_category_name_zh?: string
+  ebay_category_path?: string
+  ebay_category_path_zh?: string
 }
 
 const CJK_PATTERN = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/
@@ -128,8 +197,8 @@ function formatListingTime(value: string | null | undefined) {
 
 const PLATFORM_HINT: Record<string, string> = {
   wechat_mp: "中文标题与 CNY 售价，同步至小程序店铺。",
-  fen95: "自动带出商品 95分类目/品牌/成色（成色按类目业务线映射），价格自动调整为 9 结尾；需至少 2 张 https 图，可在商品属性 fen95_publish 覆盖。",
-  ebay: "英文标题与描述、USD 售价；店铺须配置类目与 Business Policy ID，图片需公网 https 链接。",
+  fen95: "自动带出商品 95分类目/品牌/成色（成色按类目业务线映射），价格自动调整为 9 结尾；需至少 2 张 https 图；挂售表单按类目自动加载商品属性（property_list，必填项需填写），可在商品属性 fen95_publish 覆盖其它字段。",
+  ebay: "英文标题与描述、USD 售价；类目可在下方搜索选择（建议先到平台管理 → eBay 类目同步类目树并维护映射），必填属性会随类目自动加载。",
   hongbulin: "中文标题与 CNY 售价，挂售稿保存后待平台同步。",
 }
 
@@ -148,6 +217,10 @@ function emptyListingDraft(product: Product, partial?: Partial<ListingDraft>): L
     descriptionZh: "",
     brandEn: product.brand?.trim() || "",
     listingImageUrls: [],
+    fen95Properties: {},
+    ebayCategoryId: "",
+    ebayCategoryLabel: "",
+    ebayAspects: {},
     ...partial,
   }
 }
@@ -234,6 +307,127 @@ function ProductAttributeChips({ product, className }: { product: Product; class
 
 const PRODUCT_PAGE_SIZE = 20
 
+function EbayCategorySearchSelect({
+  value,
+  selectedLabel,
+  disabled,
+  onSelect,
+}: {
+  value: string
+  selectedLabel?: string
+  disabled?: boolean
+  onSelect: (value: string, label: string) => void
+}) {
+  const optionsRef = useRef<SearchableSelectOption[]>([])
+  const loadOptions = useCallback(async (query: string): Promise<SearchableSelectOption[]> => {
+    // scope=bags：挂售只允许选箱包业务类目（女包/钱包/包配饰/男包/行李箱）
+    const params = new URLSearchParams({ limit: "20", zh: "1", scope: "bags" })
+    if (query.trim()) params.set("q", query.trim())
+    try {
+      const response = await api<{ items: EbayCategoryOptionRow[] }>(`/platforms/ebay/categories/search?${params}`)
+      if (response.code !== 0 || !response.data) return []
+      const items = (Array.isArray(response.data.items) ? response.data.items : [])
+        .filter((row) => row.is_leaf)
+        .map((row) => {
+          const zh = (row.name_zh || "").trim()
+          const zhPath = (row.path_zh || "").trim()
+          return {
+            value: row.category_id,
+            label: zh ? `${zh}｜${row.name}（${row.category_id}）` : `${row.name}（${row.category_id}）`,
+            hint: [zhPath, row.path].filter(Boolean).join(" ｜ ") || undefined,
+          }
+        })
+      optionsRef.current = items
+      return items
+    } catch {
+      return []
+    }
+  }, [])
+  return (
+    <SearchableSelect
+      value={value}
+      selectedLabel={selectedLabel || undefined}
+      disabled={disabled}
+      placeholder="搜索箱包类目（可留空）"
+      searchPlaceholder="输入类目名称，如 Handbags、Wallet、Luggage"
+      emptyText="无匹配箱包类目；请先在「eBay 类目」页同步类目树"
+      loadOptions={loadOptions}
+      onValueChange={(next) => {
+        const label = optionsRef.current.find((option) => option.value === next)?.label || ""
+        onSelect(next, label)
+      }}
+    />
+  )
+}
+
+function EbayAspectField({
+  idBase,
+  row,
+  value,
+  onChange,
+  onOpen,
+}: {
+  idBase: string
+  row: EbayAspectRow
+  value: string
+  onChange: (value: string) => void
+  /** 下拉展开时回调，用于按需补译该属性的中文 */
+  onOpen?: () => void
+}) {
+  const options = useMemo(() => (Array.isArray(row.values) ? row.values : []), [row.values])
+  const valuesZh = useMemo(
+    () => (row.values_zh && typeof row.values_zh === "object" ? row.values_zh : {}),
+    [row.values_zh],
+  )
+  const nameZh = (row.name_zh || "").trim()
+  const loadOptions = useCallback(
+    async (query: string): Promise<SearchableSelectOption[]> => {
+      const text = query.trim().toLowerCase()
+      return options
+        .filter((option) => {
+          if (!text) return true
+          return option.toLowerCase().includes(text) || (valuesZh[option] || "").toLowerCase().includes(text)
+        })
+        .slice(0, 200)
+        .map((option) => {
+          const optionZh = (valuesZh[option] || "").trim()
+          return { value: option, label: optionZh ? `${optionZh}（${option}）` : option }
+        })
+    },
+    [options, valuesZh],
+  )
+  const valueZh = (valuesZh[value] || "").trim()
+  const selectedLabel = value ? (valueZh ? `${valueZh}（${value}）` : value) : undefined
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={idBase}>
+        {nameZh ? `${nameZh}（${row.name}）` : row.name}
+        {row.required ? <span className="ml-0.5 text-destructive">*</span> : null}
+        <span className="ml-1 text-[10px] font-normal text-muted-foreground">
+          {row.usage === "REQUIRED" ? "必填" : row.usage === "RECOMMENDED" ? "建议" : "可选"}
+        </span>
+      </Label>
+      {options.length ? (
+        <SearchableSelect
+          id={idBase}
+          value={value}
+          selectedLabel={selectedLabel}
+          placeholder="不填写"
+          searchPlaceholder="输入中文或英文搜索"
+          emptyText="无匹配选项"
+          loadOptions={loadOptions}
+          onValueChange={onChange}
+          onOpenChange={(next) => {
+            if (next) onOpen?.()
+          }}
+        />
+      ) : (
+        <Input id={idBase} value={value} onChange={(event) => onChange(event.target.value)} placeholder="填写属性值" />
+      )}
+    </div>
+  )
+}
+
 function Step({ number, title, hint, children }: { number: number; title: string; hint: string; children: React.ReactNode }) {
   return (
     <section className="rounded-xl border bg-card shadow-xs">
@@ -270,6 +464,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const router = useRouter()
   const searchParams = useSearchParams()
   const permissions = usePermissions()
+  const confirm = useConfirm()
   const canUnpublish = permissions.includes("publishing.unpublish")
   const presetProductId = Number(searchParams.get("product_id") || "") || null
   const presetProductIds = useMemo(
@@ -290,6 +485,8 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [selectedProductMap, setSelectedProductMap] = useState<Record<number, Product>>({})
   const [selectedAccounts, setSelectedAccounts] = useState<number[]>([])
   const [drafts, setDrafts] = useState<Record<string, ListingDraft>>({})
+  const [fen95PropertyMap, setFen95PropertyMap] = useState<Record<number, Fen95PropertyMeta>>({})
+  const [ebayAspectMap, setEbayAspectMap] = useState<Record<string, EbayAspectMeta>>({})
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState("")
@@ -511,6 +708,174 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     [selectedProductIds, selectedProductMap],
   )
 
+  const fen95AccountId = useMemo(() => {
+    if (!selectedPlatformCodes.includes("fen95")) return null
+    return selectedAccounts.find((id) => accountMap.get(id)?.platform.code === "fen95") ?? null
+  }, [selectedPlatformCodes, selectedAccounts, accountMap])
+
+  const fen95RequestedRef = useRef<Set<number>>(new Set())
+  /** 已尝试拉取默认 eBay 类目映射的 商品:账号 组合（每个只请求一次，不覆盖用户选择） */
+  const categoryPrefillRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    if (isRecords || fen95AccountId === null) return
+    const pending = chosen.filter((product) => product.sku_id && !fen95RequestedRef.current.has(product.id))
+    if (!pending.length) return
+    for (const product of pending) fen95RequestedRef.current.add(product.id)
+    let cancelled = false
+    setFen95PropertyMap((current) => {
+      const next = { ...current }
+      for (const product of pending) {
+        next[product.id] = { loading: true, error: "", childCategoryId: null, list: [] }
+      }
+      return next
+    })
+    Promise.all(
+      pending.map(async (product): Promise<[number, Fen95PropertyMeta]> => {
+        try {
+          const result = await api<{ list: Fen95PropertyRow[]; child_category_id: number | null }>(
+            `/platforms/fen95/properties?account_id=${fen95AccountId}&sku_id=${product.sku_id}`,
+          )
+          if (result.code !== 0 || !result.data) {
+            fen95RequestedRef.current.delete(product.id)
+            return [
+              product.id,
+              { loading: false, error: result.message || "属性加载失败", childCategoryId: null, list: [] },
+            ]
+          }
+          return [
+            product.id,
+            {
+              loading: false,
+              error: "",
+              childCategoryId: result.data.child_category_id ?? null,
+              list: Array.isArray(result.data.list) ? result.data.list : [],
+            },
+          ]
+        } catch {
+          fen95RequestedRef.current.delete(product.id)
+          return [product.id, { loading: false, error: "属性加载失败", childCategoryId: null, list: [] }]
+        }
+      }),
+    ).then((pairs) => {
+      if (cancelled) return
+      setFen95PropertyMap((current) => {
+        const next = { ...current }
+        for (const [productId, meta] of pairs) next[productId] = meta
+        return next
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [isRecords, fen95AccountId, chosen])
+
+  const ebayAspectRequestedRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    if (isRecords) return
+    const pending: Array<[string, number, string]> = []
+    for (const product of chosen) {
+      for (const accountId of selectedAccounts) {
+        const target = accountMap.get(accountId)
+        if (!target || !isEbayPlatform(target.platform.code)) continue
+        const draft = drafts[draftKey(product.id, accountId)]
+        const categoryId = draft?.ebayCategoryId?.trim()
+        if (!categoryId) continue
+        const key = `${accountId}:${categoryId}`
+        if (ebayAspectRequestedRef.current.has(key)) continue
+        ebayAspectRequestedRef.current.add(key)
+        pending.push([key, accountId, categoryId])
+      }
+    }
+    if (!pending.length) return
+    void Promise.resolve()
+      .then(() => {
+        setEbayAspectMap((current) => {
+          const next = { ...current }
+          for (const [key] of pending) next[key] = { loading: true, error: "", list: [] }
+          return next
+        })
+        return Promise.all(
+          pending.map(async ([key, accountId, categoryId]): Promise<[string, EbayAspectMeta]> => {
+            const aspectUrl = `/platforms/ebay/categories/aspects?account_id=${accountId}&category_id=${encodeURIComponent(categoryId)}`
+            try {
+              const response = await api<{ items: EbayAspectRow[] }>(aspectUrl)
+              if (response.code !== 0 || !response.data) {
+                ebayAspectRequestedRef.current.delete(key)
+                return [key, { loading: false, error: response.message || "属性加载失败", list: [] }]
+              }
+              const list = Array.isArray(response.data.items) ? response.data.items : []
+              if (aspectsNeedTranslation(list)) {
+                // 中文翻译耗时较长，不阻塞首次渲染；后台分批续译后原地替换
+                void (async () => {
+                  for (let round = 0; round < 4; round += 1) {
+                    try {
+                      const translated = await api<{ items: EbayAspectRow[] }>(`${aspectUrl}&zh=1`)
+                      if (translated.code !== 0 || !translated.data) return
+                      const rows = Array.isArray(translated.data.items) ? translated.data.items : []
+                      if (!rows.length) return
+                      setEbayAspectMap((current) => ({
+                        ...current,
+                        [key]: { loading: false, error: "", list: rows },
+                      }))
+                      if (!aspectsNeedTranslation(rows)) return
+                    } catch {
+                      return
+                    }
+                  }
+                })()
+              }
+              return [key, { loading: false, error: "", list }]
+            } catch {
+              ebayAspectRequestedRef.current.delete(key)
+              return [key, { loading: false, error: "属性加载失败", list: [] }]
+            }
+          }),
+        )
+      })
+      .then((pairs) => {
+        // 依赖 drafts 的 effect 会因输入而重跑；结果始终写回，避免丢失后卡在加载中
+        setEbayAspectMap((current) => {
+          const next = { ...current }
+          for (const [key, meta] of pairs) next[key] = meta
+          return next
+        })
+      })
+  }, [isRecords, accountMap, chosen, drafts, selectedAccounts])
+
+  const ebayAspectTranslateRef = useRef<Set<string>>(new Set())
+
+  // 展开某个属性下拉时只补译该属性的缺失中文，避免大类目全量翻译等待过久；剩余值自动续译
+  const translateAspectOnDemand = useCallback((accountId: number, categoryId: string, aspectName: string) => {
+    const key = `${accountId}:${categoryId}`
+    const requestKey = `${key}:${aspectName}`
+    if (ebayAspectTranslateRef.current.has(requestKey)) return
+    ebayAspectTranslateRef.current.add(requestKey)
+    void (async () => {
+      try {
+        for (let round = 0; round < 3; round += 1) {
+          const url = `/platforms/ebay/categories/aspects?account_id=${accountId}&category_id=${encodeURIComponent(categoryId)}&zh=1&aspect=${encodeURIComponent(aspectName)}`
+          const response = await api<{ items: EbayAspectRow[] }>(url)
+          if (response.code !== 0 || !response.data) return
+          const rows = Array.isArray(response.data.items) ? response.data.items : []
+          if (!rows.length) return
+          setEbayAspectMap((current) => {
+            const meta = current[key]
+            if (!meta || meta.loading) return current
+            return { ...current, [key]: { ...meta, list: rows } }
+          })
+          const target = rows.find((row) => row.name === aspectName)
+          if (!target || !aspectRowNeedsTranslation(target)) return
+        }
+      } catch {
+        // 翻译失败时保留英文展示，不干扰表单填写；下次展开会重试
+      } finally {
+        ebayAspectTranslateRef.current.delete(requestKey)
+      }
+    })()
+  }, [])
+
   useEffect(() => {
     if (!chosen.length || !selectedAccounts.length) return
     setDrafts((current) => {
@@ -530,6 +895,10 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               descriptionZh: "",
               brandEn: product.brand?.trim() || "",
               listingImageUrls: [],
+              fen95Properties: {},
+              ebayCategoryId: "",
+              ebayCategoryLabel: "",
+              ebayAspects: {},
             }
             changed = true
             continue
@@ -542,6 +911,39 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       }
       return changed ? next : current
     })
+  }, [accountMap, chosen, selectedAccounts])
+
+  // 选中商品后，按商品本地类目的映射自动预填 eBay 类目（不覆盖用户已选/已清空的值）
+  useEffect(() => {
+    if (!chosen.length || !selectedAccounts.length) return
+    for (const product of chosen) {
+      const categoryId = product.category_id
+      if (!categoryId) continue
+      for (const accountId of selectedAccounts) {
+        const target = accountMap.get(accountId)
+        if (!target || !isEbayPlatform(target.platform.code)) continue
+        const key = draftKey(product.id, accountId)
+        if (categoryPrefillRef.current.has(key)) continue
+        categoryPrefillRef.current.add(key)
+        void api<{ mapping: EbayCategoryMappingRow | null }>(
+          `/platforms/ebay/category-mapping?category_id=${categoryId}`,
+        )
+          .then((result) => {
+            const mapping = result.data?.mapping
+            if (result.code !== 0 || !mapping?.ebay_category_id) return
+            const zh = (mapping.ebay_category_name_zh || "").trim()
+            const label = zh
+              ? `${zh}｜${mapping.ebay_category_name}（${mapping.ebay_category_id}）`
+              : `${mapping.ebay_category_name}（${mapping.ebay_category_id}）`
+            setDrafts((current) => {
+              const row = current[key]
+              if (!row || row.ebayCategoryId) return current
+              return { ...current, [key]: { ...row, ebayCategoryId: mapping.ebay_category_id, ebayCategoryLabel: label } }
+            })
+          })
+          .catch(() => {})
+      }
+    }
   }, [accountMap, chosen, selectedAccounts])
 
   const listingIssues = useMemo(() => {
@@ -574,18 +976,35 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           const brand = draft.brandEn?.trim() || ""
           if (!brand) issues.push(`${label}：请填写 Brand（eBay 类目必填）`)
           else if (hasCjk(brand)) issues.push(`${label}：Brand 不能含中文`)
+          const categoryId = draft.ebayCategoryId?.trim() || ""
+          if (categoryId) {
+            const aspectMeta = ebayAspectMap[`${accountId}:${categoryId}`]
+            if (aspectMeta?.error) issues.push(`${label}：eBay 类目属性加载失败（${aspectMeta.error}）`)
+            for (const row of (aspectMeta?.list ?? []).filter((item) => item.required)) {
+              if (row.name === "Brand") continue
+              if (!draft.ebayAspects?.[row.name]?.trim()) {
+                issues.push(`${label}：请填写 eBay 必填属性「${row.name}」`)
+              }
+            }
+          }
         } else {
           if (!draft.titleZh?.trim()) issues.push(`${label}：请填写中文挂售标 题`)
-          // 95分 挂售不使用商品详情（图文 HTML），无需校验
+          // 95分 挂售不使用商品详情（图文 HTML），改为校验类目必填属性
           if (target.platform.code !== "fen95") {
             const zhDesc = stripHtmlText(draft.descriptionZh?.trim() || "")
             if (zhDesc.length < 10) issues.push(`${label}：中文详情至少 10 个字 符（可套用图文模版）`)
+          } else {
+            for (const row of (fen95PropertyMap[product.id]?.list ?? []).filter((item) => item.is_required === 1)) {
+              if (!draft.fen95Properties?.[String(row.id)]?.trim()) {
+                issues.push(`${label}：请填写必填属性「${row.name}」`)
+              }
+            }
           }
         }
       }
     }
     return [...new Set(issues)]
-  }, [accountMap, chosen, drafts, selectedAccounts])
+  }, [accountMap, chosen, drafts, fen95PropertyMap, ebayAspectMap, selectedAccounts])
 
   const blockers = [
     selectedPlatformCodes.length === 0 ? "选择一个挂售平台" : null,
@@ -670,6 +1089,10 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           descriptionZh: "",
           brandEn: "",
           listingImageUrls: [],
+          fen95Properties: {},
+          ebayCategoryId: "",
+          ebayCategoryLabel: "",
+          ebayAspects: {},
         }),
         ...patch,
       },
@@ -696,6 +1119,11 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   function clearSelectedProducts() {
     setSelectedProductMap({})
     setDrafts({})
+    setFen95PropertyMap({})
+    fen95RequestedRef.current.clear()
+    setEbayAspectMap({})
+    ebayAspectRequestedRef.current.clear()
+    categoryPrefillRef.current.clear()
   }
 
   function applyBulkListPrices() {
@@ -745,6 +1173,11 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           price: draft.price,
         }
         if (isEbayPlatform(target.platform.code)) {
+          const aspectValues: Record<string, string[]> = {}
+          for (const [name, value] of Object.entries(draft.ebayAspects || {})) {
+            const text = value?.trim()
+            if (name && text) aspectValues[name] = [text]
+          }
           return {
             ...base,
             ebay: {
@@ -752,18 +1185,37 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               description_en: draft.descriptionEn.trim(),
               description_html: draft.descriptionEn.trim(),
               brand: draft.brandEn.trim(),
+              category_id: draft.ebayCategoryId.trim() || undefined,
+              aspects: Object.keys(aspectValues).length ? aspectValues : undefined,
               image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
               currency: target.account.currency || "USD",
             },
           }
         }
+        if (target.platform.code === "fen95") {
+          const propertyRows = fen95PropertyMap[product.id]?.list ?? []
+          const propertyValues = draft.fen95Properties || {}
+          return {
+            ...base,
+            title: draft.titleZh.trim(),
+            // 95分 挂售不使用商品详情（图文 HTML），改为提交类目属性（property_list）
+            fen95: {
+              property_list: propertyRows
+                .map((row) => ({
+                  id: row.id,
+                  name: row.name,
+                  property_type: row.property_type,
+                  value: (propertyValues[String(row.id)] || "").trim(),
+                }))
+                .filter((row) => row.value),
+            },
+            image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
+          }
+        }
         return {
           ...base,
           title: draft.titleZh.trim(),
-          // 95分 挂售不使用商品详情（图文 HTML）
-          ...(target.platform.code === "fen95"
-            ? {}
-            : { description_html: draft.descriptionZh.trim() || undefined }),
+          description_html: draft.descriptionZh.trim() || undefined,
           image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
         }
       }),
@@ -790,7 +1242,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   }
 
   async function unpublishListing(item: Listing) {
-    if (!window.confirm(`确认下架「${item.product_title}」在 ${item.platform} 的挂售？`)) return
+    const confirmed = await confirm({
+      title: "下架挂售",
+      description: `确认下架「${item.product_title}」在 ${item.platform} 的挂售？`,
+      confirmText: "确认下架",
+    })
+    if (!confirmed) return
     setListActingId(item.id)
     try {
       const result = await api<{ listing_id: number; remote_status: string }>("/platform-products/unpublish", {
@@ -827,7 +1284,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   }
 
   async function republishListing(item: Listing) {
-    if (!window.confirm(`确认重新上架「${item.product_title}」到 ${item.platform}？`)) return
+    const confirmed = await confirm({
+      title: "重新上架",
+      description: `确认重新上架「${item.product_title}」到 ${item.platform}？`,
+      confirmText: "重新上架",
+    })
+    if (!confirmed) return
     setListActingId(item.id)
     try {
       const result = await api<{ listing_id: number; remote_status: string }>("/platform-products/republish", {
@@ -865,7 +1327,13 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   }
 
   async function deleteListing(item: Listing) {
-    if (!window.confirm(`确定删除「${item.product_title}」在 ${item.platform} 的挂售任务？删除后不可恢复。`)) return
+    const confirmed = await confirm({
+      title: "删除挂售任务",
+      description: `确定删除「${item.product_title}」在 ${item.platform} 的挂售任务？删除后不可恢复。`,
+      confirmText: "删除",
+      destructive: true,
+    })
+    if (!confirmed) return
     setListActingId(item.id)
     try {
       const result = await api<{ listing_id: number }>(`/platform-products/${item.id}`, { method: "DELETE" })
@@ -1338,6 +1806,10 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                             const key = draftKey(product.id, accountId)
                             const draft = drafts[key] || emptyListingDraft(product)
                             const ebay = isEbayPlatform(target.platform.code)
+                            const fen95Meta = fen95PropertyMap[product.id]
+                            const ebayAspectMeta = draft.ebayCategoryId
+                              ? ebayAspectMap[`${accountId}:${draft.ebayCategoryId}`]
+                              : undefined
                             return (
                               <div key={accountId} className={cn("p-4", ebay && "bg-sky-50/40 dark:bg-sky-950/15")}>
                                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1369,6 +1841,60 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                         className="font-mono text-sm"
                                       />
                                     </div>
+                                    <div className="space-y-1.5">
+                                      <Label>eBay 类目（叶子）</Label>
+                                      <EbayCategorySearchSelect
+                                        value={draft.ebayCategoryId}
+                                        selectedLabel={draft.ebayCategoryLabel}
+                                        onSelect={(next, label) =>
+                                          updateDraft(product.id, accountId, { ebayCategoryId: next, ebayCategoryLabel: label })
+                                        }
+                                      />
+                                      <p className="text-xs text-muted-foreground">
+                                        {draft.ebayCategoryId
+                                          ? `已选叶子类目 ID ${draft.ebayCategoryId}，必填属性在下方填写。`
+                                          : "留空时使用本地类目映射或店铺 config 的默认类目；可到「平台管理 → eBay 类目」同步类目树与维护映射。"}
+                                      </p>
+                                    </div>
+                                    {draft.ebayCategoryId ? (
+                                      <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <Label>eBay 商品属性（aspects）</Label>
+                                          <span className="text-xs text-muted-foreground">
+                                            {ebayAspectMeta?.loading ? "加载中…" : `${ebayAspectMeta?.list.length ?? 0} 项`}
+                                          </span>
+                                        </div>
+                                        {ebayAspectMeta?.error ? (
+                                          <p className="text-xs text-amber-700 dark:text-amber-300">{ebayAspectMeta.error}</p>
+                                        ) : ebayAspectMeta?.loading ? (
+                                          <p className="text-xs text-muted-foreground">属性加载中…</p>
+                                        ) : !ebayAspectMeta || !ebayAspectMeta.list.length ? (
+                                          <p className="text-xs text-muted-foreground">
+                                            该类目暂无属性定义（Brand 使用上方 Brand 字段，提交时后端会自动补齐必填项）。
+                                          </p>
+                                        ) : (
+                                          <div className="grid gap-3 sm:grid-cols-2">
+                                            {ebayAspectMeta.list.map((row, index) => (
+                                              <EbayAspectField
+                                                key={row.name}
+                                                idBase={`${key}-aspect-${index}`}
+                                                row={row}
+                                                value={draft.ebayAspects?.[row.name] ?? ""}
+                                                onOpen={() => {
+                                                  if (!aspectRowNeedsTranslation(row)) return
+                                                  translateAspectOnDemand(accountId, draft.ebayCategoryId, row.name)
+                                                }}
+                                                onChange={(value) =>
+                                                  updateDraft(product.id, accountId, {
+                                                    ebayAspects: { ...draft.ebayAspects, [row.name]: value },
+                                                  })
+                                                }
+                                              />
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : null}
                                     <div className="space-y-1.5">
                                       <div className="flex flex-wrap items-center justify-between gap-2">
                                         <Label htmlFor={`${key}-desc-en`}>Item description（图文 HTML）</Label>
@@ -1436,7 +1962,58 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                         placeholder={product.title}
                                       />
                                     </div>
-                                    {target.platform.code === "fen95" ? null : (
+                                    {target.platform.code === "fen95" ? (
+                                    <div className="space-y-3 rounded-lg border bg-muted/20 p-3 sm:col-span-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <Label>95分商品属性</Label>
+                                        <span className="text-xs text-muted-foreground">
+                                          {fen95Meta?.childCategoryId ? `类目 ${fen95Meta.childCategoryId} · ` : ""}
+                                          {fen95Meta?.loading ? "加载中…" : `${fen95Meta?.list.length ?? 0} 项`}
+                                        </span>
+                                      </div>
+                                      {fen95Meta?.error ? (
+                                        <p className="text-xs text-amber-700 dark:text-amber-300">{fen95Meta.error}</p>
+                                      ) : fen95Meta?.loading ? (
+                                        <p className="text-xs text-muted-foreground">属性加载中…</p>
+                                      ) : !fen95Meta || !fen95Meta.list.length ? (
+                                        <p className="text-xs text-muted-foreground">该类目暂无属性（可直接提交）</p>
+                                      ) : (
+                                        <div className="grid gap-3 sm:grid-cols-2">
+                                          {fen95Meta.list.map((row) => (
+                                            <div key={row.id} className="space-y-1.5">
+                                              <Label htmlFor={`${key}-prop-${row.id}`}>
+                                                {row.name}
+                                                {row.is_required === 1 ? (
+                                                  <span className="ml-0.5 text-destructive">*</span>
+                                                ) : null}
+                                                <span className="ml-1 text-[10px] font-normal text-muted-foreground">
+                                                  {row.property_type === 0 ? "销售属性" : "基础属性"}
+                                                </span>
+                                              </Label>
+                                              <Input
+                                                id={`${key}-prop-${row.id}`}
+                                                value={draft.fen95Properties?.[String(row.id)] ?? ""}
+                                                placeholder={row.value_options ? "可多选，用英文逗号分隔" : "多个值用英文逗号分隔"}
+                                                onChange={(event) =>
+                                                  updateDraft(product.id, accountId, {
+                                                    fen95Properties: {
+                                                      ...draft.fen95Properties,
+                                                      [String(row.id)]: event.target.value,
+                                                    },
+                                                  })
+                                                }
+                                              />
+                                              {row.value_options ? (
+                                                <p className="text-[11px] leading-snug text-muted-foreground">
+                                                  可选值：{row.value_options.replace(/,/g, " / ")}
+                                                </p>
+                                              ) : null}
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                    ) : (
                                     <div className="space-y-1.5 sm:col-span-2">
                                       <div className="flex flex-wrap items-center justify-between gap-2">
                                         <Label htmlFor={`${key}-desc-zh`}>商品详情（图文 HTML）</Label>
@@ -1543,8 +2120,8 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                   )}
                 </div>
                 <div className="mt-5 border-t pt-5 text-xs leading-relaxed text-muted-foreground">
-                  <p>小程序 / 95分：走接口挂售；95分 自动使用商品类目、品牌与成色（按类目业务线映射），可在商品属性 fen95_publish 覆盖尺码/配件/货号/留言/还价/瑕疵图/属性列表。</p>
-                  <p className="mt-2">eBay：仅接受英文标题与描述，提交后状态为「待同步」直至正式 API 对接完成。</p>
+                  <p>小程序 / 95分：走接口挂售；95分 自动使用商品类目、品牌与成色（按类目业务线映射），挂售表单按类目自动加载属性（必填项需填写），可在商品属性 fen95_publish 覆盖尺码/配件/货号/留言/还价/瑕疵等。</p>
+                  <p className="mt-2">eBay：仅接受英文标题与描述；类目可在表单搜索选择（留空时按本地类目映射或店铺默认类目）；必填属性会随类目自动加载并在提交前校验。</p>
                   <p className="mt-2">红布林：保存中文挂售稿，待人工或后续接口同步。</p>
                 </div>
                 <Button type="button" className="mt-4 w-full" disabled={!canSubmit || submitting} onClick={() => void submitPublishing()}>

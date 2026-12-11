@@ -212,6 +212,30 @@ class EbayAdapter(PlatformAdapter):
         default_name = str(aspect.get("localizedAspectName") or "").strip()
         return _ASPECT_DEFAULTS.get(default_name)
 
+    def _cached_aspects_from_db(self, marketplace_id: str, category_id: str) -> list[dict[str, Any]]:
+        """读取本地类目属性缓存并转换成 Taxonomy 原响应结构（供必填属性补齐）。"""
+        try:
+            from app.services.ebay_categories import cached_category_aspects
+
+            rows = cached_category_aspects(marketplace_id, category_id)
+        except Exception:  # noqa: BLE001 - 缓存不可用时不阻断刊登
+            return []
+        if not rows:
+            return []
+        return [
+            {
+                "localizedAspectName": row.get("name"),
+                "aspectConstraint": {
+                    "aspectRequired": bool(row.get("required")),
+                    "aspectUsage": row.get("usage") or None,
+                    "aspectDataType": row.get("data_type") or None,
+                    "aspectMode": row.get("mode") or None,
+                },
+                "aspectValues": [{"localizedValue": value} for value in row.get("values") or []],
+            }
+            for row in rows
+        ]
+
     def _complete_required_aspects(
         self,
         client: EbayOpenClient,
@@ -220,19 +244,33 @@ class EbayAdapter(PlatformAdapter):
         category_id: str,
         aspects: dict[str, list[str]],
         body: dict[str, Any],
-    ) -> dict[str, list[str]]:
+    ) -> tuple[dict[str, list[str]], list[str]]:
+        """补齐必填属性：表单值优先，其次 override → 默认值 → 可选值首值；返回 (aspects, 缺失属性)。
+
+        属性定义优先用本地 DB 缓存（类目管理页同步过才写入）；无缓存时回源并顺带写缓存。
+        """
         merged = {key: list(values) for key, values in aspects.items() if values}
-        cache_key = (client.environment, marketplace_id, category_id)
-        cached = _CATEGORY_ASPECTS_CACHE.get(cache_key)
-        if cached is None:
-            try:
-                tree_id = client.get_default_category_tree_id(access_token, marketplace_id)
-                cached = client.get_item_aspects_for_category(access_token, tree_id, category_id)
-            except EbayOpenError:
-                cached = []
-            _CATEGORY_ASPECTS_CACHE[cache_key] = cached
+        cached = self._cached_aspects_from_db(marketplace_id, category_id)
+        if not cached:
+            cache_key = (client.environment, marketplace_id, category_id)
+            cached = _CATEGORY_ASPECTS_CACHE.get(cache_key)
+            if cached is None:
+                try:
+                    tree_id = client.get_default_category_tree_id(access_token, marketplace_id)
+                    cached = client.get_item_aspects_for_category(access_token, tree_id, category_id)
+                except EbayOpenError:
+                    cached = []
+                _CATEGORY_ASPECTS_CACHE[cache_key] = cached
+                if cached:
+                    try:
+                        from app.services.ebay_categories import save_remote_aspects
+
+                        save_remote_aspects(marketplace_id, category_id, cached)
+                    except Exception:  # noqa: BLE001 - 写缓存失败不影响刊登
+                        pass
         overrides = body.get("aspect_overrides")
         override_map = overrides if isinstance(overrides, dict) else {}
+        missing: list[str] = []
         for aspect in cached:
             if not isinstance(aspect, dict):
                 continue
@@ -246,7 +284,9 @@ class EbayAdapter(PlatformAdapter):
             value = self._pick_aspect_value(aspect, preferred)
             if value:
                 merged[name] = [value]
-        return merged
+            else:
+                missing.append(name)
+        return merged, missing
 
     def _ensure_inventory_location(self, client: EbayOpenClient, access_token: str, config: dict[str, Any], payload: dict[str, Any]) -> str:
         merchant_key = str(_setting(payload, config, "merchant_location_key") or "default").strip()
@@ -330,7 +370,7 @@ class EbayAdapter(PlatformAdapter):
             merchant_location_key = self._ensure_inventory_location(client, access_token, config, body)
 
             aspects_in = body.get("aspects") if isinstance(body.get("aspects"), dict) else {}
-            aspects_completed = self._complete_required_aspects(
+            aspects_completed, missing_aspects = self._complete_required_aspects(
                 client,
                 access_token,
                 marketplace_id,
@@ -338,6 +378,10 @@ class EbayAdapter(PlatformAdapter):
                 aspects_in,
                 body,
             )
+            if missing_aspects:
+                return self._fail(
+                    "eBay 类目必填属性缺失：" + "、".join(missing_aspects) + "（请在挂售表单填写或先在类目管理同步属性）"
+                )
             body["aspects"] = aspects_completed
 
             product_block: dict[str, Any] = {

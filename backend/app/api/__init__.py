@@ -67,6 +67,49 @@ def register_blueprints(app: Flask) -> None:
     app.register_blueprint(bp, url_prefix="/api/v1")
 
 
+def _category_subtree_ids(root_id: int) -> list[int]:
+    """根类目及其全部后代 id（商品录入只允许选箱包类目的范围限制）。"""
+    from sqlalchemy import select
+
+    from app.extensions import db
+    from app.models.entities import ProductCategory
+
+    scope_ids = [root_id]
+    frontier = [root_id]
+    while frontier:
+        children = list(
+            db.session.scalars(select(ProductCategory.id).where(ProductCategory.parent_id.in_(frontier))).all()
+        )
+        frontier = [child_id for child_id in children if child_id not in scope_ids]
+        scope_ids.extend(frontier)
+    return scope_ids
+
+
+def _category_leaf_condition():
+    """排除仍有子类目的父级，只保留叶子类目（商品录入只可选最末级类目）。"""
+    from sqlalchemy import select
+
+    from app.models.entities import ProductCategory
+
+    child_parent_ids = select(ProductCategory.parent_id).where(ProductCategory.parent_id.is_not(None))
+    return ProductCategory.id.not_in(child_parent_ids)
+
+
+def _category_search_condition(query_text: str):
+    """名称/编码模糊匹配；命中父类目名时同时带出其子类目（如搜「箱包」列出全部箱包子类）。"""
+    from sqlalchemy import or_, select
+
+    from app.models.entities import ProductCategory
+
+    pattern = f"%{query_text}%"
+    parent_match_ids = select(ProductCategory.id).where(ProductCategory.name.ilike(pattern))
+    return or_(
+        ProductCategory.name.ilike(pattern),
+        ProductCategory.code.ilike(pattern),
+        ProductCategory.parent_id.in_(parent_match_ids),
+    )
+
+
 def _register_health(bp: Blueprint) -> None:
     @bp.get("/health")
     def health():
@@ -561,7 +604,7 @@ def _register_catalog(bp: Blueprint) -> None:
             can_shelf_up, can_shelf_down = _product_shelf_actions(product, platform_status)
             items.append({
                 "id": product.id, "product_no": product.product_no, "title": product.title,
-                "brand": brand_name, "category": category_name,
+                "brand": brand_name, "category": category_name, "category_id": product.category_id,
                 "series": product.series, "color": product.color, "material": product.material,
                 "specification": product.specification,
                 "condition": product.condition_grade or attributes.get("condition_text"),
@@ -1030,6 +1073,7 @@ def _register_catalog(bp: Blueprint) -> None:
         attributes = product.attributes or {}
         source_record = attributes.get("source_record") or {}
         source_detail = attributes.get("source_detail") or {}
+        ebay_publish = attributes.get("ebay_publish") if isinstance(attributes.get("ebay_publish"), dict) else {}
         source_ref = product.source_ref or ""
         platforms = {"share", "plums", "zgyp", "huimai", "eco"}
         origin = next((platform for platform in platforms if source_ref.startswith(f"django_luxury:{platform}:")), "owned")
@@ -1086,6 +1130,7 @@ def _register_catalog(bp: Blueprint) -> None:
             "settlement_price": attributes.get("settlement_price") or source_record.get("settlement_price"),
             "source_url": source_record.get("source_url"),
             "details": attributes.get("detail_attributes") or source_detail.get("attributes") or {},
+            "ebay_aspects": ebay_publish.get("aspects") if isinstance(ebay_publish.get("aspects"), dict) else {},
             "maintenance": source_detail.get("maintenance"),
             "inspection_details": source_detail.get("inspection_details"),
             "inspected_at": source_detail.get("inspected_at"),
@@ -1344,6 +1389,8 @@ def _register_catalog(bp: Blueprint) -> None:
         query_text = (request.args.get("q") or "").strip()
         selected_id = request.args.get("id", type=int)
         page = request.args.get("page", type=int)
+        root_code = (request.args.get("root_code") or "").strip()
+        root_id = request.args.get("root_id", type=int)
         status_filter, status_error = _taxonomy_status_filter()
         if status_error is not None:
             return status_error
@@ -1351,9 +1398,22 @@ def _register_catalog(bp: Blueprint) -> None:
         conditions = []
         if status_filter != "all":
             conditions.append(ProductCategory.status == status_filter)
+        if root_code or root_id:
+            # 限定到某个根类目及其全部后代（商品录入只允许选箱包类目）
+            root = (
+                db.session.scalar(select(ProductCategory).where(ProductCategory.code == root_code))
+                if root_code
+                else db.session.get(ProductCategory, root_id)
+            )
+            conditions.append(
+                ProductCategory.id.in_(_category_subtree_ids(root.id) if root is not None else [])
+            )
+        leaf_only = str(request.args.get("leaf_only") or "").lower() in ("1", "true")
+        if leaf_only:
+            # 商品录入只可选叶子类目（隐藏仍有子类目的父级，如「箱包」根）
+            conditions.append(_category_leaf_condition())
         if query_text:
-            pattern = f"%{query_text}%"
-            conditions.append(or_(ProductCategory.name.ilike(pattern), ProductCategory.code.ilike(pattern)))
+            conditions.append(_category_search_condition(query_text))
 
         stmt = select(ProductCategory).where(*conditions).order_by(ProductCategory.sort_order, ProductCategory.name)
         page_size = None
@@ -1520,6 +1580,7 @@ def _register_catalog(bp: Blueprint) -> None:
 
 
 def _register_publishing(bp: Blueprint) -> None:
+    from flask import request
     from sqlalchemy import func, or_, select
 
     from app.common.auth import permission_required
@@ -2318,6 +2379,86 @@ def _register_publishing(bp: Blueprint) -> None:
             return fail(str(result.get("message")), 50201, 502)
         return ok(result)
 
+    @bp.get("/platforms/fen95/properties")
+    @permission_required("publishing.publish")
+    def fen95_category_properties():
+        """按 95分 叶子类目返回属性定义，供挂售表单填写 property_list。"""
+        from flask import request as flask_request
+
+        from app.adapters import get_adapter
+        from app.services.publishing import _fen95_category_remote_ids
+
+        try:
+            account_id = int(flask_request.args.get("account_id"))
+        except (TypeError, ValueError):
+            return fail("account_id 必填", 42201, 422)
+        account = db.session.get(PlatformAccount, account_id)
+        platform = db.session.get(Platform, account.platform_id) if account is not None else None
+        if account is None or platform is None or platform.code != "fen95":
+            return fail("95分店铺不存在", 40400, 404)
+        if account.status != "enabled":
+            return fail("店铺未启用", 42201, 422)
+
+        category_id = flask_request.args.get("category_id")
+        l1_id: int | None = None
+        l2_id: int | None = None
+        if category_id not in (None, ""):
+            try:
+                child_id = int(category_id)
+            except (TypeError, ValueError):
+                return fail("category_id 须为整数", 42201, 422)
+        else:
+            try:
+                sku = db.session.get(ProductSku, int(flask_request.args.get("sku_id")))
+            except (TypeError, ValueError):
+                return fail("sku_id 或 category_id 必填", 42201, 422)
+            product = db.session.get(Product, sku.product_id) if sku is not None else None
+            if product is None:
+                return fail("SKU 或商品不存在", 40400, 404)
+            l1_id, l2_id = _fen95_category_remote_ids(product)
+            child_id = l2_id or l1_id
+            if child_id is None:
+                return fail("商品未维护 95分类目，无法加载属性", 42201, 422)
+
+        result = get_adapter("fen95").query_category_properties(account, child_id)
+        if not result.get("success"):
+            return fail(str(result.get("message") or "属性列表获取失败"), 50201, 502)
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        raw_list = data.get("list") if isinstance(data.get("list"), list) else []
+        rows = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            try:
+                property_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            try:
+                property_type = int(item.get("property_type") or 0)
+            except (TypeError, ValueError):
+                property_type = 0
+            try:
+                is_required = int(item.get("is_required") or 0)
+            except (TypeError, ValueError):
+                is_required = 0
+            rows.append(
+                {
+                    "id": property_id,
+                    "name": str(item.get("name") or "").strip(),
+                    "property_type": property_type,
+                    "value_options": str(item.get("value_options") or "").strip(),
+                    "is_required": 1 if is_required == 1 else 0,
+                }
+            )
+        return ok(
+            {
+                "child_category_id": child_id,
+                "l1_category_id": l1_id,
+                "l2_category_id": l2_id,
+                "list": rows,
+            }
+        )
+
     @bp.get("/platforms/ebay/health")
     @permission_required("menu.platforms")
     def ebay_health():
@@ -2387,6 +2528,215 @@ def _register_publishing(bp: Blueprint) -> None:
         except EbayPolicyError as exc:
             return fail(str(exc), 42202, 422)
         return ok(data, message="Business Policies 已就绪")
+
+    def _ebay_enabled_account(account_id: int | None = None):
+        stmt = (
+            select(PlatformAccount)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(Platform.code == "ebay", PlatformAccount.status == "enabled")
+        )
+        if account_id:
+            stmt = stmt.where(PlatformAccount.id == account_id)
+        return db.session.scalar(stmt.order_by(PlatformAccount.id))
+
+    def _ebay_marketplace_or_default(param: str | None) -> str:
+        from app.adapters.ebay import _marketplace_id
+
+        text = str(param or "").strip()
+        if text:
+            return _marketplace_id(None, text)
+        return _marketplace_id(_ebay_enabled_account(), None)
+
+    @bp.get("/platforms/ebay/categories/status")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_category_tree_status():
+        from app.services.ebay_categories import tree_status
+
+        marketplace_id = _ebay_marketplace_or_default(request.args.get("marketplace_id"))
+        return ok(tree_status(marketplace_id))
+
+    @bp.post("/platforms/ebay/categories/sync")
+    @permission_required("publishing.publish")
+    def ebay_category_tree_sync():
+        from app.services.ebay_categories import EbayCategoryError, sync_category_tree
+
+        body = request.get_json(silent=True) or {}
+        account = _ebay_enabled_account(int(body["account_id"]) if body.get("account_id") else None)
+        if account is None:
+            return fail("未找到已启用的 eBay 店铺", 40400, 404)
+        try:
+            data = sync_category_tree(account)
+        except Exception as exc:  # noqa: BLE001 - 包含 EbayCategoryError / EbayOpenError
+            return fail(str(exc), 50201, 502)
+        return ok(data, message=f"eBay 类目树已同步（{data['categories']} 个类目）")
+
+    @bp.get("/platforms/ebay/categories/version")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_category_tree_version():
+        from app.services.ebay_categories import EbayCategoryError, check_tree_version
+
+        account = _ebay_enabled_account(request.args.get("account_id", type=int))
+        if account is None:
+            return fail("未找到已启用的 eBay 店铺", 40400, 404)
+        try:
+            return ok(check_tree_version(account))
+        except EbayCategoryError as exc:
+            return fail(str(exc), 42201, 422)
+
+    @bp.get("/platforms/ebay/category-mapping")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_category_mapping_default():
+        """商品本地类目对应的默认 eBay 类目（挂售表单自动预填用）。"""
+        from app.models.entities import EbayCategory
+        from app.services.ebay_categories import resolve_category_mapping
+
+        category_id = request.args.get("category_id", type=int)
+        if not category_id:
+            return fail("category_id 必填", 42201, 422)
+        marketplace_id = _ebay_marketplace_or_default(request.args.get("marketplace_id"))
+        mapping = resolve_category_mapping(category_id, marketplace_id)
+        if mapping is not None:
+            cached = EbayCategory.query.filter_by(
+                marketplace_id=marketplace_id, category_id=str(mapping.get("ebay_category_id") or "")
+            ).first()
+            if cached is not None:
+                mapping["ebay_category_name_zh"] = cached.name_zh or ""
+                mapping["ebay_category_path_zh"] = cached.path_zh or ""
+        return ok({"marketplace_id": marketplace_id, "mapping": mapping})
+
+    @bp.get("/platforms/ebay/categories/search")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_categories_search():
+        from app.services.ebay_categories import search_categories
+
+        marketplace_id = _ebay_marketplace_or_default(request.args.get("marketplace_id"))
+        limit = request.args.get("limit", type=int) or 30
+        with_translation = str(request.args.get("zh") or "").lower() in ("1", "true")
+        scope = (request.args.get("scope") or "").strip() or None
+        rows = search_categories(
+            marketplace_id,
+            request.args.get("q") or "",
+            limit=limit,
+            with_translation=with_translation,
+            scope=scope,
+        )
+        return ok({"marketplace_id": marketplace_id, "items": rows})
+
+    @bp.get("/platforms/ebay/categories/children")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_categories_children():
+        from app.services.ebay_categories import child_categories
+
+        marketplace_id = _ebay_marketplace_or_default(request.args.get("marketplace_id"))
+        parent = (request.args.get("parent_category_id") or "").strip() or None
+        return ok({"marketplace_id": marketplace_id, "items": child_categories(marketplace_id, parent)})
+
+    @bp.get("/platforms/ebay/categories/suggest")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_categories_suggest():
+        from app.services.ebay_categories import EbayCategoryError, suggest_categories
+
+        account = _ebay_enabled_account(request.args.get("account_id", type=int))
+        if account is None:
+            return fail("未找到已启用的 eBay 店铺", 40400, 404)
+        try:
+            rows = suggest_categories(
+                account,
+                request.args.get("q") or "",
+                marketplace_id=request.args.get("marketplace_id"),
+                limit=request.args.get("limit", type=int) or 10,
+            )
+        except EbayCategoryError as exc:
+            return fail(str(exc), 42201, 422)
+        return ok({"items": rows})
+
+    @bp.get("/platforms/ebay/categories/aspects")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_category_aspects():
+        from app.services.ebay_categories import (
+            EbayCategoryError,
+            cached_category_aspects,
+            get_category_aspects,
+        )
+
+        account = _ebay_enabled_account(request.args.get("account_id", type=int))
+        category_id = (request.args.get("category_id") or "").strip()
+        if not category_id:
+            return fail("category_id 不能为空", 42201, 422)
+        refresh = request.args.get("refresh") in ("1", "true")
+        with_translation = str(request.args.get("zh") or "").lower() in ("1", "true")
+        aspect_name = (request.args.get("aspect") or "").strip() or None
+        if account is None:
+            marketplace_id = _ebay_marketplace_or_default(request.args.get("marketplace_id"))
+            return ok(
+                {
+                    "marketplace_id": marketplace_id,
+                    "category_id": category_id,
+                    "items": cached_category_aspects(
+                        marketplace_id,
+                        category_id,
+                        with_translation=with_translation,
+                        aspect_name=aspect_name,
+                    ),
+                }
+            )
+        try:
+            rows = get_category_aspects(
+                account,
+                category_id,
+                marketplace_id=request.args.get("marketplace_id"),
+                refresh=refresh,
+                with_translation=with_translation,
+                aspect_name=aspect_name,
+            )
+        except EbayCategoryError as exc:
+            return fail(str(exc), 42201, 422)
+        except Exception as exc:  # noqa: BLE001 - 包含 EbayOpenError
+            return fail(str(exc), 50201, 502)
+        from app.adapters.ebay import _marketplace_id
+
+        marketplace_id = _marketplace_id(account, request.args.get("marketplace_id"))
+        return ok({"marketplace_id": marketplace_id, "category_id": category_id, "items": rows})
+
+    @bp.get("/platforms/ebay/category-mappings")
+    @permission_required("menu.platforms", "publishing.publish", mode="any")
+    def ebay_category_mappings_list():
+        from app.services.ebay_categories import list_category_mappings
+
+        marketplace_id = _ebay_marketplace_or_default(request.args.get("marketplace_id"))
+        return ok({"marketplace_id": marketplace_id, "items": list_category_mappings(marketplace_id)})
+
+    @bp.post("/platforms/ebay/category-mappings")
+    @permission_required("publishing.publish")
+    def ebay_category_mappings_upsert():
+        from app.services.ebay_categories import EbayCategoryError, upsert_category_mapping
+
+        body = request.get_json(silent=True) or {}
+        try:
+            mapping = upsert_category_mapping(
+                int(body.get("local_category_id") or 0),
+                _ebay_marketplace_or_default(body.get("marketplace_id")),
+                str(body.get("ebay_category_id") or ""),
+                is_default=body.get("is_default"),
+                ebay_category_name=(str(body.get("ebay_category_name") or "").strip() or None),
+                ebay_category_path=(str(body.get("ebay_category_path") or "").strip() or None),
+            )
+        except (TypeError, ValueError):
+            return fail("local_category_id 无效", 42201, 422)
+        except EbayCategoryError as exc:
+            return fail(str(exc), 42201, 422)
+        return ok(mapping, message="eBay 类目映射已保存")
+
+    @bp.delete("/platforms/ebay/category-mappings/<int:mapping_id>")
+    @permission_required("publishing.publish")
+    def ebay_category_mappings_delete(mapping_id: int):
+        from app.services.ebay_categories import EbayCategoryError, delete_category_mapping
+
+        try:
+            delete_category_mapping(mapping_id)
+        except EbayCategoryError as exc:
+            return fail(str(exc), 40400, 404)
+        return ok({"id": mapping_id}, message="映射已删除")
 
     @bp.get("/platforms/ebay/oauth/authorize-url")
     @permission_required("account.authorize")
@@ -2628,6 +2978,10 @@ def _register_publishing(bp: Blueprint) -> None:
             "code",
             "remark",
             "flaw_imgs",
+            "flaw_desc",
+            "fit_id",
+            "support_bargain",
+            "property_list",
         ):
             if key in body:
                 fields[key] = body[key]

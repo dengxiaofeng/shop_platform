@@ -283,7 +283,7 @@ def build_fen95_listing_payload(
     }
     if l2_category_id not in (None, ""):
         payload["l2_category_id"] = int(l2_category_id)
-    limits = {"size": 128, "parts": 32, "code": 64, "remark": 64}
+    limits = {"size": 128, "parts": 32, "code": 64, "remark": 64, "flaw_desc": 64}
     for optional, limit in limits.items():
         if fields.get(optional):
             payload[optional] = str(fields[optional])[:limit]
@@ -385,6 +385,54 @@ def _merge_ebay_fields(fields: dict[str, Any] | None, product: Product) -> dict[
     return extra
 
 
+def _ebay_category_from_mapping(product: Product, marketplace_id: str) -> dict[str, Any] | None:
+    """本地类目映射表 → eBay 类目（本地类目映射在类目管理页维护）。"""
+    if not product.category_id or not marketplace_id:
+        return None
+    try:
+        from app.services.ebay_categories import mapped_ebay_category
+
+        return mapped_ebay_category(product.category_id, marketplace_id)
+    except Exception:  # noqa: BLE001 - 映射表不可用时退回店铺 config
+        return None
+
+
+def _validate_ebay_category(marketplace_id: str, category_id: str) -> None:
+    """叶子类目校验：本地类目树已同步时强制校验，未同步时跳过（不阻断既有流程）。"""
+    if not marketplace_id:
+        return
+    from app.services.ebay_categories import EbayCategoryError, validate_leaf_category
+
+    try:
+        validate_leaf_category(marketplace_id, category_id)
+    except EbayCategoryError as exc:
+        raise PublishingError(str(exc)) from exc
+
+
+def _validate_ebay_required_aspects(
+    marketplace_id: str, category_id: str, aspects: dict[str, list[str]]
+) -> None:
+    """用本地属性缓存校验必填 aspects（无缓存时跳过，由 adapter 远端补齐）。"""
+    if not marketplace_id:
+        return
+    try:
+        from app.adapters.ebay.adapter import _ASPECT_DEFAULTS
+        from app.services.ebay_categories import cached_category_aspects
+
+        rows = cached_category_aspects(marketplace_id, category_id)
+    except Exception:  # noqa: BLE001
+        return
+    if not rows:
+        return
+    missing = [
+        row["name"]
+        for row in rows
+        if row.get("required") and not aspects.get(row.get("name") or "") and not _ASPECT_DEFAULTS.get(row.get("name") or "")
+    ]
+    if missing:
+        raise PublishingError("eBay 类目必填属性缺失：" + "、".join(missing) + "（请在挂售表单填写）")
+
+
 def build_ebay_listing_payload(
     sku: ProductSku,
     product: Product,
@@ -432,9 +480,16 @@ def build_ebay_listing_payload(
                 return source.get(key)
         return None
 
-    category_id = _cfg("category_id")
-    if category_id in (None, ""):
-        raise PublishingError("eBay 上架需要 category_id（店铺 config 或 ebay.category_id）")
+    marketplace_id = str(_cfg("marketplace_id") or "").strip()
+    category_id = str(_cfg("category_id") or "").strip()
+    if not category_id:
+        mapped = _ebay_category_from_mapping(product, marketplace_id)
+        if mapped:
+            category_id = str(mapped.get("category_id") or "")
+    if not category_id:
+        raise PublishingError("eBay 上架需要 category_id（挂售表单选择、本地类目映射或店铺 config）")
+    _validate_ebay_category(marketplace_id, category_id)
+    _validate_ebay_required_aspects(marketplace_id, category_id, aspects)
     for policy_key in ("fulfillment_policy_id", "payment_policy_id", "return_policy_id"):
         if _cfg(policy_key) in (None, ""):
             raise PublishingError(f"eBay 上架需要 {policy_key}（店铺 config 或 ebay 字段）")
@@ -459,7 +514,7 @@ def build_ebay_listing_payload(
         "payment_policy_id": str(_cfg("payment_policy_id")),
         "return_policy_id": str(_cfg("return_policy_id")),
         "condition": str(_cfg("condition") or "USED_EXCELLENT"),
-        "marketplace_id": _cfg("marketplace_id"),
+        "marketplace_id": marketplace_id or None,
         "merchant_location_key": _cfg("merchant_location_key"),
         "inventory_location": extra.get("inventory_location") or config.get("inventory_location"),
         "aspects": aspects,
@@ -778,6 +833,10 @@ _FEN95_UPDATE_FIELDS = (
     "code",
     "remark",
     "flaw_imgs",
+    "flaw_desc",
+    "fit_id",
+    "support_bargain",
+    "property_list",
 )
 
 

@@ -13,6 +13,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { useConfirm } from "@/components/layout/confirm-provider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
@@ -153,6 +154,7 @@ function Pager({
 }
 
 function ScheduledJobsPanel() {
+  const confirm = useConfirm()
   const [meta, setMeta] = useState<Meta | null>(null)
   const [data, setData] = useState<JobList | null>(null)
   const [query, setQuery] = useState("")
@@ -258,7 +260,13 @@ function ScheduledJobsPanel() {
   }
 
   async function remove(job: JobRow) {
-    if (!window.confirm(`确定删除定时任务「${job.name}」？执行日志会保留。`)) return
+    const confirmed = await confirm({
+      title: "删除定时任务",
+      description: `确定删除定时任务「${job.name}」？执行日志会保留。`,
+      confirmText: "删除",
+      destructive: true,
+    })
+    if (!confirmed) return
     setBusyId(job.id)
     try {
       const result = await api<{ id: number }>(`/tasks/scheduled/${job.id}`, { method: "DELETE" })

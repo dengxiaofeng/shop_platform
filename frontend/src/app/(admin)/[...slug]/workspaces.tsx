@@ -2,6 +2,7 @@ import type { ReactElement } from "react"
 
 import { CatalogTaxonomyWorkspace } from "@/components/layout/catalog-taxonomy-workspace"
 import { CollectionWorkspace } from "@/components/layout/collection-workspace"
+import { EbayCategoryWorkspace } from "@/components/layout/ebay-category-workspace"
 import { InventoryWorkspace } from "@/components/layout/inventory-workspace"
 import { NotificationsWorkspace } from "@/components/layout/notifications-workspace"
 import { OrdersWorkspace } from "@/components/layout/orders-workspace"
@@ -85,6 +86,10 @@ const registrations: WorkspaceRegistration[] = [
   {
     paths: ["/platforms"],
     render: () => <PlatformWorkspace />,
+  },
+  {
+    paths: ["/platforms/ebay/categories"],
+    render: () => <EbayCategoryWorkspace />,
   },
   {
     paths: ["/inventory", "/inventory/logs", "/inventory/adjust", "/inventory/stocktake", "/inventory/alerts"],

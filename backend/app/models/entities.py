@@ -375,6 +375,67 @@ class PlatformFieldMapping(TimestampMixin, db.Model):
     mapping_rule: Mapped[Any | None] = mapped_column(JSON)
 
 
+class EbayCategory(TimestampMixin, db.Model):
+    """eBay Taxonomy 类目树缓存（按站点存储，支持本地搜索与类目映射）。"""
+
+    __tablename__ = "ebay_categories"
+    __table_args__ = (UniqueConstraint("marketplace_id", "category_id", name="uq_ebay_categories"),)
+
+    id: Mapped[int] = _pk()
+    marketplace_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    category_tree_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    category_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    parent_category_id: Mapped[str | None] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    path: Mapped[str] = mapped_column(String(768), nullable=False, server_default="")
+    name_zh: Mapped[str] = mapped_column(String(255), nullable=False, server_default="")
+    path_zh: Mapped[str] = mapped_column(String(768), nullable=False, server_default="")
+    level: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    is_leaf: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")
+    tree_version: Mapped[str] = mapped_column(String(32), nullable=False, server_default="")
+
+
+class EbayCategoryAspect(TimestampMixin, db.Model):
+    """eBay 类目属性缓存（get_item_aspects_for_category 结果）。"""
+
+    __tablename__ = "ebay_category_aspects"
+    __table_args__ = (
+        UniqueConstraint("marketplace_id", "category_id", "aspect_name", name="uq_ebay_category_aspects"),
+    )
+
+    id: Mapped[int] = _pk()
+    marketplace_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    category_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    aspect_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    aspect_name_zh: Mapped[str] = mapped_column(String(128), nullable=False, server_default="")
+    aspect_required: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")
+    aspect_usage: Mapped[str] = mapped_column(String(32), nullable=False, server_default="")
+    aspect_data_type: Mapped[str] = mapped_column(String(32), nullable=False, server_default="")
+    aspect_mode: Mapped[str] = mapped_column(String(32), nullable=False, server_default="")
+    aspect_values: Mapped[Any | None] = mapped_column(JSON)
+    aspect_values_zh: Mapped[Any | None] = mapped_column(JSON)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class EbayCategoryMapping(TimestampMixin, db.Model):
+    """本地商品类目 -> eBay 类目映射（按站点，挂售时自动带出）。"""
+
+    __tablename__ = "ebay_category_mappings"
+    __table_args__ = (
+        UniqueConstraint("local_category_id", "marketplace_id", name="uq_ebay_category_mappings"),
+    )
+
+    id: Mapped[int] = _pk()
+    local_category_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("product_categories.id"), nullable=False
+    )
+    marketplace_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    ebay_category_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    ebay_category_name: Mapped[str] = mapped_column(String(255), nullable=False, server_default="")
+    ebay_category_path: Mapped[str] = mapped_column(String(768), nullable=False, server_default="")
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="0")
+
+
 class Fen95BaseData(TimestampMixin, db.Model):
     """95分开放平台基础数据：成色 / 品牌 / 类目（远端 ID 与名称）。
 

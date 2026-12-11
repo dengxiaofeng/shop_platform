@@ -1,5 +1,6 @@
 from app import create_app
-from app.api.procurement import _read_upload_images
+from app.api.procurement import _apply_ebay_aspects, _read_upload_images
+from app.models.entities import Product
 
 
 class FakeUpload:
@@ -48,3 +49,26 @@ def test_procurement_routes_registered():
     assert "/api/v1/procurements/<int:order_id>/cancel" in rules
     assert "/api/v1/procurements/product-options" in rules
     assert "/api/v1/procurements/batch" in rules
+
+
+def test_apply_ebay_aspects_merges_and_clears():
+    product = Product()
+    product.attributes = {"ebay_publish": {"fulfillment_policy_id": "f1"}}
+    _apply_ebay_aspects(
+        product,
+        {"ebay_aspects": {"Dial Color": " Black ", "Band Material": "   ", "  ": "x"}},
+    )
+    publish = product.attributes["ebay_publish"]
+    assert publish["aspects"] == {"Dial Color": ["Black"]}
+    assert publish["fulfillment_policy_id"] == "f1"
+
+    _apply_ebay_aspects(product, {"ebay_aspects": {}})
+    assert "aspects" not in product.attributes["ebay_publish"]
+    assert product.attributes["ebay_publish"]["fulfillment_policy_id"] == "f1"
+
+
+def test_apply_ebay_aspects_ignores_missing_payload():
+    product = Product()
+    product.attributes = {}
+    _apply_ebay_aspects(product, {})
+    assert product.attributes == {}
