@@ -166,7 +166,18 @@ class EbayAdapter(PlatformAdapter):
             token = self.client_for(account).refresh_user_access_token(refresh)
         except EbayOpenError as exc:
             return self._fail(str(exc))
-        creds["user_refresh_token"] = str(token.get("refresh_token") or refresh)
+        new_refresh = str(token.get("refresh_token") or refresh)
+        creds["user_refresh_token"] = new_refresh
+        # 卖家 token 与环境绑定，同步刷新当前环境的凭据快照
+        config = account.config if isinstance(account.config, dict) else {}
+        environment = str(config.get("environment") or "sandbox").strip().lower()
+        snapshots = creds.get("environment_snapshots")
+        snapshots = dict(snapshots) if isinstance(snapshots, dict) else {}
+        snapshot = snapshots.get(environment)
+        snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
+        snapshot["user_refresh_token"] = new_refresh
+        snapshots[environment] = snapshot
+        creds["environment_snapshots"] = snapshots
         account.credentials_ciphertext = encrypt_credentials(creds)
         return {
             "success": True,

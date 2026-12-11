@@ -75,6 +75,15 @@ def complete_ebay_user_oauth(
     creds["user_refresh_token"] = str(token_payload.get("refresh_token") or "")
     if not creds["user_refresh_token"]:
         raise EbayOAuthError("eBay 未返回 refresh_token，请检查 OAuth Scope")
+    # 卖家 token 与环境绑定，同步更新当前环境的凭据快照
+    environment = str(config.get("environment") or "sandbox").strip().lower()
+    snapshots = creds.get("environment_snapshots")
+    snapshots = dict(snapshots) if isinstance(snapshots, dict) else {}
+    snapshot = snapshots.get(environment)
+    snapshot = dict(snapshot) if isinstance(snapshot, dict) else {}
+    snapshot["user_refresh_token"] = creds["user_refresh_token"]
+    snapshots[environment] = snapshot
+    creds["environment_snapshots"] = snapshots
 
     account.credentials_ciphertext = encrypt_credentials(creds)
     expires_in = int(token_payload.get("expires_in") or 7200)

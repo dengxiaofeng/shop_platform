@@ -11,6 +11,9 @@ const nextConfig: NextConfig = {
   // 商品识别会等模型返回，单次最长约 45 秒，失败时还会重试一次。
   experimental: {
     proxyTimeout: 120_000,
+    // 采购/商品提交为 multipart（主图 + 最多 11 张细节图，单张可达 10MB，见 backend MAX_IMAGE_BYTES）。
+    // 默认 10MB 会把请求体截断，后端等不到剩余数据导致接口永久 pending，这里放宽到 64MB。
+    proxyClientMaxBodySize: "64mb",
   },
   async rewrites() {
     return [

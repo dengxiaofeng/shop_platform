@@ -1054,6 +1054,7 @@ def _register_catalog(bp: Blueprint) -> None:
         flaw_images = safe_image_urls(attributes.get("flaw_image_urls") or source_detail.get("flaw_images") or [])
         primary_sku = skus[0] if skus else None
         from app.services.inventory import empty_stock, stock_totals
+        from app.services.product_media_storage import product_image_access_url
 
         sku_stock = stock_totals([sku.id for sku in skus])
         stock = empty_stock()
@@ -1093,7 +1094,8 @@ def _register_catalog(bp: Blueprint) -> None:
                       "sale_price": str(sku.sale_price), "currency": sku.currency,
                       **sku_stock.get(sku.id, empty_stock())} for sku in skus],
             "images": [{"id": image.id, "is_primary": image.is_primary,
-                        "width": image.width, "height": image.height} for image in images],
+                        "width": image.width, "height": image.height,
+                        "url": product_image_access_url(product.id, image)} for image in images],
             "detail_images": detail_images,
             "flaw_images": flaw_images,
             "created_at": product.created_at.isoformat() if product.created_at else None,
@@ -1564,6 +1566,7 @@ def _register_publishing(bp: Blueprint) -> None:
     _ACCOUNT_CONFIG_LABELS = {
         "environment": "运行环境",
         "ru_name": "RuName",
+        "callback_base_url": "授权回调基址",
         "base_url": "API 基址",
         "erp_header_name": "ERP 标识",
         "merchant_header_name": "商家标识",
@@ -1624,7 +1627,7 @@ def _register_publishing(bp: Blueprint) -> None:
             text = str(value)
             if key == "environment":
                 text = _ACCOUNT_CONFIG_ENV_LABELS.get(text, text)
-            elif key == "dev_id" or any(word in key.lower() for word in _ACCOUNT_CONFIG_SENSITIVE):
+            elif any(word in key.lower() for word in _ACCOUNT_CONFIG_SENSITIVE):
                 text = mask_secret(text)
             config_items.append({
                 "key": key,
@@ -1655,7 +1658,40 @@ def _register_publishing(bp: Blueprint) -> None:
             for key, label in (("app_id", "App ID"), ("cert_id", "Cert ID"), ("dev_id", "Dev ID")):
                 value = str(creds.get(key) or "").strip()
                 if value:
-                    credential_items.append({"label": label, "value": mask_secret(value)})
+                    credential_items.append({"label": label, "value": value})
+
+        environments_payload = None
+        if platform.code == "ebay":
+            from app.services.ebay_policies import EBAY_LISTING_CONFIG_KEYS
+
+            current_environment = environment or "sandbox"
+            snapshots = creds.get("environment_snapshots")
+            snapshots = snapshots if isinstance(snapshots, dict) else {}
+
+            def _environment_payload(env: str) -> dict:
+                if env == current_environment:
+                    return {
+                        "app_id": str(creds.get("app_id") or ""),
+                        "cert_id": str(creds.get("cert_id") or ""),
+                        "dev_id": str(creds.get("dev_id") or ""),
+                        "ru_name": str(config.get("ru_name") or ""),
+                        "callback_base_url": str(config.get("callback_base_url") or ""),
+                        "user_authorized": bool(creds.get("user_refresh_token")),
+                        "listing": {key: str(config.get(key) or "") for key in EBAY_LISTING_CONFIG_KEYS},
+                    }
+                snap = snapshots.get(env)
+                snap = snap if isinstance(snap, dict) else {}
+                return {
+                    "app_id": str(snap.get("app_id") or ""),
+                    "cert_id": str(snap.get("cert_id") or ""),
+                    "dev_id": str(snap.get("dev_id") or ""),
+                    "ru_name": str(snap.get("ru_name") or ""),
+                    "callback_base_url": str(snap.get("callback_base_url") or ""),
+                    "user_authorized": bool(snap.get("user_refresh_token")),
+                    "listing": {key: str(snap.get(key) or "") for key in EBAY_LISTING_CONFIG_KEYS},
+                }
+
+            environments_payload = {env: _environment_payload(env) for env in ("sandbox", "production")}
 
         payload = {
             "id": account.id,
@@ -1680,6 +1716,7 @@ def _register_publishing(bp: Blueprint) -> None:
                 "items": credential_items,
             },
             "config_items": config_items,
+            "environments": environments_payload,
         }
         include_policies = (
             str(request.args.get("ebay_listing_setup") or "").lower() in {"1", "true", "yes"}
@@ -1790,7 +1827,29 @@ def _register_publishing(bp: Blueprint) -> None:
                 },
                 body,
             )
-            creds = {"app_id": app_id, "cert_id": cert_id, "dev_id": dev_id}
+            callback_base_url = str(body.get("callback_base_url") or "").strip().rstrip("/")
+            if callback_base_url:
+                if not callback_base_url.startswith(("http://", "https://")):
+                    return fail("授权回调基址需以 http:// 或 https:// 开头", 42201, 422)
+                config["callback_base_url"] = callback_base_url
+            from app.services.ebay_policies import EBAY_LISTING_CONFIG_KEYS
+
+            creds = {
+                "app_id": app_id,
+                "cert_id": cert_id,
+                "dev_id": dev_id,
+                "environment_snapshots": {
+                    environment: {
+                        "app_id": app_id,
+                        "cert_id": cert_id,
+                        "dev_id": dev_id,
+                        "ru_name": str(config.get("ru_name") or ""),
+                        "callback_base_url": str(config.get("callback_base_url") or ""),
+                        "user_refresh_token": "",
+                        **{key: str(config.get(key) or "") for key in EBAY_LISTING_CONFIG_KEYS},
+                    }
+                },
+            }
             credentials_hint = mask_secret(app_id)
             default_currency, default_market = "USD", "US"
         elif platform_code == "fen95":
@@ -1887,24 +1946,88 @@ def _register_publishing(bp: Blueprint) -> None:
                 return fail(str(exc), 42203, 422)
 
         if platform.code == "ebay":
-            app_id = str(body.get("app_id") or "").strip() or str(creds.get("app_id") or "")
-            cert_id = str(body.get("cert_id") or "").strip() or str(creds.get("cert_id") or "")
-            dev_id = str(body.get("dev_id") or "").strip() or str(creds.get("dev_id") or "")
+            from app.services.ebay_policies import EBAY_LISTING_CONFIG_KEYS
+
+            current_environment = str(config.get("environment") or "sandbox").strip().lower()
+            switching = environment != current_environment
+            snapshots = creds.get("environment_snapshots")
+            snapshots = dict(snapshots) if isinstance(snapshots, dict) else {}
+            # 切换前先把当前环境的凭据 / RuName / 回调基址 / 刊登配置 / 卖家 token 存成快照
+            snapshots[current_environment] = {
+                "app_id": str(creds.get("app_id") or ""),
+                "cert_id": str(creds.get("cert_id") or ""),
+                "dev_id": str(creds.get("dev_id") or ""),
+                "ru_name": str(config.get("ru_name") or ""),
+                "callback_base_url": str(config.get("callback_base_url") or ""),
+                "user_refresh_token": str(creds.get("user_refresh_token") or ""),
+                **{key: str(config.get(key) or "") for key in EBAY_LISTING_CONFIG_KEYS},
+            }
+            previous = snapshots.get(environment)
+            previous = previous if isinstance(previous, dict) else {}
+
+            def _environment_field(name: str, fallback: str) -> str:
+                value = str(body.get(name) or "").strip()
+                if value:
+                    return value
+                if switching:
+                    return str(previous.get(name) or "")
+                return fallback
+
+            app_id = _environment_field("app_id", str(creds.get("app_id") or ""))
+            cert_id = _environment_field("cert_id", str(creds.get("cert_id") or ""))
+            dev_id = _environment_field("dev_id", str(creds.get("dev_id") or ""))
             if not app_id or not cert_id:
                 return fail("App ID 与 Cert ID 必填", 42201, 422)
             if (env_error := _validate_ebay_environment(environment, app_id, cert_id)) is not None:
                 return fail(env_error, 42201, 422)
-            if "ru_name" in body:
-                config["ru_name"] = str(body.get("ru_name") or "").strip()
-            config = _merge_ebay_account_listing_config(config, body)
+            config["ru_name"] = _environment_field("ru_name", str(config.get("ru_name") or ""))
+            if "callback_base_url" in body:
+                callback_base_url = str(body.get("callback_base_url") or "").strip().rstrip("/")
+                if callback_base_url and not callback_base_url.startswith(("http://", "https://")):
+                    return fail("授权回调基址需以 http:// 或 https:// 开头", 42201, 422)
+                if callback_base_url:
+                    config["callback_base_url"] = callback_base_url
+                else:
+                    config.pop("callback_base_url", None)
+            elif switching and str(previous.get("callback_base_url") or "").strip():
+                config["callback_base_url"] = str(previous.get("callback_base_url") or "").strip()
+            if switching:
+                # 沙箱与生产环境的刊登配置互不覆盖：切换时以目标环境快照为底
+                for key in EBAY_LISTING_CONFIG_KEYS:
+                    config.pop(key, None)
+            for key in EBAY_LISTING_CONFIG_KEYS:
+                if key in body:
+                    value = str(body.get(key) or "").strip()
+                    if value:
+                        config[key] = value
+                    else:
+                        config.pop(key, None)
+                elif switching and str(previous.get(key) or "").strip():
+                    config[key] = str(previous.get(key) or "").strip()
             creds.update({"app_id": app_id, "cert_id": cert_id})
             if dev_id:
                 creds["dev_id"] = dev_id
-            if environment != str(config.get("environment") or "sandbox").strip().lower():
-                # 卖家 token 与环境绑定，切换环境后需重新授权
-                creds.pop("user_refresh_token", None)
+            elif switching:
+                creds.pop("dev_id", None)
+            if switching:
+                # 卖家 token 与环境绑定：切到目标环境时恢复该环境 token，否则需重新授权
+                saved_token = str(previous.get("user_refresh_token") or "")
+                if saved_token:
+                    creds["user_refresh_token"] = saved_token
+                else:
+                    creds.pop("user_refresh_token", None)
                 account.token_expires_at = None
                 account.health_status = "unknown"
+            snapshots[environment] = {
+                "app_id": app_id,
+                "cert_id": cert_id,
+                "dev_id": str(creds.get("dev_id") or ""),
+                "ru_name": str(config.get("ru_name") or ""),
+                "callback_base_url": str(config.get("callback_base_url") or ""),
+                "user_refresh_token": str(creds.get("user_refresh_token") or ""),
+                **{key: str(config.get(key) or "") for key in EBAY_LISTING_CONFIG_KEYS},
+            }
+            creds["environment_snapshots"] = snapshots
             credentials_hint = mask_secret(app_id)
         elif platform.code == "fen95":
             base_url = str(body.get("base_url") or "").strip().rstrip("/")
@@ -2367,18 +2490,48 @@ def _register_publishing(bp: Blueprint) -> None:
         except EbayOpenError as exc:
             return fail(str(exc), 42201, 422)
         public_base = str(current_app.config.get("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
-        if public_base:
-            callback = f"{public_base}/api/v1/platforms/ebay/oauth/callback"
-        else:
-            host = (flask_request.host_url or "http://127.0.0.1:5000/").rstrip("/")
-            callback = f"{host}/api/v1/platforms/ebay/oauth/callback"
+        if not public_base:
+            public_base = (flask_request.host_url or "http://127.0.0.1:5000/").rstrip("/")
+        account_config = account.config if isinstance(account.config, dict) else {}
+        active_environment = str(account_config.get("environment") or client.environment or "sandbox").strip().lower()
+        from app.common.credentials import CredentialError, decrypt_credentials
+
+        creds: dict = {}
+        if account.credentials_ciphertext:
+            try:
+                creds = decrypt_credentials(account.credentials_ciphertext) or {}
+            except CredentialError:
+                creds = {}
+        snapshots = creds.get("environment_snapshots")
+        snapshots = snapshots if isinstance(snapshots, dict) else {}
+
+        def _environment_setup(env: str) -> dict:
+            if env == active_environment:
+                ru_name = str(account_config.get("ru_name") or client.ru_name or "")
+                base = str(account_config.get("callback_base_url") or "").strip().rstrip("/") or public_base
+                authorized = bool(creds.get("user_refresh_token"))
+            else:
+                snap = snapshots.get(env)
+                snap = snap if isinstance(snap, dict) else {}
+                ru_name = str(snap.get("ru_name") or "")
+                base = str(snap.get("callback_base_url") or "").strip().rstrip("/") or public_base
+                authorized = bool(snap.get("user_refresh_token"))
+            return {
+                "ru_name": ru_name,
+                "callback_base_url": base,
+                "callback_url": f"{base}/api/v1/platforms/ebay/oauth/callback",
+                "user_authorized": authorized,
+            }
+
+        environments = {env: _environment_setup(env) for env in ("sandbox", "production")}
         payload = {
             "account_id": account.id,
             "ru_name": client.ru_name,
             "environment": client.environment,
-            "callback_url": callback,
+            "callback_url": environments[active_environment]["callback_url"],
+            "environments": environments,
             "oauth_success_redirect": current_app.config.get("EBAY_OAUTH_SUCCESS_URL"),
-            "hint": "在 eBay Developer → User Tokens 中将 RuName 的 Auth Accepted URL 设为 callback_url（与本地/API 公网一致）。",
+            "hint": "沙箱与生产环境的 RuName 和回调地址互相独立：在 eBay Developer → User Tokens 中将对应环境 RuName 的 Auth Accepted URL 设为该环境的回调地址。",
         }
         include_policies = (
             str(flask_request.args.get("policies") or "").lower() in {"1", "true", "yes"}

@@ -47,10 +47,18 @@ type EbayListingSetup = {
   >
   policies: { fulfillment: EbayPolicyOption[]; payment: EbayPolicyOption[]; return: EbayPolicyOption[] }
 }
+type EbayEnvironmentSetup = {
+  ru_name: string
+  callback_base_url: string
+  callback_url: string
+  user_authorized: boolean
+}
+
 type EbaySetup = {
   callback_url: string
   ru_name: string
   environment?: string
+  environments?: Record<string, EbayEnvironmentSetup>
   oauth_success_redirect: string
   hint: string
   ebay_listing_setup?: EbayListingSetup
@@ -67,6 +75,7 @@ type AccountFormState = {
   cert_id: string
   dev_id: string
   ru_name: string
+  callback_base_url: string
   base_url: string
   token: string
   webhook_secret: string
@@ -257,6 +266,16 @@ function buildEbayListingSetupFromBootstrap(data: EbayBootstrapResult): EbayList
     },
   }
 }
+type AccountEnvironment = {
+  app_id: string
+  cert_id: string
+  dev_id: string
+  ru_name: string
+  callback_base_url: string
+  user_authorized: boolean
+  listing: Record<string, string>
+}
+
 type AccountConfig = {
   id: number
   shop_name: string
@@ -281,6 +300,7 @@ type AccountConfig = {
   }
   config_items: { key: string; label: string; value: string }[]
   ebay_listing_setup?: EbayListingSetup
+  environments?: Record<string, AccountEnvironment> | null
 }
 
 function environmentLabel(value: string | null | undefined) {
@@ -318,7 +338,8 @@ export function PlatformWorkspace() {
   const [listingSetup, setListingSetup] = useState<EbayListingSetup | null>(null)
   const [detailListingSetup, setDetailListingSetup] = useState<EbayListingSetup | null>(null)
   const [listingSetupLoading, setListingSetupLoading] = useState(false)
-  const [maskedCredentials, setMaskedCredentials] = useState<{ appId: string | null; certId: string | null; devId: string | null; token: string | null; webhookSecret: string | null; erpSecret: string | null; merchantSecret: string | null }>({ appId: null, certId: null, devId: null, token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
+  const [maskedCredentials, setMaskedCredentials] = useState<{ token: string | null; webhookSecret: string | null; erpSecret: string | null; merchantSecret: string | null }>({ token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
+  const [environmentConfigs, setEnvironmentConfigs] = useState<Record<string, AccountEnvironment>>({})
   const [form, setForm] = useState<AccountFormState>({
     platform_code: "ebay",
     shop_name: "",
@@ -330,6 +351,7 @@ export function PlatformWorkspace() {
     cert_id: "",
     dev_id: "",
     ru_name: "",
+    callback_base_url: "",
     base_url: "",
     token: "",
     webhook_secret: "",
@@ -543,7 +565,8 @@ export function PlatformWorkspace() {
     setEditingId(null)
     setFormSaving(false)
     setListingSetup(null)
-    setMaskedCredentials({ appId: null, certId: null, devId: null, token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
+    setMaskedCredentials({ token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
+    setEnvironmentConfigs({})
     setForm({
       platform_code: "ebay",
       shop_name: "",
@@ -555,6 +578,7 @@ export function PlatformWorkspace() {
       cert_id: "",
       dev_id: "",
       ru_name: "",
+      callback_base_url: "",
       base_url: "",
       token: "",
       webhook_secret: "",
@@ -603,14 +627,12 @@ export function PlatformWorkspace() {
       const row = result.data
       const credItem = (label: string) => row.credentials.items.find((item) => item.label === label)?.value ?? null
       setMaskedCredentials({
-        appId: credItem("App ID"),
-        certId: credItem("Cert ID"),
-        devId: credItem("Dev ID"),
         token: credItem("Token"),
         webhookSecret: credItem("Webhook Secret"),
         erpSecret: credItem("ERP 密钥"),
         merchantSecret: credItem("商家密钥"),
       })
+      setEnvironmentConfigs(row.environments ?? {})
       setEditAuthorized(row.credentials.user_authorized)
       if (setupResult && setupResult.code === 0 && setupResult.data) setEditSetup(setupResult.data)
       setForm({
@@ -620,10 +642,11 @@ export function PlatformWorkspace() {
         external_shop_id: row.external_shop_id,
         market: row.market || "",
         currency: row.currency || "",
-        app_id: "",
-        cert_id: "",
-        dev_id: "",
+        app_id: credItem("App ID") ?? "",
+        cert_id: credItem("Cert ID") ?? "",
+        dev_id: credItem("Dev ID") ?? "",
         ru_name: configItemValue(row.config_items, "ru_name"),
+        callback_base_url: configItemValue(row.config_items, "callback_base_url"),
         base_url: configItemValue(row.config_items, "base_url"),
         token: "",
         webhook_secret: "",
@@ -644,6 +667,26 @@ export function PlatformWorkspace() {
       toast.error("无法加载店铺配置")
       setFormOpen(false)
     }
+  }
+
+  function switchEnvironment(next: string) {
+    if (next === form.environment) return
+    const target = environmentConfigs[next]
+    setForm((current) => ({
+      ...current,
+      environment: next,
+      app_id: target?.app_id ?? "",
+      cert_id: target?.cert_id ?? "",
+      dev_id: target?.dev_id ?? "",
+      ru_name: target?.ru_name ?? "",
+      callback_base_url: target?.callback_base_url ?? "",
+      category_id: target?.listing?.category_id ?? "",
+      fulfillment_policy_id: target?.listing?.fulfillment_policy_id ?? "",
+      payment_policy_id: target?.listing?.payment_policy_id ?? "",
+      return_policy_id: target?.listing?.return_policy_id ?? "",
+    }))
+    setEditAuthorized(Boolean(target?.user_authorized))
+    setListingSetup(null)
   }
 
   async function submitAccountForm(event: FormEvent<HTMLFormElement>) {
@@ -681,6 +724,7 @@ export function PlatformWorkspace() {
       payload.platform_code = "ebay"
       payload.market = form.market.trim()
       payload.ru_name = form.ru_name.trim()
+      payload.callback_base_url = form.callback_base_url.trim()
       if (form.app_id.trim()) payload.app_id = form.app_id.trim()
       if (form.cert_id.trim()) payload.cert_id = form.cert_id.trim()
       if (form.dev_id.trim()) payload.dev_id = form.dev_id.trim()
@@ -719,6 +763,18 @@ export function PlatformWorkspace() {
       setFormSaving(false)
     }
   }
+
+  const environmentChanged =
+    editingId !== null &&
+    form.platform_code === "ebay" &&
+    Boolean(editSetup?.environment) &&
+    form.environment !== editSetup?.environment
+
+  const activeEnvSetup = editSetup?.environments?.[form.environment] ?? null
+  const callbackBasePreview = form.callback_base_url.trim().replace(/\/+$/, "")
+  const callbackUrl = callbackBasePreview
+    ? `${callbackBasePreview}/api/v1/platforms/ebay/oauth/callback`
+    : activeEnvSetup?.callback_url || editSetup?.callback_url || ""
 
   return (
     <div className="space-y-5">
@@ -1015,7 +1071,7 @@ export function PlatformWorkspace() {
                   <select
                     id="account-environment"
                     value={form.environment}
-                    onChange={(event) => setForm((current) => ({ ...current, environment: event.target.value }))}
+                    onChange={(event) => switchEnvironment(event.target.value)}
                     className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <option value="sandbox">沙箱环境（Sandbox）</option>
@@ -1100,7 +1156,7 @@ export function PlatformWorkspace() {
                       id="account-app-id"
                       value={form.app_id}
                       onChange={(event) => setForm((current) => ({ ...current, app_id: event.target.value }))}
-                      placeholder={maskedCredentials.appId || "App ID"}
+                      placeholder="App ID"
                     />
                   </div>
                   <div className="space-y-2">
@@ -1109,7 +1165,7 @@ export function PlatformWorkspace() {
                       id="account-cert-id"
                       value={form.cert_id}
                       onChange={(event) => setForm((current) => ({ ...current, cert_id: event.target.value }))}
-                      placeholder={maskedCredentials.certId || "Cert ID"}
+                      placeholder="Cert ID"
                     />
                   </div>
                   <div className="space-y-2 sm:col-span-2">
@@ -1118,7 +1174,7 @@ export function PlatformWorkspace() {
                       id="account-dev-id"
                       value={form.dev_id}
                       onChange={(event) => setForm((current) => ({ ...current, dev_id: event.target.value }))}
-                      placeholder={maskedCredentials.devId || "Dev ID"}
+                      placeholder="Dev ID"
                     />
                   </div>
                 </div>
@@ -1130,7 +1186,7 @@ export function PlatformWorkspace() {
                 setForm={setForm}
                 setup={listingSetup}
                 loading={listingSetupLoading}
-                canDetect={editAuthorized && editingId !== null}
+                canDetect={editAuthorized && editingId !== null && !environmentChanged}
                 onDetect={() => (editingId ? void fetchEbayListingSetup(editingId).then((row) => row && setListingSetup(row)) : undefined)}
                 onBootstrap={
                   editingId && canAuthorize
@@ -1158,21 +1214,27 @@ export function PlatformWorkspace() {
                 </p>
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
                   <div className="space-y-2">
-                    <Label htmlFor="account-token">Token</Label>
+                    <Label htmlFor="account-token">
+                      Token
+                      {maskedCredentials.token ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                    </Label>
                     <Input
                       id="account-token"
                       value={form.token}
                       onChange={(event) => setForm((current) => ({ ...current, token: event.target.value }))}
-                      placeholder={maskedCredentials.token || "pat_xxx"}
+                      placeholder="pat_xxx"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="account-webhook-secret">Webhook Secret（可选）</Label>
+                    <Label htmlFor="account-webhook-secret">
+                      Webhook Secret（可选）
+                      {maskedCredentials.webhookSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                    </Label>
                     <Input
                       id="account-webhook-secret"
                       value={form.webhook_secret}
                       onChange={(event) => setForm((current) => ({ ...current, webhook_secret: event.target.value }))}
-                      placeholder={maskedCredentials.webhookSecret || "订单推送签名密钥"}
+                      placeholder="订单推送签名密钥"
                     />
                   </div>
                 </div>
@@ -1205,21 +1267,27 @@ export function PlatformWorkspace() {
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="account-erp-secret">ERP 密钥</Label>
+                    <Label htmlFor="account-erp-secret">
+                      ERP 密钥
+                      {maskedCredentials.erpSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                    </Label>
                     <Input
                       id="account-erp-secret"
                       value={form.erp_secret}
                       onChange={(event) => setForm((current) => ({ ...current, erp_secret: event.target.value }))}
-                      placeholder={maskedCredentials.erpSecret ? `已保存 ${maskedCredentials.erpSecret}，留空不修改` : "ERP 密钥"}
+                      placeholder="ERP 密钥"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="account-merchant-secret">商家密钥</Label>
+                    <Label htmlFor="account-merchant-secret">
+                      商家密钥
+                      {maskedCredentials.merchantSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                    </Label>
                     <Input
                       id="account-merchant-secret"
                       value={form.merchant_secret}
                       onChange={(event) => setForm((current) => ({ ...current, merchant_secret: event.target.value }))}
-                      placeholder={maskedCredentials.merchantSecret ? `已保存 ${maskedCredentials.merchantSecret}，留空不修改` : "商家入驻后由 95 分下发"}
+                      placeholder="商家入驻后由 95 分下发"
                     />
                   </div>
                 </div>
@@ -1238,11 +1306,23 @@ export function PlatformWorkspace() {
                     {editAuthorized ? "已授权" : "未授权"}
                   </span>
                 </div>
-                {editSetup?.callback_url ? (
+                <div className="mt-3 space-y-1.5">
+                  <Label htmlFor="account-callback-base" className="text-xs">授权回调基址（可选）</Label>
+                  <Input
+                    id="account-callback-base"
+                    value={form.callback_base_url}
+                    onChange={(event) => setForm((current) => ({ ...current, callback_base_url: event.target.value }))}
+                    placeholder="留空使用系统默认公网地址"
+                  />
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    {environmentLabel(form.environment)}的 RuName 与回调基址独立保存；回调接口 = 基址 + /api/v1/platforms/ebay/oauth/callback。
+                  </p>
+                </div>
+                {callbackUrl ? (
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>回调地址（填到 eBay Developer）：</span>
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{editSetup.callback_url}</code>
-                    <a href={editSetup.callback_url} className="inline-flex items-center gap-1 underline" target="_blank" rel="noreferrer">
+                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{callbackUrl}</code>
+                    <a href={callbackUrl} className="inline-flex items-center gap-1 underline" target="_blank" rel="noreferrer">
                       打开
                       <ExternalLink className="size-3" />
                     </a>
@@ -1253,7 +1333,11 @@ export function PlatformWorkspace() {
                 ) : null}
                 {canAuthorize ? (
                   <div className="mt-3 space-y-2">
-                    {editAuthorized ? (
+                    {environmentChanged ? (
+                      <p className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-400">
+                        已切换到{environmentLabel(form.environment)}，请先保存配置，再完成该环境的卖家授权。
+                      </p>
+                    ) : editAuthorized ? (
                       <p className="text-[11px] leading-relaxed text-muted-foreground">
                         Scope 变更或 Token 失效时，保存配置后也可直接重新授权（无需清空凭据）。
                       </p>
@@ -1262,11 +1346,11 @@ export function PlatformWorkspace() {
                       type="button"
                       size="sm"
                       variant="outline"
-                      disabled={connecting}
+                      disabled={connecting || environmentChanged}
                       onClick={() => void connectEbay(editingId)}
                     >
                       {connecting ? <Loader2 className="size-4 animate-spin" /> : null}
-                      {editAuthorized ? "重新授权" : "卖家授权"}
+                      {editAuthorized && !environmentChanged ? "重新授权" : "卖家授权"}
                     </Button>
                   </div>
                 ) : null}

@@ -9,6 +9,9 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from app.services.product_image_update import (
+    attach_image_by_key as _attach_image_by_key,
+    delete_image_files_by_keys as _delete_image_files_by_keys,
+    parse_image_id_list as _parse_image_id_list,
     read_upload_image as _read_upload_image,
     read_upload_images as _read_upload_images,
     store_detail_images as _store_detail_images,
@@ -16,7 +19,10 @@ from app.services.product_image_update import (
 )
 from app.services.product_media_storage import (
     StoredProductImage,
+    parse_upload_object_key,
+    public_image_url,
     revert_stored_image,
+    store_upload_image,
 )
 
 from flask import Blueprint, g, request
@@ -156,15 +162,43 @@ def _product_profile(payload: dict) -> dict | None:
     return profile if isinstance(profile, dict) else None
 
 
+def _parse_image_keys(raw: Any) -> tuple[list[str], str | None]:
+    """解析先上传图片的对象键列表（数组或 JSON 字符串），去重且保序。"""
+    if raw in (None, ""):
+        return [], None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return [], "图片参数格式无效"
+    if not isinstance(raw, (list, tuple)):
+        return [], "图片参数格式无效"
+    keys: list[str] = []
+    for item in raw:
+        key = str(item or "").strip()
+        if not key:
+            continue
+        if parse_upload_object_key(key) is None:
+            return [], "图片引用无效，请重新上传"
+        if key not in keys:
+            keys.append(key)
+    return keys, None
+
+
 def _sync_procurement_product(
     order: ProcurementOrder,
     payload: dict,
     image: tuple[bytes, str, str] | None,
     detail_images: list[tuple[bytes, str, str]] | None = None,
-) -> list[StoredProductImage]:
+    *,
+    image_key: str | None = None,
+    image_keys: list[str] | None = None,
+    remove_ids: list[int] | None = None,
+) -> tuple[list[StoredProductImage], list[str]]:
     """编辑采购单时，把同一套商品资料写回商品。空字段会清掉，不再保留旧值。
 
-    返回本次新写入的图片（用于失败回滚）。image 替换主图，detail_images 追加为细节图。
+    返回本次新写入的图片（用于失败回滚）和已删除图片的对象键（提交成功后清理文件）。
+    image/image_key 替换主图，detail_images/image_keys 追加细节图，remove_ids 删除指定图片。
     """
     product = db.session.get(Product, order.product_id)
     if product is None:
@@ -207,6 +241,34 @@ def _sync_procurement_product(
                 if sale_price is None:
                     raise ValueError("参考售价必须为非负数字")
                 sku.sale_price = sale_price
+    removed_keys: list[str] = []
+    if remove_ids:
+        rows = db.session.scalars(
+            select(ProductImage).where(
+                ProductImage.product_id == product.id, ProductImage.id.in_(remove_ids)
+            )
+        ).all()
+        found = {row.id for row in rows}
+        if any(target not in found for target in remove_ids):
+            raise ValueError("待删除的图片不存在或已被删除")
+        removed_primary = any(row.is_primary for row in rows)
+        for row in rows:
+            if row.object_key:
+                removed_keys.append(row.object_key)
+            db.session.delete(row)
+        db.session.flush()
+        # 删除主图且本次没有上传新主图时，自动把剩余图片中排序最前的一张提升为主图
+        if removed_primary and image is None and not image_key:
+            candidate = db.session.scalar(
+                select(ProductImage)
+                .where(ProductImage.product_id == product.id)
+                .order_by(ProductImage.sort_order, ProductImage.id)
+            )
+            if candidate is not None:
+                candidate.is_primary = True
+                candidate.image_role = "primary"
+                candidate.sort_order = 0
+                db.session.flush()
     written: list[StoredProductImage] = []
     if image is not None:
         data, mime, suffix = image
@@ -216,10 +278,20 @@ def _sync_procurement_product(
             current.is_primary = False
         db.session.flush()
         written.append(_store_primary_image(product, data, mime, suffix))
+    elif image_key:
+        for current in db.session.scalars(
+            select(ProductImage).where(ProductImage.product_id == product.id, ProductImage.is_primary.is_(True))
+        ).all():
+            current.is_primary = False
+        db.session.flush()
+        _attach_image_by_key(product, image_key)
     if detail_images:
         written.extend(_store_detail_images(product, detail_images))
+    elif image_keys:
+        for key in image_keys:
+            _attach_image_by_key(product, key)
     product.updated_by = _actor_id()
-    return written
+    return written, removed_keys
 
 
 def _create_product_from_image(
@@ -505,6 +577,49 @@ def register_procurement_routes(bp: Blueprint) -> None:
             }
         )
 
+    @bp.post("/media/images")
+    @permission_required("menu.procurement", "menu.products", mode="any")
+    def upload_media_image():
+        """先上传图片拿对象键，再在采购/商品提交里用 image_key / image_keys 引用。"""
+        upload = request.files.get("image")
+        if upload is None or not getattr(upload, "filename", ""):
+            return fail("请选择图片", 42201, 422)
+        parsed = _read_upload_image(upload)
+        if isinstance(parsed, str):
+            return fail(parsed, 42201, 422)
+        data, mime, suffix = parsed
+        try:
+            stored = store_upload_image(data, mime, suffix)
+        except ValueError as exc:
+            return fail(str(exc), 42201, 422)
+        return ok(
+            {
+                "key": stored.object_key,
+                "url": public_image_url(stored.object_key),
+                "mime": mime,
+                "size": len(data),
+            }
+        )
+
+    @bp.delete("/media/images")
+    @permission_required("menu.procurement", "menu.products", mode="any")
+    def delete_media_image():
+        """删除未被引用的草稿图（前端移除已选图片时清理远端对象）。"""
+        payload = request.get_json(silent=True) or {}
+        key = str(payload.get("key") or request.args.get("key") or "").strip()
+        if parse_upload_object_key(key) is None:
+            return fail("图片引用无效", 42201, 422)
+        referenced = db.session.scalar(
+            select(ProductImage.id).where(ProductImage.object_key == key)
+        )
+        if referenced is not None:
+            return ok({"deleted": False})  # 已挂到商品上的图片不清理
+        try:
+            revert_stored_image(StoredProductImage(object_key=key))
+        except Exception:
+            return fail("图片删除失败，请稍后重试", 50001, 500)
+        return ok({"deleted": True})
+
     @bp.post("/procurements")
     @permission_required("procurement.create")
     def create_procurement():
@@ -534,6 +649,15 @@ def register_procurement_routes(bp: Blueprint) -> None:
         # 未单独上传主图时，第一张细节图兜底为主图
         if image is None and detail_images:
             image, detail_images = detail_images[0], detail_images[1:]
+        image_key = str(payload.get("image_key") or "").strip() or None
+        if image_key is not None and parse_upload_object_key(image_key) is None:
+            return fail("图片引用无效，请重新上传", 42201, 422)
+        image_keys, error = _parse_image_keys(payload.get("image_keys"))
+        if error is not None:
+            return fail(error, 42201, 422)
+        # 未指定主图时，第一张先上传的草稿图兜底为主图
+        if image is None and image_key is None and image_keys:
+            image_key, image_keys = image_keys[0], image_keys[1:]
 
         product = None
         sku = None
@@ -554,7 +678,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 return fail(error, 42201, 422)
         else:
             create_title = str(payload.get("title") or "").strip()
-            if image is None:
+            if image is None and image_key is None:
                 return fail("请上传商品图片，或选择已有商品", 42201, 422)
             if not create_title:
                 return fail("请填写商品名称", 42201, 422)
@@ -630,8 +754,13 @@ def register_procurement_routes(bp: Blueprint) -> None:
             if image is not None:
                 data, mime, suffix = image
                 written_images.append(_store_primary_image(product, data, mime, suffix))
+            elif image_key:
+                _attach_image_by_key(product, image_key)
             if detail_images:
                 written_images.extend(_store_detail_images(product, detail_images))
+            elif image_keys:
+                for key in image_keys:
+                    _attach_image_by_key(product, key)
             procurement_no = _generate_procurement_no()
             if procurement_no is None:
                 raise ValueError("生成采购单号失败，请重试")
@@ -777,6 +906,9 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 if image_index < 0 or image_index >= len(image_payloads):
                     return fail(f"第 {index} 行缺少对应商品图", 42201, 422)
                 image = image_payloads[image_index]
+            image_key = str(item.get("image_key") or "").strip() or None
+            if image_key is not None and parse_upload_object_key(image_key) is None:
+                return fail(f"第 {index} 行图片引用无效，请重新上传", 42201, 422)
 
             product = None
             sku = None
@@ -800,7 +932,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 seen_products.add(product.id)
             else:
                 create_title = str(item.get("title") or "").strip()
-                if image is None:
+                if image is None and image_key is None:
                     return fail(f"第 {index} 行请选择已有商品，或上传一张商品图", 42201, 422)
                 if not create_title:
                     return fail(f"第 {index} 行请填写商品名称", 42201, 422)
@@ -820,6 +952,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
                     "quantity": quantity,
                     "unit_cost": unit_cost,
                     "image": image,
+                    "image_key": image_key,
                 }
             )
 
@@ -845,6 +978,8 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 if row["image"] is not None:
                     data, mime, suffix = row["image"]
                     written_images.append(_store_primary_image(product, data, mime, suffix))
+                elif row["image_key"]:
+                    _attach_image_by_key(product, row["image_key"])
                 procurement_no = _generate_procurement_no()
                 if procurement_no is None:
                     raise ValueError("生成采购单号失败，请重试")
@@ -930,6 +1065,15 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 return fail(parsed_image, 42201, 422)
             image = parsed_image
         detail_images, error = _read_upload_images(detail_uploads)
+        if error is not None:
+            return fail(error, 42201, 422)
+        image_key = str(payload.get("image_key") or "").strip() or None
+        if image_key is not None and parse_upload_object_key(image_key) is None:
+            return fail("图片引用无效，请重新上传", 42201, 422)
+        image_keys, error = _parse_image_keys(payload.get("image_keys"))
+        if error is not None:
+            return fail(error, 42201, 422)
+        remove_image_ids, error = _parse_image_id_list(payload.get("remove_image_ids"))
         if error is not None:
             return fail(error, 42201, 422)
         changes: dict[str, Any] = {}
@@ -1061,9 +1205,27 @@ def register_procurement_routes(bp: Blueprint) -> None:
         order.total_cost = _money(order.unit_cost * order.quantity)
         order.updated_by = _actor_id()
         written_images: list[StoredProductImage] = []
+        deleted_image_keys: list[str] = []
         try:
-            written_images = _sync_procurement_product(order, payload, image, detail_images)
-            if changes or payload.get("title") or _product_profile(payload) or image is not None or detail_images:
+            written_images, deleted_image_keys = _sync_procurement_product(
+                order,
+                payload,
+                image,
+                detail_images,
+                image_key=image_key,
+                image_keys=image_keys,
+                remove_ids=remove_image_ids,
+            )
+            if (
+                changes
+                or payload.get("title")
+                or _product_profile(payload)
+                or image is not None
+                or detail_images
+                or image_key
+                or image_keys
+                or remove_image_ids
+            ):
                 record_event(
                     "procurement",
                     order.id,
@@ -1083,6 +1245,11 @@ def register_procurement_routes(bp: Blueprint) -> None:
             for stored in written_images:
                 revert_stored_image(stored)
             return fail("保存采购单失败", 40901, 409)
+        if deleted_image_keys:
+            try:
+                _delete_image_files_by_keys(deleted_image_keys)
+            except Exception:  # 文件清理失败不影响本次修改
+                pass
         return ok(_load_order_snapshot(order.id))
 
     @bp.post("/procurements/<int:order_id>/receive")

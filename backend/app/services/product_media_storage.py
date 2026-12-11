@@ -12,6 +12,7 @@ from urllib.parse import quote
 from flask import Response, current_app, has_app_context, has_request_context, redirect, request, send_file
 
 COS_OBJECT_KEY_PREFIX = "cos:"
+UPLOAD_OBJECT_DIR = "drafts"
 _ALLOWED_DRIVERS = frozenset({"local", "cos", "both"})
 
 
@@ -378,6 +379,81 @@ def store_product_image(
         raise ValueError("COS 存储未生成对象键，请检查 COS 配置与后端是否已重启")
 
     return StoredProductImage(object_key=object_key, local_path=local_path, cos_key=cos_key)
+
+
+def store_upload_image(payload: bytes, mime: str, suffix: str) -> StoredProductImage:
+    """先上传后引用：按内容寻址存入 drafts/，提交采购单时再传对象键引用。"""
+    driver = default_storage_driver()
+    digest = hashlib.sha256(payload).hexdigest()
+    relative = f"{UPLOAD_OBJECT_DIR}/{digest}{suffix}"
+    local_path: Path | None = None
+    cos_key: str | None = None
+    object_key = relative
+
+    if driver in ("local", "both"):
+        root = local_media_root()
+        local_path = (root / relative).resolve()
+        if not local_path.is_relative_to(root):
+            raise ValueError("图片路径无效")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(payload)
+
+    if driver in ("cos", "both"):
+        if not _cos_configured():
+            if driver == "cos":
+                raise ValueError("COS 未配置，无法上传到对象存储")
+        else:
+            cos_key = f"{_key_prefix()}{relative}"
+            _upload_cos(cos_key, payload, mime)
+            if driver == "cos":
+                object_key = f"{COS_OBJECT_KEY_PREFIX}{cos_key}"
+
+    if driver == "cos" and not is_cos_object_key(object_key):
+        raise ValueError("COS 存储未生成对象键，请检查 COS 配置与后端是否已重启")
+
+    return StoredProductImage(object_key=object_key, local_path=local_path, cos_key=cos_key)
+
+
+def parse_upload_object_key(object_key: str) -> tuple[str, str] | None:
+    """草稿图对象键 → (sha256, 后缀)；不是 drafts/ 下的键返回 None。"""
+    relative = local_relative_key(object_key)
+    prefix = f"{UPLOAD_OBJECT_DIR}/"
+    if not relative.startswith(prefix):
+        return None
+    name = relative[len(prefix):]
+    stem, dot, suffix = name.rpartition(".")
+    if not dot or suffix not in {"jpg", "png", "webp"} or len(stem) != 64:
+        return None
+    try:
+        int(stem, 16)
+    except ValueError:
+        return None
+    return stem, f".{suffix}"
+
+
+def stat_upload_image(object_key: str) -> tuple[int, str] | None:
+    """草稿图的 (字节数, MIME)；不存在或不是草稿键时返回 None。"""
+    parsed = parse_upload_object_key(object_key)
+    if parsed is None:
+        return None
+    _, suffix = parsed
+    mime = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}[suffix]
+    path = local_file_path(object_key)
+    if path is not None and path.is_file():
+        return path.stat().st_size, mime
+    cos_key = cos_object_key_for(object_key)
+    if cos_key and _cos_configured():
+        try:
+            client = _cos_client()
+            bucket = str(_cos_block()["bucket"]).strip()
+            head = client.head_object(Bucket=bucket, Key=cos_key)
+            size = int(head.get("Content-Length") or 0)
+        except Exception:
+            return None
+        if size <= 0:
+            return None
+        return size, mime
+    return None
 
 
 def sync_local_product_images_to_cos(*, dry_run: bool = False) -> dict[str, int]:

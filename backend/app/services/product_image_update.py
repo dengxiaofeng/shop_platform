@@ -15,7 +15,9 @@ from app.services.product_media_storage import (
     default_storage_driver,
     is_cos_object_key,
     local_file_path,
+    parse_upload_object_key,
     revert_stored_image,
+    stat_upload_image,
     store_product_image,
 )
 
@@ -129,6 +131,52 @@ def store_detail_images(
     for data, mime, suffix in images:
         written.append(store_primary_image(product, data, mime, suffix))
     return written
+
+
+def attach_image_by_key(product: Product, object_key: str) -> None:
+    """把先上传的草稿图挂为商品图（商品无主图时自动成为主图）。
+
+    与 store_primary_image 的落库规则一致，但不再上传文件；对象不存在或超出限制时抛 ValueError。
+    """
+    parsed = parse_upload_object_key(object_key)
+    if parsed is None:
+        raise ValueError("图片引用无效，请重新上传")
+    stat = stat_upload_image(object_key)
+    if stat is None:
+        raise ValueError("图片已失效，请重新上传")
+    size, mime = stat
+    if size > MAX_IMAGE_BYTES:
+        raise ValueError("单张图片不能超过 10 MB")
+    duplicate = db.session.scalar(
+        select(ProductImage.id).where(
+            ProductImage.product_id == product.id, ProductImage.object_key == object_key
+        )
+    )
+    if duplicate is not None:
+        return
+    digest, _ = parsed
+    existing_primary = db.session.scalar(
+        select(ProductImage.id).where(
+            ProductImage.product_id == product.id, ProductImage.is_primary.is_(True)
+        )
+    )
+    max_sort = db.session.scalar(
+        select(func.max(ProductImage.sort_order)).where(ProductImage.product_id == product.id)
+    )
+    is_primary = existing_primary is None
+    db.session.add(
+        ProductImage(
+            product_id=product.id,
+            object_key=object_key,
+            sha256=digest,
+            mime_type=mime,
+            size_bytes=size,
+            image_role="primary" if is_primary else "detail",
+            sort_order=0 if is_primary else int(max_sort or 0) + 1,
+            is_primary=is_primary,
+        )
+    )
+    db.session.flush()
 
 
 def _demote_primary(images: dict[int, ProductImage]) -> None:

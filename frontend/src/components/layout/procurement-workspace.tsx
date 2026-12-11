@@ -35,7 +35,7 @@ type ProductDetail = {
   defects: string | unknown
   description: string | unknown
   sale_price: string | null
-  images?: { id: number; is_primary: boolean }[]
+  images?: { id: number; is_primary: boolean; url?: string | null }[]
   detail_images?: { url: string; label: string }[]
 }
 
@@ -109,7 +109,16 @@ type SupplierOption = {
 }
 
 type EditableStatus = "draft" | "ordered"
-type DetailImage = { key: string; file: File; url: string }
+type DetailImage = {
+  key: string
+  file: File
+  url: string
+  remoteKey: string | null
+  uploading: boolean
+  uploadError: boolean
+}
+type UploadedImage = { key: string; url: string | null; mime: string; size: number }
+type ExistingImage = { id: number; url: string | null; isPrimary: boolean }
 
 type DefectCheck = { item: string; status: string; detail: string | null }
 
@@ -225,6 +234,9 @@ type BatchLine = {
   unitCost: string
   imageFile: File | null
   imagePreview: string
+  imageKey: string | null
+  uploading: boolean
+  uploadError: boolean
   recognizing: boolean
   summary: string
   profile: ProductProfile | null
@@ -331,6 +343,27 @@ async function recognizeProductImage(file: File) {
   return { ...profileFromFields(response.data.fields, response.data.defects || null), error: response.data.error, mode: response.data.provider_mode }
 }
 
+// 先上传拿对象键，采购单提交时只带 image_key / image_keys，不再把图片挂在提交请求里
+async function uploadImageFile(file: File) {
+  const formData = new FormData()
+  formData.append("image", file)
+  const response = await apiForm<UploadedImage>("/media/images", formData)
+  if (response.code !== 0 || !response.data) {
+    throw new Error(response.message || "图片上传失败")
+  }
+  return response.data
+}
+
+// 移除已选图片时清理远端草稿；已挂到商品上的引用由后端跳过删除
+async function deleteDraftImage(key: string | null) {
+  if (!key) return
+  try {
+    await api<{ deleted: boolean }>("/media/images", { method: "DELETE", body: JSON.stringify({ key }) })
+  } catch {
+    // 草稿清理失败不影响使用
+  }
+}
+
 function newBatchLine(file?: File): BatchLine {
   const stem = file ? file.name.replace(/\.[^.]+$/, "").trim() : ""
   return {
@@ -342,6 +375,9 @@ function newBatchLine(file?: File): BatchLine {
     unitCost: "0",
     imageFile: file ?? null,
     imagePreview: file ? URL.createObjectURL(file) : "",
+    imageKey: null,
+    uploading: Boolean(file),
+    uploadError: false,
     recognizing: Boolean(file),
     summary: "",
     profile: null,
@@ -351,6 +387,7 @@ function newBatchLine(file?: File): BatchLine {
 function releaseBatchLines(lines: BatchLine[]) {
   for (const line of lines) {
     if (line.imagePreview) URL.revokeObjectURL(line.imagePreview)
+    void deleteDraftImage(line.imageKey)
   }
 }
 
@@ -422,9 +459,14 @@ export function ProcurementWorkspace() {
   const [form, setForm] = useState<FormState>({ ...emptyForm })
   const [createImage, setCreateImage] = useState<File | null>(null)
   const [createPreview, setCreatePreview] = useState("")
+  const [createImageKey, setCreateImageKey] = useState<string | null>(null)
+  const [createUploading, setCreateUploading] = useState(false)
+  const [createUploadError, setCreateUploadError] = useState(false)
   const [detailImages, setDetailImages] = useState<DetailImage[]>([])
   const [primaryDragOver, setPrimaryDragOver] = useState(false)
   const [editExistingImageCount, setEditExistingImageCount] = useState(0)
+  const [existingImages, setExistingImages] = useState<ExistingImage[]>([])
+  const [removedImageIds, setRemovedImageIds] = useState<number[]>([])
   const [createTitle, setCreateTitle] = useState("")
   const [productDraft, setProductDraft] = useState<ProductDraft>(emptyProductDraft())
   const [createProfile, setCreateProfile] = useState<ProductProfile | null>(null)
@@ -437,6 +479,7 @@ export function ProcurementWorkspace() {
   const [batchLines, setBatchLines] = useState<BatchLine[]>([])
   const productCache = useRef(new Map<string, ProductOption>())
   const supplierCache = useRef(new Map<string, SupplierOption>())
+  const primaryUploadSeq = useRef(0)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -507,18 +550,24 @@ export function ProcurementWorkspace() {
   }, [])
 
   function clearCreateImage() {
+    primaryUploadSeq.current += 1
+    if (createImageKey) void deleteDraftImage(createImageKey)
     setCreatePreview((current) => {
       if (current) URL.revokeObjectURL(current)
       return ""
     })
     setCreateImage(null)
+    setCreateImageKey(null)
+    setCreateUploading(false)
+    setCreateUploadError(false)
   }
 
   function clearDetailImages() {
-    setDetailImages((current) => {
-      for (const item of current) URL.revokeObjectURL(item.url)
-      return []
-    })
+    for (const item of detailImages) {
+      URL.revokeObjectURL(item.url)
+      void deleteDraftImage(item.remoteKey)
+    }
+    setDetailImages([])
   }
 
   function addDetailImages(files: FileList | File[]) {
@@ -528,35 +577,75 @@ export function ProcurementWorkspace() {
       return
     }
     if (accepted.length < Array.from(files).length) toast.error("部分文件不是图片，已跳过")
-    setDetailImages((current) => {
-      const remaining = 11 - current.length
-      if (remaining <= 0) {
-        toast.error("细节图最多 11 张")
-        return current
-      }
-      const next = accepted.slice(0, remaining)
-      if (next.length < accepted.length) toast.error("细节图最多 11 张")
-      return [
-        ...current,
-        ...next.map((file) => ({
-          key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          file,
-          url: URL.createObjectURL(file),
-        })),
-      ]
-    })
+    const remaining = 11 - detailImages.length
+    if (remaining <= 0) {
+      toast.error("细节图最多 11 张")
+      return
+    }
+    const next = accepted.slice(0, remaining)
+    if (next.length < accepted.length) toast.error("细节图最多 11 张")
+    const created: DetailImage[] = next.map((file) => ({
+      key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      url: URL.createObjectURL(file),
+      remoteKey: null,
+      uploading: true,
+      uploadError: false,
+    }))
+    setDetailImages((current) => [...current, ...created])
+    for (const item of created) void uploadDetailImage(item.key, item.file)
     // 上传后立即识别第一张，填充商品资料；已有识别结果或编辑中不重复识别
     if (!editing && !recognizingImage && !createProfile && !createSummary && !createTitle.trim()) {
       recognizeImage(accepted[0])
     }
   }
 
+  async function uploadDetailImage(key: string, file: File) {
+    try {
+      const uploaded = await uploadImageFile(file)
+      setDetailImages((current) =>
+        current.map((item) =>
+          item.key === key ? { ...item, remoteKey: uploaded.key, uploading: false, uploadError: false } : item
+        )
+      )
+    } catch {
+      setDetailImages((current) =>
+        current.map((item) => (item.key === key ? { ...item, uploading: false, uploadError: true } : item))
+      )
+    }
+  }
+
+  async function uploadPrimaryImage(file: File) {
+    const seq = primaryUploadSeq.current + 1
+    primaryUploadSeq.current = seq
+    setCreateUploading(true)
+    setCreateUploadError(false)
+    setCreateImageKey(null)
+    try {
+      const uploaded = await uploadImageFile(file)
+      if (primaryUploadSeq.current !== seq) return
+      setCreateImageKey(uploaded.key)
+    } catch {
+      if (primaryUploadSeq.current !== seq) return
+      setCreateUploadError(true)
+    } finally {
+      if (primaryUploadSeq.current === seq) setCreateUploading(false)
+    }
+  }
+
   function removeDetailImage(key: string) {
-    setDetailImages((current) => {
-      const target = current.find((item) => item.key === key)
-      if (target) URL.revokeObjectURL(target.url)
-      return current.filter((item) => item.key !== key)
-    })
+    const target = detailImages.find((item) => item.key === key)
+    if (target) {
+      URL.revokeObjectURL(target.url)
+      void deleteDraftImage(target.remoteKey)
+    }
+    setDetailImages((current) => current.filter((item) => item.key !== key))
+  }
+
+  function removeExistingImage(id: number) {
+    setExistingImages((current) => current.filter((item) => item.id !== id))
+    setRemovedImageIds((current) => (current.includes(id) ? current : [...current, id]))
+    setEditExistingImageCount((count) => Math.max(0, count - 1))
   }
 
   function resetForm() {
@@ -569,6 +658,8 @@ export function ProcurementWorkspace() {
     setCreateSummary("")
     setRecognizingImage(false)
     setRecognizeSource(null)
+    setExistingImages([])
+    setRemovedImageIds([])
     clearCreateImage()
     clearDetailImages()
   }
@@ -632,6 +723,7 @@ export function ProcurementWorkspace() {
   function startRecognition(file: File, keepExisting = false) {
     setCreateImage(file)
     setCreatePreview(URL.createObjectURL(file))
+    void uploadPrimaryImage(file)
     recognizeImage(file, keepExisting, "primary")
   }
 
@@ -648,15 +740,25 @@ export function ProcurementWorkspace() {
   function promoteDetailToPrimary(key: string) {
     const target = detailImages.find((item) => item.key === key)
     if (!target) return
-    // 原主图（本次新上传的）退回细节图首位，避免丢失
+    // 原主图（本次新上传的）退回细节图首位，避免丢失；上传状态一并交换
     const previousPrimary: DetailImage[] = createImage
-      ? [{ key: `detail-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, file: createImage, url: createPreview }]
+      ? [{
+          key: `detail-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file: createImage,
+          url: createPreview,
+          remoteKey: createImageKey,
+          uploading: createUploading,
+          uploadError: createUploadError,
+        }]
       : []
     URL.revokeObjectURL(target.url)
     setDetailImages((current) => [...previousPrimary, ...current.filter((item) => item.key !== key)])
     // 只切换主图身份，识别在上传时已完成，不再重复识别
     setCreateImage(target.file)
     setCreatePreview(URL.createObjectURL(target.file))
+    setCreateImageKey(target.remoteKey)
+    setCreateUploading(target.uploading)
+    setCreateUploadError(target.uploadError)
   }
 
   function reorderDetailImages(dragKey: string, targetKey: string) {
@@ -703,6 +805,7 @@ export function ProcurementWorkspace() {
       const lines = accepted.map((file) => newBatchLine(file))
       for (const line of lines) {
         if (!line.imageFile) continue
+        void uploadBatchImage(line.key, line.imageFile)
         void fillFromRecognition(line.imageFile, (found) => {
           setBatchLines((latest) => latest.map((item) => {
             if (item.key !== line.key) return item
@@ -721,6 +824,21 @@ export function ProcurementWorkspace() {
       }
       return [...current, ...lines]
     })
+  }
+
+  async function uploadBatchImage(key: string, file: File) {
+    try {
+      const uploaded = await uploadImageFile(file)
+      setBatchLines((current) =>
+        current.map((line) =>
+          line.key === key ? { ...line, imageKey: uploaded.key, uploading: false, uploadError: false } : line
+        )
+      )
+    } catch {
+      setBatchLines((current) =>
+        current.map((line) => (line.key === key ? { ...line, uploading: false, uploadError: true } : line))
+      )
+    }
   }
 
   function updateBatchLine(key: string, patch: Partial<BatchLine>) {
@@ -773,6 +891,11 @@ export function ProcurementWorkspace() {
         return
       }
     }
+    const pendingImage = filled.find((line) => line.imageFile && !line.imageKey)
+    if (pendingImage) {
+      toast.error(pendingImage.uploadError ? "有商品图上传失败，请移除该行后重试" : "商品图正在上传，请稍候")
+      return
+    }
     setBatchSaving(true)
     const header = {
       supplier_id: batchHeader.supplierId ? Number(batchHeader.supplierId) : null,
@@ -783,7 +906,6 @@ export function ProcurementWorkspace() {
       remark: batchHeader.remark.trim() || null,
       status: batchHeader.status,
     }
-    let imageIndex = 0
     const items = filled.map((line) => {
       const item: Record<string, string | number | null | ProductProfile> = {
         quantity: Number(line.quantity),
@@ -794,27 +916,14 @@ export function ProcurementWorkspace() {
         item.title = line.title.trim()
         if (line.profile) item.profile = line.profile
       }
-      if (line.imageFile) {
-        item.image_index = imageIndex
-        imageIndex += 1
-      }
+      if (line.imageKey) item.image_key = line.imageKey
       return item
     })
-    const hasImage = filled.some((row) => row.imageFile)
     try {
-      const result = hasImage
-        ? await (async () => {
-            const formData = new FormData()
-            formData.append("payload", JSON.stringify({ ...header, items }))
-            for (const row of filled) {
-              if (row.imageFile) formData.append("images", row.imageFile)
-            }
-            return apiForm<{ created: number }>("/procurements/batch", formData)
-          })()
-        : await api<{ created: number }>("/procurements/batch", {
-            method: "POST",
-            body: JSON.stringify({ ...header, items }),
-          })
+      const result = await api<{ created: number }>("/procurements/batch", {
+        method: "POST",
+        body: JSON.stringify({ ...header, items }),
+      })
       if (result.code !== 0) {
         toast.error(result.message || "批量登记失败")
         return
@@ -870,6 +979,10 @@ export function ProcurementWorkspace() {
       salePrice: product.sale_price || "",
     } : emptyProductDraft())
     if (!product) toast.error(result.message || "商品资料没有加载出来，本次只保存采购信息")
+    setExistingImages(
+      (product?.images ?? []).map((image) => ({ id: image.id, url: image.url ?? null, isPrimary: image.is_primary }))
+    )
+    setRemovedImageIds([])
     setEditExistingImageCount((product?.images?.length ?? 0) + (product?.detail_images?.length ?? 0))
     setDialogOpen(true)
   }
@@ -912,6 +1025,15 @@ export function ProcurementWorkspace() {
       toast.error("参考售价必须为非负数字")
       return
     }
+    if (createImage && !createImageKey) {
+      toast.error(createUploadError ? "主图上传失败，请重新选择图片" : "主图正在上传，请稍候")
+      return
+    }
+    const pendingDetail = detailImages.find((item) => !item.remoteKey)
+    if (pendingDetail) {
+      toast.error(pendingDetail.uploadError ? "有细节图上传失败，请移除后重新添加" : "细节图正在上传，请稍候")
+      return
+    }
     setSaving(true)
     const profile = editing && !editProductLoaded ? null : {
       ...createProfile,
@@ -935,6 +1057,9 @@ export function ProcurementWorkspace() {
       product_id: editing && form.productId ? Number(form.productId) : null,
       title: createTitle.trim() || null,
       profile,
+      image_key: createImageKey ?? undefined,
+      image_keys: detailImages.map((item) => item.remoteKey).filter((key): key is string => Boolean(key)),
+      remove_image_ids: editing ? removedImageIds : undefined,
       supplier_id: form.supplierId ? Number(form.supplierId) : null,
       supplier_name: form.supplierLabel.trim(),
       supplier_contact: form.supplierContact.trim() || null,
@@ -946,21 +1071,9 @@ export function ProcurementWorkspace() {
       status: form.status,
     }
     try {
-      const hasUploads = Boolean(createImage) || detailImages.length > 0
-      const buildFormData = () => {
-        const formData = new FormData()
-        formData.append("payload", JSON.stringify(body))
-        if (createImage) formData.append("image", createImage)
-        for (const item of detailImages) formData.append("images", item.file)
-        return formData
-      }
       const result = editing
-        ? hasUploads
-          ? await apiForm<ProcurementRow>(`/procurements/${editing.id}`, buildFormData(), { method: "PUT" })
-          : await api<ProcurementRow>(`/procurements/${editing.id}`, { method: "PUT", body: JSON.stringify(body) })
-        : hasUploads
-          ? await apiForm<ProcurementRow>("/procurements", buildFormData())
-          : await api<ProcurementRow>("/procurements", { method: "POST", body: JSON.stringify(body) })
+        ? await api<ProcurementRow>(`/procurements/${editing.id}`, { method: "PUT", body: JSON.stringify(body) })
+        : await api<ProcurementRow>("/procurements", { method: "POST", body: JSON.stringify(body) })
       if (result.code !== 0) {
         toast.error(result.message || "保存失败")
         return
@@ -1360,6 +1473,11 @@ export function ProcurementWorkspace() {
                     ) : (
                       <p className="text-sm text-muted-foreground">上传一张图片作为商品主图，或将下方细节图拖到这里。识别到的名称、品牌、类目和外观会填入下方资料。</p>
                     )}
+                    {createUploading ? (
+                      <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />图片上传中…</p>
+                    ) : createUploadError ? (
+                      <p className="text-xs text-destructive">图片上传失败，请重新选择</p>
+                    ) : null}
                     {createImage ? (
                       <button type="button" className="text-xs text-muted-foreground underline" onClick={() => { clearCreateImage(); if (!editing) { setCreateTitle(""); setCreateProfile(null); setCreateSummary("") } }}>
                         移除图片
@@ -1398,6 +1516,13 @@ export function ProcurementWorkspace() {
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img src={item.url} alt="" className="size-full object-cover" draggable={false} />
+                      {item.uploading ? (
+                        <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/40">
+                          <Loader2 className="size-4 animate-spin text-white" />
+                        </span>
+                      ) : item.uploadError ? (
+                        <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-red-950/60 px-1 text-center text-[10px] leading-tight text-white">上传失败</span>
+                      ) : null}
                       <button
                         type="button"
                         aria-label="移除细节图"
@@ -1437,6 +1562,37 @@ export function ProcurementWorkspace() {
                   {editing && editExistingImageCount > 0 ? `该商品已有 ${editExistingImageCount} 张图片。` : ""}
                 </p>
               </div>
+            {editing && existingImages.length > 0 ? (
+              <div className="space-y-2">
+                <Label>已有图片</Label>
+                <div className="flex flex-wrap items-center gap-3">
+                  {existingImages.map((image) => (
+                    <div key={image.id} className="group relative size-20 overflow-hidden rounded-lg border" title={image.isPrimary ? "商品主图" : "商品细节图"}>
+                      {image.url ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={image.url} alt="" className="size-full object-cover" />
+                      ) : (
+                        <span className="flex size-full items-center justify-center px-1 text-center text-[10px] leading-tight text-muted-foreground">无预览</span>
+                      )}
+                      {image.isPrimary ? (
+                        <span className="absolute left-0.5 top-0.5 rounded bg-black/60 px-1 text-[10px] leading-4 text-white">主图</span>
+                      ) : null}
+                      <button
+                        type="button"
+                        aria-label="删除已有图片"
+                        className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white"
+                        onClick={() => removeExistingImage(image.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  点击图片右上角 × 删除，保存采购单后生效；删除主图且未上传新主图时，系统会自动指定剩余图片中的一张为主图。
+                </p>
+              </div>
+            ) : null}
               </>
             )}
             <div className="space-y-4">
@@ -1743,13 +1899,20 @@ export function ProcurementWorkspace() {
               <div className="space-y-2">
                 {batchLines.map((line, index) => (
                   <div key={line.key} className="grid gap-2 rounded-lg border p-3 sm:grid-cols-[72px_minmax(0,1fr)_88px_120px_36px] sm:items-end">
-                    <div className="flex size-[72px] items-center justify-center overflow-hidden rounded-md border bg-muted/30">
+                    <div className="relative flex size-[72px] items-center justify-center overflow-hidden rounded-md border bg-muted/30">
                       {line.imagePreview ? (
                         // eslint-disable-next-line @next/next/no-img-element
                         <img src={line.imagePreview} alt="" className="size-full object-cover" />
                       ) : (
                         <ImagePlus className="size-4 text-muted-foreground" />
                       )}
+                      {line.uploading ? (
+                        <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/40">
+                          <Loader2 className="size-4 animate-spin text-white" />
+                        </span>
+                      ) : line.uploadError ? (
+                        <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-red-950/60 px-1 text-center text-[10px] leading-tight text-white">上传失败</span>
+                      ) : null}
                     </div>
                     <div className="space-y-1">
                       <span className="text-xs text-muted-foreground">商品 {index + 1}</span>
@@ -1808,7 +1971,10 @@ export function ProcurementWorkspace() {
                       aria-label={`移除第 ${index + 1} 行`}
                       onClick={() => setBatchLines((current) => {
                         const target = current.find((item) => item.key === line.key)
-                        if (target?.imagePreview) URL.revokeObjectURL(target.imagePreview)
+                        if (target) {
+                          if (target.imagePreview) URL.revokeObjectURL(target.imagePreview)
+                          void deleteDraftImage(target.imageKey)
+                        }
                         return current.filter((item) => item.key !== line.key)
                       })}
                     >
