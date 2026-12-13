@@ -424,7 +424,7 @@ function TreeCheckbox({
     <input
       ref={ref}
       type="checkbox"
-      className="mt-1"
+      className="mt-1 size-4"
       disabled={disabled}
       checked={state === "all"}
       onChange={(event) => onChange(event.target.checked)}

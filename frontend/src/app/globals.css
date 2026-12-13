@@ -127,6 +127,11 @@
   html {
     @apply font-sans;
   }
+  /* 原生勾选框跟随主题主色，避免浏览器默认蓝色与黑白主题冲突 */
+  input[type="checkbox"],
+  input[type="radio"] {
+    accent-color: var(--primary);
+  }
 }
 @layer components {
   .admin-sidebar [data-sidebar="menu-button"][data-active="true"] {
