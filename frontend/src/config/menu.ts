@@ -1,4 +1,4 @@
-import { Bell, Boxes, ClipboardList, LayoutDashboard, Settings2, Store, type LucideIcon } from "lucide-react"
+import { Bell, Boxes, ClipboardList, LayoutDashboard, ScrollText, Settings2, Store, type LucideIcon } from "lucide-react"
 
 export type MenuEntry = { title: string; href: string; matches?: string[] }
 export type MenuSection = { title: string; icon: LucideIcon; entries: MenuEntry[]; contextPaths?: string[] }
@@ -46,13 +46,18 @@ export const menuSections: MenuSection[] = [
     ],
   },
   {
-    title: "系统设置", icon: Settings2,
+    title: "系统管理", icon: Settings2,
     entries: [
       { title: "账号管理", href: "/system/users" },
       { title: "角色与权限", href: "/system/roles", matches: ["/system/permissions"] },
       { title: "菜单管理", href: "/system/menus" },
-      { title: "操作日志", href: "/system/logs" },
       { title: "系统设置", href: "/system/settings" },
+    ],
+  },
+  {
+    title: "日志管理", icon: ScrollText,
+    entries: [
+      { title: "操作日志", href: "/system/logs" },
       { title: "接口追踪", href: "/system/traces" },
     ],
   },

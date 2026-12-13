@@ -2,6 +2,7 @@ import {
   LayoutDashboard,
   ListTodo,
   Package,
+  ScrollText,
   Send,
   Settings,
   ShoppingCart,
@@ -245,10 +246,16 @@ export const navigation: NavGroup[] = [
       { title: "账号管理", href: "/system/users", permission: "menu.system.users", description: "账号、角色分配、启停、删除和密码重置。" },
       { title: "角色与权限", href: "/system/roles", permission: "menu.system.roles", description: "角色维护与菜单权限树分配，服务端独立校验。" },
       { title: "菜单管理", href: "/system/menus", permission: "menu.system.menus", description: "维护目录、菜单、按钮与数据权限节点。" },
-      { title: "操作日志", href: "/system/logs", permission: "menu.system.logs", description: "关键操作审计。普通管理员不能修改历史日志。" },
       { title: "系统设置", href: "/system/settings", permission: "menu.system.settings", description: "站点、上传、识别与任务参数的分组配置。" },
-      { title: "接口追踪", href: "/system/traces", permission: "menu.system.traces", description: "API 请求耗时与上下架、订单操作的业务链路。" },
       { title: "通知", href: "/system/notifications", permission: "menu.system.notifications", description: "订单、上架与库存消息统一汇总，支持未读筛选和一键已读。" },
+    ],
+  },
+  {
+    title: "日志管理",
+    icon: ScrollText,
+    items: [
+      { title: "操作日志", href: "/system/logs", permission: "menu.system.logs", description: "关键操作审计。普通管理员不能修改历史日志。" },
+      { title: "接口追踪", href: "/system/traces", permission: "menu.system.traces", description: "API 请求耗时与上下架、订单操作的业务链路。" },
     ],
   },
 ]
