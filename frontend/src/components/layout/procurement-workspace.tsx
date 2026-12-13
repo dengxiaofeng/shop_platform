@@ -662,6 +662,9 @@ export function ProcurementWorkspace() {
   const [batchSaving, setBatchSaving] = useState(false)
   const [batchHeader, setBatchHeader] = useState<BatchHeader>({ ...emptyBatchHeader })
   const [batchLines, setBatchLines] = useState<BatchLine[]>([])
+  const [batchAssociations, setBatchAssociations] = useState<CatalogAssociations | null>(null)
+  const [batchAssociationLoading, setBatchAssociationLoading] = useState(false)
+  const [batchAssociationError, setBatchAssociationError] = useState("")
   const productCache = useRef(new Map<string, ProductOption>())
   const supplierCache = useRef(new Map<string, SupplierOption>())
   const primaryUploadSeq = useRef(0)
@@ -825,6 +828,33 @@ export function ProcurementWorkspace() {
     }, 250)
     return () => window.clearTimeout(timer)
   }, [dialogOpen, productDraft.categoryId, productDraft.brandId])
+
+  useEffect(() => {
+    if (!batchOpen || !batchHeader.categoryId) return
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      void api<CatalogAssociations>(`/procurements/catalog-associations?category_id=${encodeURIComponent(batchHeader.categoryId)}`, { signal: controller.signal })
+        .then((result) => {
+          if (controller.signal.aborted) return
+          if (result.code !== 0) {
+            setBatchAssociationError(result.message || "类目关联加载失败")
+            return
+          }
+          setBatchAssociations(result.data)
+          setBatchAssociationError("")
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setBatchAssociationError("类目关联加载失败，请稍后重试")
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setBatchAssociationLoading(false)
+        })
+    }, 250)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [batchOpen, batchHeader.categoryId])
 
   // 类目变化（含关联成功后）按当前字段值刷新「字段 → eBay 属性 / 95分 字段」提示（400ms 去抖）
   useEffect(() => {
@@ -1154,6 +1184,9 @@ export function ProcurementWorkspace() {
 
   function openBatch() {
     setBatchHeader({ ...emptyBatchHeader })
+    setBatchAssociations(null)
+    setBatchAssociationError("")
+    setBatchAssociationLoading(false)
     setBatchLines((current) => {
       releaseBatchLines(current)
       return []
@@ -2367,8 +2400,22 @@ export function ProcurementWorkspace() {
           <form onSubmit={submitBatch} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
             <div className="space-y-2">
               <Label>商品类目 <span className="text-destructive">*</span></Label>
-              <CategorySearchSelect value={batchHeader.categoryId} onValueChange={(categoryId) => setBatchHeader((current) => ({ ...current, categoryId }))} rootCode={BAG_CATEGORY_ROOT_CODE} required />
-              <p className="text-xs text-muted-foreground">用于本次批量采购中新建的商品</p>
+              <CategorySearchSelect value={batchHeader.categoryId} onValueChange={(categoryId) => {
+                setBatchHeader((current) => ({ ...current, categoryId }))
+                setBatchAssociations(null)
+                setBatchAssociationError("")
+                setBatchAssociationLoading(Boolean(categoryId))
+              }} rootCode={BAG_CATEGORY_ROOT_CODE} required />
+              {batchHeader.categoryId ? (
+                <div className="space-y-1 rounded-lg border border-dashed bg-muted/40 px-3 py-2 text-xs leading-relaxed">
+                  {batchAssociationLoading ? <p className="flex items-center gap-1.5 text-muted-foreground"><Loader2 className="size-3 animate-spin" />正在关联 eBay 类目与 95分…</p> : batchAssociationError ? <p className="text-destructive">{batchAssociationError}</p> : batchAssociations ? (
+                    <>
+                      <p><span className="text-muted-foreground">eBay 类目：</span>{batchAssociations.ebay_category ? <><span className="font-medium">{batchAssociations.ebay_category.name_zh || batchAssociations.ebay_category.name}</span><span className="ml-1 text-muted-foreground">#{batchAssociations.ebay_category.category_id}</span></> : <span className="text-amber-600">{batchAssociations.ebay_category_note || "暂未映射"}</span>}</p>
+                      <p><span className="text-muted-foreground">95分 类目：</span>{batchAssociations.fen95_category ? <><span className="font-medium">{batchAssociations.fen95_category.nodes.map((node) => node.name).join(" / ")}</span><span className="ml-1 text-muted-foreground">#{batchAssociations.fen95_category.nodes.map((node) => node.id).join(" / ")}</span></> : <span className="text-amber-600">暂未映射</span>}</p>
+                    </>
+                  ) : null}
+                </div>
+              ) : <p className="text-xs text-muted-foreground">用于本次批量采购中新建的商品</p>}
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
