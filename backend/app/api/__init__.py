@@ -1587,7 +1587,10 @@ def _register_catalog(bp: Blueprint) -> None:
         code = (payload.get("code") or "").strip()
         parent_id = payload.get("parent_id")
         sort_order = payload.get("sort_order", 0)
+        status = payload.get("status", "enabled")
 
+        if status not in {"enabled", "disabled"}:
+            return fail("状态无效", 42201, 422)
         if not name or len(name) > 128:
             return fail("类目名称无效", 42201, 422)
         if not code:
@@ -1614,7 +1617,7 @@ def _register_catalog(bp: Blueprint) -> None:
             code=code,
             parent_id=parent_id,
             sort_order=sort_order,
-            status="enabled",
+            status=status,
         )
         db.session.add(category)
         db.session.commit()

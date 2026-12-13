@@ -291,6 +291,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const [editingBrand, setEditingBrand] = useState<BrandRow | null>(null)
   const [editingCategory, setEditingCategory] = useState<CategoryRow | null>(null)
   const [saving, setSaving] = useState(false)
+  const [changingCategoryId, setChangingCategoryId] = useState<number | null>(null)
   const [formName, setFormName] = useState("")
   const [formBrandStatus, setFormBrandStatus] = useState<"enabled" | "disabled">("enabled")
   const [formMiniprogramBrandId, setFormMiniprogramBrandId] = useState("")
@@ -353,7 +354,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
     }
   }, [load, query])
 
-  const items = mode === "brands" ? brands?.items ?? [] : categories?.items ?? []
+  const items = useMemo(() => mode === "brands" ? brands?.items ?? [] : categories?.items ?? [], [mode, brands?.items, categories?.items])
   const total = mode === "brands" ? brands?.total ?? 0 : categories?.total ?? 0
   const summary = mode === "brands" ? brands?.summary : categories?.summary
   const linkedProducts = useMemo(() => items.reduce((sum, row) => sum + row.product_count, 0), [items])
@@ -425,7 +426,20 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
         <td className="px-5 py-3 text-muted-foreground">{category.parent_name || "—"}</td>
         <td className="px-5 py-3 tabular-nums text-muted-foreground">{category.sort_order}</td>
         <td className="px-5 py-3">
-          <StatusBadge status={category.status} />
+          <div className="flex items-center gap-2">
+            <StatusBadge status={category.status} />
+            {canCreate ? (
+              <button
+                type="button"
+                disabled={changingCategoryId === category.id}
+                onClick={() => void changeCategoryStatus(category)}
+                className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline disabled:opacity-50"
+                aria-label={`${category.status === "enabled" ? "停用" : "启用"}类目 ${category.name}`}
+              >
+                {changingCategoryId === category.id ? "处理中…" : category.status === "enabled" ? "停用" : "启用"}
+              </button>
+            ) : null}
+          </div>
         </td>
         <td className="px-5 py-3 text-right tabular-nums">{category.product_count}</td>
         <td className="px-5 py-3">
@@ -542,6 +556,27 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
     setCategoryDialogOpen(true)
   }
 
+  async function changeCategoryStatus(category: CategoryRow) {
+    const nextStatus = category.status === "enabled" ? "disabled" : "enabled"
+    setChangingCategoryId(category.id)
+    try {
+      const result = await api<CategoryRow>(`/categories/${category.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ status: nextStatus }),
+      })
+      if (result.code !== 0) {
+        toast.error(result.message || "状态更新失败")
+        return
+      }
+      toast.success(nextStatus === "enabled" ? "类目已启用" : "类目已停用")
+      await load()
+    } catch {
+      toast.error("状态更新失败，请检查网络连接")
+    } finally {
+      setChangingCategoryId(null)
+    }
+  }
+
   async function handleCategorySubmit(event: React.FormEvent) {
     event.preventDefault()
     if (!formName.trim()) {
@@ -555,7 +590,7 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
         code: formCode.trim() || undefined,
         parent_id: formParentId,
         sort_order: Number(formSort) || 0,
-        ...(editingCategory ? { status: formCategoryStatus } : {}),
+        status: formCategoryStatus,
       }
       const path = editingCategory ? `/categories/${editingCategory.id}` : "/categories"
       const result = await api<CategoryRow>(path, {
@@ -910,20 +945,18 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
               <Label htmlFor="category-sort">排序</Label>
               <Input id="category-sort" type="number" value={formSort} onChange={(event) => setFormSort(event.target.value)} />
             </div>
-            {editingCategory ? (
-              <div className="space-y-2">
-                <Label htmlFor="category-status">状态</Label>
-                <FilterSelect
-                  label="启用状态"
-                  value={formCategoryStatus}
-                  onValueChange={(value) => setFormCategoryStatus(value === "disabled" ? "disabled" : "enabled")}
-                  options={[
-                    { value: "enabled", label: "已启用", dot: "success" },
-                    { value: "disabled", label: "已停用", dot: "muted" },
-                  ]}
-                />
-              </div>
-            ) : null}
+            <div className="space-y-2">
+              <Label>启用状态</Label>
+              <FilterSelect
+                label="启用状态"
+                value={formCategoryStatus}
+                onValueChange={(value) => setFormCategoryStatus(value === "disabled" ? "disabled" : "enabled")}
+                options={[
+                  { value: "enabled", label: "已启用", dot: "success" },
+                  { value: "disabled", label: "已停用", dot: "muted" },
+                ]}
+              />
+            </div>
             <DialogFooter className="flex-row gap-2 sm:justify-end">
               <Button type="button" variant="outline" onClick={() => setCategoryDialogOpen(false)} disabled={saving}>
                 取消
