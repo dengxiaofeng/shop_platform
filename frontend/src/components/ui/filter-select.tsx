@@ -56,7 +56,7 @@ export function FilterSelect({
   const showDots = options.some((option) => option.dot)
 
   return (
-    <DropdownMenu>
+    <DropdownMenu modal={false}>
       <DropdownMenuTrigger
         disabled={disabled}
         render={
