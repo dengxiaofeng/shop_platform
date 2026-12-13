@@ -1,7 +1,7 @@
 "use client"
 
 import Image from "next/image"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AlertTriangle, History, Loader2, Package, RefreshCw, RotateCcw, Search, Store, Truck } from "lucide-react"
 import { toast } from "sonner"
 
@@ -278,31 +278,67 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const [shipForm, setShipForm] = useState({ carrier: "", tracking_no: "" })
   const [refundForm, setRefundForm] = useState({ amount: "", reason: "" })
   const [submitting, setSubmitting] = useState(false)
+  // 按「范围 + 筛选 + 页码」缓存列表，切换 tab 时直接复用，避免每次都重新请求
+  const listCacheRef = useRef(new Map<string, OrderList>())
 
   const canShip = permissions.includes("order.ship")
   const canRefund = permissions.includes("order.refund")
   // 暂时屏蔽订单发货入口：仅隐藏按钮，相关表单与逻辑保留，需要恢复时改为 true
   const SHOW_SHIP_ACTION = false
 
-  const load = useCallback(() => {
-    setLoading(true)
-    const params = new URLSearchParams({ page: String(page), view, page_size: String(pageSize) })
-    if (applied.keyword.trim()) params.set("q", applied.keyword.trim())
-    if (applied.createdFrom) params.set("created_from", applied.createdFrom)
-    if (applied.createdTo) params.set("created_to", applied.createdTo)
-    if (applied.platformCode) params.set("platform_code", applied.platformCode)
-    return api<OrderList>(`/orders?${params}`)
-      .then((result) => {
-        if (result.code !== 0) {
-          setError(result.message)
-          return
+  const cacheKey = useMemo(
+    () =>
+      JSON.stringify({
+        view,
+        page,
+        pageSize,
+        q: applied.keyword.trim(),
+        from: applied.createdFrom,
+        to: applied.createdTo,
+        platform: applied.platformCode,
+      }),
+    [applied, page, pageSize, view],
+  )
+
+  const load = useCallback(
+    ({ force = false }: { force?: boolean } = {}) => {
+      if (!force) {
+        const cached = listCacheRef.current.get(cacheKey)
+        if (cached) {
+          setData(cached)
+          setError("")
+          setLoading(false)
+          return Promise.resolve()
         }
-        setData(result.data as OrderList)
-        setError("")
-      })
-      .catch(() => setError("无法加载订单，请检查服务连接。"))
-      .finally(() => setLoading(false))
-  }, [applied, page, pageSize, view])
+      }
+      setLoading(true)
+      const params = new URLSearchParams({ page: String(page), view, page_size: String(pageSize) })
+      if (applied.keyword.trim()) params.set("q", applied.keyword.trim())
+      if (applied.createdFrom) params.set("created_from", applied.createdFrom)
+      if (applied.createdTo) params.set("created_to", applied.createdTo)
+      if (applied.platformCode) params.set("platform_code", applied.platformCode)
+      return api<OrderList>(`/orders?${params}`)
+        .then((result) => {
+          if (result.code !== 0) {
+            setError(result.message)
+            return
+          }
+          const next = result.data as OrderList
+          listCacheRef.current.set(cacheKey, next)
+          setData(next)
+          setError("")
+        })
+        .catch(() => setError("无法加载订单，请检查服务连接。"))
+        .finally(() => setLoading(false))
+    },
+    [applied, cacheKey, page, pageSize, view],
+  )
+
+  const reloadAfterMutation = useCallback(() => {
+    // 订单状态变化会影响所有范围与 tab 计数，清空缓存后强制刷新当前范围
+    listCacheRef.current.clear()
+    return load({ force: true })
+  }, [load])
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0)
@@ -375,7 +411,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
         return
       }
       toast.success("已触发订单同步")
-      await load()
+      await reloadAfterMutation()
     } catch {
       toast.error("同步请求失败")
     } finally {
@@ -397,7 +433,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
       setActionPanel(null)
       setShipForm({ carrier: "", tracking_no: "" })
       await loadDetail(detailId)
-      await load()
+      await reloadAfterMutation()
     } catch {
       toast.error("发货请求失败")
     } finally {
@@ -417,7 +453,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
       if (result.data?.locked) toast.success("已锁定库存")
       else toast.error(result.message || "可售库存仍不足")
       await loadDetail(detailId)
-      await load()
+      await reloadAfterMutation()
     } catch {
       toast.error("锁定库存失败")
     } finally {
@@ -442,7 +478,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
       setActionPanel(null)
       setRefundForm({ amount: "", reason: "" })
       await loadDetail(detailId)
-      await load()
+      await reloadAfterMutation()
     } catch {
       toast.error("售后请求失败")
     } finally {
