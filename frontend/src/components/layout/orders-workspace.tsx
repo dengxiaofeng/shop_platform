@@ -1,7 +1,7 @@
 "use client"
 
 import Image from "next/image"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { AlertTriangle, History, Loader2, Package, RefreshCw, RotateCcw, Search, Store, Truck } from "lucide-react"
 import { toast } from "sonner"
 
@@ -71,6 +71,12 @@ type OrderList = {
   summary: OrderSummary
   filters?: { platforms: PlatformOption[] }
 }
+
+// 路由切换（tab 是不同 URL）会重新挂载工作台，列表缓存必须放在模块作用域，
+// 组件内 ref 会随卸载丢失，导致每次切换 tab 都重新请求。
+const orderListCache = new Map<string, OrderList>()
+// 各状态计数与 tab 无关，单独缓存：切换 tab 时 tab 栏沿用上次计数，不会先闪空再出现
+let orderSummaryCache: OrderSummary | null = null
 
 type OrderFilters = {
   keyword: string
@@ -267,9 +273,11 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const [applied, setApplied] = useState<OrderFilters>(emptyFilters)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
-  const [loading, setLoading] = useState(true)
+  // 初始渲染优先使用同范围缓存，切回已访问的 tab 时不再先闪一次加载态
+  const initialCacheKey = JSON.stringify({ view, page: 1, pageSize: 20, q: "", from: "", to: "", platform: "" })
+  const [loading, setLoading] = useState(() => !orderListCache.has(initialCacheKey))
   const [error, setError] = useState("")
-  const [data, setData] = useState<OrderList | null>(null)
+  const [data, setData] = useState<OrderList | null>(() => orderListCache.get(initialCacheKey) ?? null)
   const [detailId, setDetailId] = useState<number | null>(null)
   const [detail, setDetail] = useState<OrderDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -278,8 +286,6 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const [shipForm, setShipForm] = useState({ carrier: "", tracking_no: "" })
   const [refundForm, setRefundForm] = useState({ amount: "", reason: "" })
   const [submitting, setSubmitting] = useState(false)
-  // 按「范围 + 筛选 + 页码」缓存列表，切换 tab 时直接复用，避免每次都重新请求
-  const listCacheRef = useRef(new Map<string, OrderList>())
 
   const canShip = permissions.includes("order.ship")
   const canRefund = permissions.includes("order.refund")
@@ -303,7 +309,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const load = useCallback(
     ({ force = false }: { force?: boolean } = {}) => {
       if (!force) {
-        const cached = listCacheRef.current.get(cacheKey)
+        const cached = orderListCache.get(cacheKey)
         if (cached) {
           setData(cached)
           setError("")
@@ -324,7 +330,8 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
             return
           }
           const next = result.data as OrderList
-          listCacheRef.current.set(cacheKey, next)
+          orderListCache.set(cacheKey, next)
+          orderSummaryCache = next.summary
           setData(next)
           setError("")
         })
@@ -336,7 +343,8 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
 
   const reloadAfterMutation = useCallback(() => {
     // 订单状态变化会影响所有范围与 tab 计数，清空缓存后强制刷新当前范围
-    listCacheRef.current.clear()
+    orderListCache.clear()
+    orderSummaryCache = null
     return load({ force: true })
   }, [load])
 
@@ -387,7 +395,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
     return () => window.clearTimeout(timer)
   }, [detailId, loadDetail])
 
-  const summary = data?.summary
+  const summary = data?.summary ?? orderSummaryCache
   const listTotalPages = useMemo(() => {
     const total = data?.total ?? 0
     const size = data?.page_size ?? pageSize
