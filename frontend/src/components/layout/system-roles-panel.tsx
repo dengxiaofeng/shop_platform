@@ -10,14 +10,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -392,7 +385,7 @@ export function RolesPanel() {
       </section>
 
       {formOpen ? (
-        <RoleFormSheet
+        <RoleFormDialog
           key={editing?.id ?? "new"}
           role={editing}
           onClose={() => setFormOpen(false)}
@@ -511,7 +504,7 @@ function PermTreeNode({
   )
 }
 
-function RoleFormSheet({
+function RoleFormDialog({
   role,
   onClose,
   onSaved,
@@ -553,13 +546,13 @@ function RoleFormSheet({
   }
 
   return (
-    <Sheet open onOpenChange={(next) => !next && onClose()}>
-      <SheetContent className="flex w-full flex-col sm:max-w-md">
-        <SheetHeader className="border-b pb-4">
-          <SheetTitle>{role ? "编辑角色" : "新建角色"}</SheetTitle>
-          <SheetDescription>{role ? "角色编码创建后不可修改。" : "编码用于权限判断，使用小写字母、数字和下划线。"}</SheetDescription>
-        </SheetHeader>
-        <form onSubmit={save} className="flex flex-1 flex-col gap-4 p-4">
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="gap-0 p-0">
+        <DialogHeader className="border-b p-5 pr-10 pb-4">
+          <DialogTitle>{role ? "编辑角色" : "新建角色"}</DialogTitle>
+          <DialogDescription>{role ? "角色编码创建后不可修改。" : "编码用于权限判断，使用小写字母、数字和下划线。"}</DialogDescription>
+        </DialogHeader>
+        <form onSubmit={save} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
           <div className="space-y-2">
             <Label>角色名称</Label>
             <Input value={name} onChange={(event) => setName(event.target.value)} required />
@@ -583,16 +576,16 @@ function RoleFormSheet({
               className="w-full rounded-md border bg-background px-3 py-2 text-sm"
             />
           </div>
-          <SheetFooter className="mt-auto flex-row justify-end gap-2 border-t pt-4">
-            <Button type="button" variant="outline" onClick={onClose}>
+          <div className="mt-auto flex gap-2 border-t pt-4">
+            <Button type="button" variant="outline" className="flex-1" onClick={onClose} disabled={saving}>
               取消
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" className="flex-1" disabled={saving}>
               {saving ? "保存中…" : "保存"}
             </Button>
-          </SheetFooter>
+          </div>
         </form>
-      </SheetContent>
-    </Sheet>
+      </DialogContent>
+    </Dialog>
   )
 }

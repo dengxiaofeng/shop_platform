@@ -10,14 +10,7 @@ import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -295,7 +288,7 @@ export function UsersPanel() {
       </section>
 
       {formOpen ? (
-        <UserFormSheet
+        <UserFormDialog
           key={editing?.id ?? "new"}
           user={editing}
           roles={roles}
@@ -304,13 +297,13 @@ export function UsersPanel() {
         />
       ) : null}
       {resetUser ? (
-        <ResetPasswordSheet key={resetUser.id} user={resetUser} onClose={() => setResetUser(null)} />
+        <ResetPasswordDialog key={resetUser.id} user={resetUser} onClose={() => setResetUser(null)} />
       ) : null}
     </>
   )
 }
 
-function UserFormSheet({
+function UserFormDialog({
   user,
   roles,
   onClose,
@@ -371,15 +364,15 @@ function UserFormSheet({
   }
 
   return (
-    <Sheet open onOpenChange={(next) => !next && onClose()}>
-      <SheetContent className="flex w-full flex-col sm:max-w-md">
-        <SheetHeader className="border-b pb-4">
-          <SheetTitle>{user ? "编辑账号" : "新建账号"}</SheetTitle>
-          <SheetDescription>
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="gap-0 p-0 sm:max-w-md">
+        <DialogHeader className="border-b p-5 pr-10 pb-4">
+          <DialogTitle>{user ? "编辑账号" : "新建账号"}</DialogTitle>
+          <DialogDescription>
             {user ? "可调整姓名、联系方式、角色和状态。" : "创建后首次登录需要修改密码。"}
-          </SheetDescription>
-        </SheetHeader>
-        <form onSubmit={save} className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={save} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
           {!user ? (
             <div className="space-y-2">
               <Label>用户名</Label>
@@ -447,21 +440,21 @@ function UserFormSheet({
               {!roles.length ? <p className="text-xs text-muted-foreground">暂无可分配角色</p> : null}
             </div>
           </fieldset>
-          <SheetFooter className="mt-auto flex-row justify-end gap-2 border-t pt-4">
-            <Button type="button" variant="outline" onClick={onClose}>
+          <div className="mt-auto flex gap-2 border-t pt-4">
+            <Button type="button" variant="outline" className="flex-1" onClick={onClose} disabled={saving}>
               取消
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" className="flex-1" disabled={saving}>
               {saving ? "保存中…" : "保存"}
             </Button>
-          </SheetFooter>
+          </div>
         </form>
-      </SheetContent>
-    </Sheet>
+      </DialogContent>
+    </Dialog>
   )
 }
 
-function ResetPasswordSheet({ user, onClose }: { user: UserRow; onClose: () => void }) {
+function ResetPasswordDialog({ user, onClose }: { user: UserRow; onClose: () => void }) {
   const [password, setPassword] = useState("")
   const [confirm, setConfirm] = useState("")
   const [saving, setSaving] = useState(false)
@@ -492,15 +485,15 @@ function ResetPasswordSheet({ user, onClose }: { user: UserRow; onClose: () => v
   }
 
   return (
-    <Sheet open onOpenChange={(next) => !next && onClose()}>
-      <SheetContent className="flex w-full flex-col sm:max-w-sm">
-        <SheetHeader className="border-b pb-4">
-          <SheetTitle>重置密码</SheetTitle>
-          <SheetDescription>
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="gap-0 p-0 sm:max-w-sm">
+        <DialogHeader className="border-b p-5 pr-10 pb-4">
+          <DialogTitle>重置密码</DialogTitle>
+          <DialogDescription>
             为 {user.display_name}（{user.username}）设置新密码，至少 8 位。
-          </SheetDescription>
-        </SheetHeader>
-        <form onSubmit={submit} className="flex flex-1 flex-col gap-4 p-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4 p-5">
           <div className="space-y-2">
             <Label>新密码</Label>
             <Input
@@ -521,16 +514,16 @@ function ResetPasswordSheet({ user, onClose }: { user: UserRow; onClose: () => v
               required
             />
           </div>
-          <SheetFooter className="mt-auto flex-row justify-end gap-2 border-t pt-4">
-            <Button type="button" variant="outline" onClick={onClose}>
+          <div className="mt-auto flex gap-2 border-t pt-4">
+            <Button type="button" variant="outline" className="flex-1" onClick={onClose} disabled={saving}>
               取消
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" className="flex-1" disabled={saving}>
               {saving ? "提交中…" : "重置密码"}
             </Button>
-          </SheetFooter>
+          </div>
         </form>
-      </SheetContent>
-    </Sheet>
+      </DialogContent>
+    </Dialog>
   )
 }

@@ -11,14 +11,7 @@ import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -255,7 +248,7 @@ export function MenusPanel() {
       </section>
 
       {formOpen ? (
-        <MenuFormSheet
+        <MenuFormDialog
           key={editing?.id ?? `new-${parentPreset ?? "root"}`}
           node={editing}
           presetParentId={parentPreset}
@@ -413,7 +406,7 @@ function MenuRows({
   )
 }
 
-function MenuFormSheet({
+function MenuFormDialog({
   node,
   presetParentId,
   tree,
@@ -495,15 +488,15 @@ function MenuFormSheet({
   }
 
   return (
-    <Sheet open onOpenChange={(next) => !next && onClose()}>
-      <SheetContent className="flex w-full flex-col sm:max-w-lg">
-        <SheetHeader className="border-b pb-4">
-          <SheetTitle>{node ? "编辑菜单" : "新增菜单"}</SheetTitle>
-          <SheetDescription>
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="gap-0 p-0">
+        <DialogHeader className="border-b p-5 pr-10 pb-4">
+          <DialogTitle>{node ? "编辑菜单" : "新增菜单"}</DialogTitle>
+          <DialogDescription>
             目录用于分组，菜单对应页面路由，按钮/数据节点用于按钮与数据权限校验。
-          </SheetDescription>
-        </SheetHeader>
-        <form onSubmit={save} className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={save} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
           <div className="grid gap-2">
             <Label>节点类型</Label>
             <div className="flex flex-wrap gap-2">
@@ -602,16 +595,16 @@ function MenuFormSheet({
               在导航中显示
             </label>
           ) : null}
-          <SheetFooter className="mt-auto flex-row justify-end gap-2 border-t pt-4">
-            <Button type="button" variant="outline" onClick={onClose}>
+          <div className="mt-auto flex gap-2 border-t pt-4">
+            <Button type="button" variant="outline" className="flex-1" onClick={onClose} disabled={saving}>
               取消
             </Button>
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" className="flex-1" disabled={saving}>
               {saving ? "保存中…" : "保存"}
             </Button>
-          </SheetFooter>
+          </div>
         </form>
-      </SheetContent>
-    </Sheet>
+      </DialogContent>
+    </Dialog>
   )
 }
