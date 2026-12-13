@@ -423,6 +423,7 @@ type BatchLine = {
 }
 
 type BatchHeader = {
+  categoryId: string
   supplierId: string
   supplierLabel: string
   supplierContact: string
@@ -572,6 +573,7 @@ function releaseBatchLines(lines: BatchLine[]) {
 }
 
 const emptyBatchHeader: BatchHeader = {
+  categoryId: "",
   supplierId: "",
   supplierLabel: "",
   supplierContact: "",
@@ -1159,6 +1161,10 @@ export function ProcurementWorkspace() {
   }
 
   function addBatchImages(files: FileList | File[]) {
+    if (!batchHeader.categoryId) {
+      toast.error("请先选择类目")
+      return
+    }
     const images = Array.from(files).filter((file) => file.type.startsWith("image/"))
     if (!images.length) {
       toast.error("请上传 JPG、PNG 或 WebP 图片")
@@ -1229,6 +1235,10 @@ export function ProcurementWorkspace() {
 
   async function submitBatch(event: React.FormEvent) {
     event.preventDefault()
+    if (!batchHeader.categoryId) {
+      toast.error("请先选择类目")
+      return
+    }
     if (!batchHeader.supplierLabel.trim()) {
       toast.error("请选择供应商")
       return
@@ -1268,6 +1278,7 @@ export function ProcurementWorkspace() {
     }
     setBatchSaving(true)
     const header = {
+      category_id: Number(batchHeader.categoryId),
       supplier_id: batchHeader.supplierId ? Number(batchHeader.supplierId) : null,
       supplier_name: batchHeader.supplierLabel.trim(),
       supplier_contact: batchHeader.supplierContact.trim() || null,
@@ -2340,10 +2351,15 @@ export function ProcurementWorkspace() {
           <DialogHeader className="border-b p-5 pr-10 pb-4">
             <DialogTitle>批量采购</DialogTitle>
             <DialogDescription>
-              一次上传多张商品图，一张图对应一件商品。未选择已有商品时，会按图片新建草稿商品并设为主图。
+              请先选择类目，再上传商品图。一张图对应一件商品；新建草稿商品将归入所选类目。
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={submitBatch} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+            <div className="space-y-2">
+              <Label>商品类目 <span className="text-destructive">*</span></Label>
+              <CategorySearchSelect value={batchHeader.categoryId} onValueChange={(categoryId) => setBatchHeader((current) => ({ ...current, categoryId }))} rootCode={BAG_CATEGORY_ROOT_CODE} required />
+              <p className="text-xs text-muted-foreground">用于本次批量采购中新建的商品</p>
+            </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -2416,7 +2432,7 @@ export function ProcurementWorkspace() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <Label>采购明细</Label>
                 <div className="flex gap-2">
-                  <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={batchLines.length >= 50} render={<label />}>
+                  <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={!batchHeader.categoryId || batchLines.length >= 50} render={<label />}>
                     <ImagePlus className="size-3.5" />
                     上传商品图
                     <input
@@ -2434,7 +2450,7 @@ export function ProcurementWorkspace() {
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={batchLines.length >= 50}
+                    disabled={!batchHeader.categoryId || batchLines.length >= 50}
                     onClick={() => setBatchLines((current) => [...current, newBatchLine()])}
                   >
                     添加已有商品
@@ -2444,11 +2460,12 @@ export function ProcurementWorkspace() {
               {batchLines.length === 0 ? (
                 <button
                   type="button"
+                  disabled={!batchHeader.categoryId}
                   onClick={() => document.getElementById("batch-image-input")?.click()}
-                  className="flex min-h-28 w-full flex-col items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground hover:bg-muted/30"
+                  className="flex min-h-28 w-full flex-col items-center justify-center rounded-lg border border-dashed text-sm text-muted-foreground hover:bg-muted/30 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <ImagePlus className="mb-2 size-5" />
-                  上传多张商品图，一张图对应一件商品
+                  {batchHeader.categoryId ? "上传多张商品图，一张图对应一件商品" : "请先选择商品类目"}
                 </button>
               ) : null}
               <input

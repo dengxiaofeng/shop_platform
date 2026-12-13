@@ -904,6 +904,14 @@ def register_procurement_routes(bp: Blueprint) -> None:
         if len(items) > MAX_BATCH_ITEMS:
             return fail(f"一次最多登记 {MAX_BATCH_ITEMS} 件商品", 42201, 422)
 
+        try:
+            category_id = int(payload.get("category_id"))
+        except (TypeError, ValueError):
+            return fail("请先选择商品类目", 42201, 422)
+        category = db.session.get(ProductCategory, category_id)
+        if category is None or category.status != "enabled":
+            return fail("商品类目不存在或已停用", 42201, 422)
+
         supplier_id = None
         supplier_name = str(payload.get("supplier_name") or "").strip()
         supplier_contact = str(payload.get("supplier_contact") or "").strip() or None
@@ -1017,7 +1025,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
                     "product": product,
                     "sku": sku,
                     "create_title": create_title,
-                    "profile": _product_profile(item) if isinstance(item, dict) else None,
+                    "profile": {**(_product_profile(item) or {}), "category_id": category_id},
                     "quantity": quantity,
                     "unit_cost": unit_cost,
                     "image": image,
