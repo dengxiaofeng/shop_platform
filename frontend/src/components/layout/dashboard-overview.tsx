@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import {
   ArrowDownToLine,
@@ -159,7 +159,7 @@ export function DashboardOverview() {
       </section>
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(300px,1fr)]">
-        <section className="rounded-xl border bg-card p-6 shadow-xs">
+        <section className="min-w-0 rounded-xl border bg-card p-6 shadow-xs">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <h2 className="text-lg font-semibold">经营趋势</h2>
@@ -180,7 +180,7 @@ export function DashboardOverview() {
           </div>
         </section>
 
-        <section className="rounded-xl border bg-card p-6 shadow-xs">
+        <section className="self-start rounded-xl border bg-card p-6 shadow-xs">
           <h2 className="text-lg font-semibold">快捷处理</h2>
           <p className="mt-1 text-sm text-muted-foreground">常用运营流程</p>
           <div className="mt-5 divide-y">
@@ -265,6 +265,20 @@ function MetricCard({ title, value, detail, icon: Icon, href, tone }: { title: s
 }
 
 function TrendChart({ series }: { series: DayPoint[] }) {
+  const chartRef = useRef<HTMLDivElement>(null)
+  const [chartWidth, setChartWidth] = useState(640)
+
+  useEffect(() => {
+    const element = chartRef.current
+    if (!element) return
+    const observer = new ResizeObserver(([entry]) => {
+      const nextWidth = Math.round(entry.contentRect.width)
+      if (nextWidth > 0) setChartWidth(nextWidth)
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [series.length])
+
   if (!series.length) {
     return (
       <div className="flex h-72 items-center justify-center rounded-lg border border-dashed bg-muted/30 px-4 text-center">
@@ -275,15 +289,15 @@ function TrendChart({ series }: { series: DayPoint[] }) {
       </div>
     )
   }
-  const width = 640
-  const height = 232
-  const padding = { top: 18, right: 14, bottom: 30, left: 38 }
+  const width = chartWidth
+  const height = 256
+  const padding = { top: 18, right: 18, bottom: 32, left: 38 }
   const innerWidth = width - padding.left - padding.right
   const innerHeight = height - padding.top - padding.bottom
   const maxOrders = Math.max(1, ...series.map((point) => point.orders))
   const maxSales = Math.max(1, ...series.map((point) => Number(point.sales)))
   const step = innerWidth / series.length
-  const barWidth = Math.max(step * 0.42, 4)
+  const barWidth = Math.min(Math.max(step * 0.42, 4), 28)
   const orderY = (value: number) => padding.top + innerHeight - (value / maxOrders) * innerHeight
   const salesY = (value: number) => padding.top + innerHeight - (value / maxSales) * innerHeight
   const linePath = series
@@ -298,8 +312,8 @@ function TrendChart({ series }: { series: DayPoint[] }) {
         <span className="inline-flex items-center gap-1.5"><span className="size-2.5 rounded-sm bg-foreground/25" aria-hidden />订单数</span>
         <span className="inline-flex items-center gap-1.5"><span className="h-0.5 w-4 rounded bg-foreground" aria-hidden />销售额</span>
       </div>
-      <div className="relative mt-2">
-        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="近 14 天订单与销售额趋势" className="h-72 w-full">
+      <div ref={chartRef} className="relative mt-2 min-w-0">
+        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`近 ${series.length} 天订单与销售额趋势`} className="block h-64 w-full">
           {gridValues.map((ratio) => {
             const y = padding.top + innerHeight - ratio * innerHeight
             return (
@@ -322,11 +336,11 @@ function TrendChart({ series }: { series: DayPoint[] }) {
                   width={barWidth}
                   height={padding.top + innerHeight - y}
                   rx={2}
-                  className="fill-foreground/20"
+                  className="fill-primary/20"
                 >
                   <title>{`${point.date}：${point.orders} 单 · ¥${point.sales} · 上架 ${point.shelf_up} / 下架 ${point.shelf_down}`}</title>
                 </rect>
-                {index % 2 === 0 ? (
+                {index % (width < 520 ? 3 : 2) === 0 ? (
                   <text x={x} y={height - 10} textAnchor="middle" className="fill-muted-foreground font-mono text-[9px]">
                     {point.date.slice(5)}
                   </text>
@@ -334,12 +348,12 @@ function TrendChart({ series }: { series: DayPoint[] }) {
               </g>
             )
           })}
-          <path d={linePath} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinejoin="round" />
+          <path d={linePath} fill="none" className="stroke-primary" strokeWidth={2} strokeLinejoin="round" />
           {series.map((point, index) => {
             const x = padding.left + step * index + step / 2
             const y = salesY(Number(point.sales))
             return (
-              <circle key={`dot-${point.date}`} cx={x} cy={y} r={2} className="fill-background stroke-current" strokeWidth={1.4}>
+              <circle key={`dot-${point.date}`} cx={x} cy={y} r={2.5} className="fill-background stroke-primary" strokeWidth={1.6}>
                 <title>{`${point.date}：销售额 ¥${point.sales}`}</title>
               </circle>
             )
