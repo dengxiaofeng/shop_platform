@@ -3857,6 +3857,9 @@ def _register_orders(bp: Blueprint) -> None:
         if page_size not in {10, 20, 50}:
             page_size = 20
         platform_id = request.args.get("platform_id", type=int)
+        platform_code = (request.args.get("platform_code") or "").strip().lower()
+        if platform_code and platform_code not in {"fen95", "ebay", "wechat_mp"}:
+            return fail("平台筛选无效", 42201, 422)
         keyword = (request.args.get("order_no") or request.args.get("q") or "").strip()[:100]
         order_status = (request.args.get("order_status") or "").strip()
         buyer_remark = (request.args.get("buyer_remark") or "all").strip()
@@ -3868,6 +3871,8 @@ def _register_orders(bp: Blueprint) -> None:
         conditions = list(_order_view_filter(view))
         if platform_id is not None:
             conditions.append(Platform.id == platform_id)
+        if platform_code:
+            conditions.append(Platform.code == platform_code)
         if keyword:
             pattern = f"%{keyword}%"
             sku_order_ids = select(OrderItem.order_id).where(

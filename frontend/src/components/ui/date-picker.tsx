@@ -18,7 +18,7 @@ function dateValue(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
 }
 
-export function DatePicker({ id, value, onValueChange, placeholder = "选择日期", className }: { id?: string; value: string; onValueChange: (value: string) => void; placeholder?: string; className?: string }) {
+export function DatePicker({ id, ariaLabel, value, onValueChange, placeholder = "选择日期", className }: { id?: string; ariaLabel?: string; value: string; onValueChange: (value: string) => void; placeholder?: string; className?: string }) {
   const [open, setOpen] = useState(false)
   const [month, setMonth] = useState(() => { const date = parseDate(value) ?? new Date(); return new Date(date.getFullYear(), date.getMonth(), 1) })
   const selected = parseDate(value)
@@ -31,7 +31,7 @@ export function DatePicker({ id, value, onValueChange, placeholder = "选择日�
   function choose(date: Date) { onValueChange(dateValue(date)); setOpen(false) }
 
   return <Popover.Root open={open} onOpenChange={(next) => { setOpen(next); if (next) { const date = parseDate(value) ?? new Date(); setMonth(new Date(date.getFullYear(), date.getMonth(), 1)) } }}>
-    <Popover.Trigger id={id} className={cn("flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-3 text-left text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40", className)}>
+    <Popover.Trigger id={id} aria-label={ariaLabel} className={cn("flex h-9 w-full items-center justify-between rounded-md border border-input bg-background px-3 text-left text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40", className)}>
       <span className={value ? "text-foreground" : "text-muted-foreground"}>{selected ? `${selected.getFullYear()}年${selected.getMonth() + 1}月${selected.getDate()}日` : placeholder}</span>
       <CalendarDays className="size-4 shrink-0 text-muted-foreground" />
     </Popover.Trigger>

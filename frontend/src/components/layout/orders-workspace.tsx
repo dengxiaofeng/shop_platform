@@ -8,6 +8,7 @@ import { toast } from "sonner"
 import { OrderSubNav, orderViewByPath } from "@/components/layout/order-sub-nav"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { DatePicker } from "@/components/ui/date-picker"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { findPage } from "@/config/navigation"
@@ -75,7 +76,7 @@ type OrderFilters = {
   keyword: string
   createdFrom: string
   createdTo: string
-  buyerRemark: string
+  platformCode: string
 }
 
 type OrderEvent = {
@@ -198,15 +199,15 @@ function LineCover({ src, title }: { src: string | null | undefined; title: stri
   const [url, setUrl] = useState("")
   useEffect(() => {
     if (!src) {
-      setUrl("")
+      queueMicrotask(() => setUrl(""))
       return
     }
     if (src.startsWith("https://") || src.startsWith("http://")) {
-      setUrl(src)
+      queueMicrotask(() => setUrl(src))
       return
     }
     if (!src.startsWith("/")) {
-      setUrl("")
+      queueMicrotask(() => setUrl(""))
       return
     }
     // 本地商品图走鉴权接口，带 token 拉取后转 blob URL
@@ -237,7 +238,7 @@ function LineCover({ src, title }: { src: string | null | undefined; title: stri
 }
 
 function emptyFilters(): OrderFilters {
-  return { keyword: "", createdFrom: "", createdTo: "", buyerRemark: "all" }
+  return { keyword: "", createdFrom: "", createdTo: "", platformCode: "" }
 }
 
 function datePresetRange(preset: "today" | "7d" | "30d" | "month"): Pick<OrderFilters, "createdFrom" | "createdTo"> {
@@ -252,7 +253,7 @@ function datePresetRange(preset: "today" | "7d" | "30d" | "month"): Pick<OrderFi
   } else {
     start.setDate(1)
   }
-  const toIso = (date: Date) => date.toISOString().slice(0, 10)
+  const toIso = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
   return { createdFrom: toIso(start), createdTo: toIso(end) }
 }
 
@@ -289,7 +290,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
     if (applied.keyword.trim()) params.set("q", applied.keyword.trim())
     if (applied.createdFrom) params.set("created_from", applied.createdFrom)
     if (applied.createdTo) params.set("created_to", applied.createdTo)
-    if (applied.buyerRemark !== "all") params.set("buyer_remark", applied.buyerRemark)
+    if (applied.platformCode) params.set("platform_code", applied.platformCode)
     return api<OrderList>(`/orders?${params}`)
       .then((result) => {
         if (result.code !== 0) {
@@ -304,16 +305,21 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   }, [applied, page, pageSize, view])
 
   useEffect(() => {
-    void load()
+    const timer = window.setTimeout(() => void load(), 0)
+    return () => window.clearTimeout(timer)
   }, [load])
 
   useEffect(() => {
     if (!data) return
     const pages = Math.max(1, Math.ceil(data.total / (data.page_size || pageSize)))
-    if (page > pages) setPage(pages)
+    if (page > pages) queueMicrotask(() => setPage(pages))
   }, [data, page, pageSize])
 
   function applyFilters() {
+    if (filters.createdFrom && filters.createdTo && filters.createdFrom > filters.createdTo) {
+      toast.error("开始日期不能晚于结束日期")
+      return
+    }
     setApplied({ ...filters })
     setPage(1)
   }
@@ -346,17 +352,6 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   }, [detailId, loadDetail])
 
   const summary = data?.summary
-  const statCards = useMemo(
-    () => [
-      { label: "订单总数", value: summary?.total, href: "/orders" },
-      { label: "待付款", value: summary?.unpaid, href: "/orders/unpaid" },
-      { label: "待发货", value: summary?.pending_shipment, href: "/orders/pending-shipment" },
-      { label: "待收货", value: summary?.shipped, href: "/orders/shipped" },
-      { label: "已完成", value: summary?.completed, href: "/orders/completed" },
-      { label: "售后中", value: summary?.aftersales, href: "/orders/aftersales" },
-    ],
-    [summary],
-  )
   const listTotalPages = useMemo(() => {
     const total = data?.total ?? 0
     const size = data?.page_size ?? pageSize
@@ -469,7 +464,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
         <OrderSubNav pathname={pathname} summary={summary} />
 
         <div className="space-y-3 border-b bg-muted/15 px-5 py-4">
-          <div className="grid gap-3 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_minmax(0,0.8fr)_auto] lg:items-end">
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_minmax(10rem,0.65fr)_auto] xl:items-end">
             <label className="space-y-1.5 text-sm">
               <span className="text-muted-foreground">关键词</span>
               <input
@@ -483,40 +478,29 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                 className={cn(toolbarFieldClass, "w-full px-3")}
               />
             </label>
-            <div className="space-y-1.5 text-sm">
+            <div className="space-y-1.5 text-sm md:col-span-2 xl:col-span-1">
               <span className="text-muted-foreground">下单时间</span>
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="date"
-                  aria-label="开始日期"
-                  value={filters.createdFrom}
-                  onChange={(event) => setFilters((current) => ({ ...current, createdFrom: event.target.value }))}
-                  className={cn(toolbarFieldClass, "min-w-36 flex-1 px-3")}
-                />
+              <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">
+                <DatePicker ariaLabel="下单开始日期" value={filters.createdFrom} onValueChange={(value) => setFilters((current) => ({ ...current, createdFrom: value }))} placeholder="开始日期" />
                 <span className="text-muted-foreground">至</span>
-                <input
-                  type="date"
-                  aria-label="结束日期"
-                  value={filters.createdTo}
-                  onChange={(event) => setFilters((current) => ({ ...current, createdTo: event.target.value }))}
-                  className={cn(toolbarFieldClass, "min-w-36 flex-1 px-3")}
-                />
+                <DatePicker ariaLabel="下单结束日期" value={filters.createdTo} onValueChange={(value) => setFilters((current) => ({ ...current, createdTo: value }))} placeholder="结束日期" />
               </div>
             </div>
-            <label className="space-y-1.5 text-sm">
-              <span className="text-muted-foreground">买家备注</span>
+            <div className="space-y-1.5 text-sm">
+              <span className="text-muted-foreground">平台</span>
               <FilterSelect
-                label="买家备注"
-                value={filters.buyerRemark}
-                onValueChange={(value) => setFilters((current) => ({ ...current, buyerRemark: value }))}
+                label="平台"
+                value={filters.platformCode}
+                onValueChange={(value) => setFilters((current) => ({ ...current, platformCode: value }))}
                 className="w-full"
                 options={[
-                  { value: "all", label: "全部" },
-                  { value: "has", label: "有备注" },
-                  { value: "none", label: "无备注" },
+                  { value: "", label: "全部平台" },
+                  { value: "fen95", label: "95分" },
+                  { value: "ebay", label: "eBay" },
+                  { value: "wechat_mp", label: "微信" },
                 ]}
               />
-            </label>
+            </div>
             <div className="flex gap-2">
               <Button type="button" className="gap-1.5" onClick={applyFilters}>
                 <Search className="size-4" />
@@ -538,7 +522,12 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
               <button
                 key={preset}
                 type="button"
-                onClick={() => setFilters((current) => ({ ...current, ...datePresetRange(preset) }))}
+                onClick={() => {
+                  const next = { ...filters, ...datePresetRange(preset) }
+                  setFilters(next)
+                  setApplied(next)
+                  setPage(1)
+                }}
                 className="rounded-md border bg-background px-2.5 py-1 text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground"
               >
                 {label}
