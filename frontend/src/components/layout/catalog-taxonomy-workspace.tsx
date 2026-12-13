@@ -19,6 +19,7 @@ import {
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { SearchableSelect } from "@/components/ui/searchable-select"
 import { api, apiForm } from "@/lib/api"
 import { readSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
@@ -29,6 +30,8 @@ type BrandRow = {
   id: number
   name: string
   normalized_name: string
+  miniprogram_brand_id?: string | null
+  fen95_brand_id?: number | null
   status: string
   product_count: number
   has_logo?: boolean
@@ -71,7 +74,7 @@ function BrandLogo({ id, hasLogo, name, className }: { id: number; hasLogo: bool
 
   useEffect(() => {
     if (!hasLogo) {
-      setUrl("")
+      queueMicrotask(() => setUrl(""))
       return
     }
     const controller = new AbortController()
@@ -290,6 +293,8 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const [saving, setSaving] = useState(false)
   const [formName, setFormName] = useState("")
   const [formBrandStatus, setFormBrandStatus] = useState<"enabled" | "disabled">("enabled")
+  const [formMiniprogramBrandId, setFormMiniprogramBrandId] = useState("")
+  const [formFen95BrandId, setFormFen95BrandId] = useState("")
   const [formCategoryStatus, setFormCategoryStatus] = useState<"enabled" | "disabled">("enabled")
   const [formLogoFile, setFormLogoFile] = useState<File | null>(null)
   const [formRemoveLogo, setFormRemoveLogo] = useState(false)
@@ -297,6 +302,18 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   const [formCode, setFormCode] = useState("")
   const [formParentId, setFormParentId] = useState<number | null>(null)
   const [formSort, setFormSort] = useState("0")
+
+  const loadMiniprogramBrands = useCallback(async (query: string) => {
+    const result = await api<{ list: { id: string; name: string; nameEn?: string }[] }>(`/brands/miniprogram?q=${encodeURIComponent(query)}&page=1`)
+    if (result.code !== 0) return []
+    return result.data.list.map((brand) => ({ value: String(brand.id), label: `${brand.name}${brand.nameEn ? ` / ${brand.nameEn}` : ""} · ${brand.id}` }))
+  }, [])
+
+  const loadFen95Brands = useCallback(async (query: string) => {
+    const result = await api<{ items: { id: number; name: string; categories?: string }[] }>(`/brands/fen95?q=${encodeURIComponent(query)}`)
+    if (result.code !== 0) return []
+    return result.data.items.map((brand) => ({ value: String(brand.id), label: `${brand.name} · ${brand.id}`, hint: brand.categories || undefined }))
+  }, [])
 
   const title = mode === "brands" ? "品牌" : "商品类目"
 
@@ -438,11 +455,11 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
 
   useEffect(() => {
     if (!formLogoFile) {
-      setLogoPreviewUrl("")
+      queueMicrotask(() => setLogoPreviewUrl(""))
       return
     }
     const objectUrl = URL.createObjectURL(formLogoFile)
-    setLogoPreviewUrl(objectUrl)
+    queueMicrotask(() => setLogoPreviewUrl(objectUrl))
     return () => URL.revokeObjectURL(objectUrl)
   }, [formLogoFile])
 
@@ -458,6 +475,8 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
   function resetBrandForm() {
     setEditingBrand(null)
     setFormName("")
+    setFormMiniprogramBrandId("")
+    setFormFen95BrandId("")
     setFormBrandStatus("enabled")
     setFormLogoFile(null)
     setFormRemoveLogo(false)
@@ -468,6 +487,8 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
     if (brand) {
       setEditingBrand(brand)
       setFormName(brand.name)
+      setFormMiniprogramBrandId(brand.miniprogram_brand_id || "")
+      setFormFen95BrandId(brand.fen95_brand_id ? String(brand.fen95_brand_id) : "")
       setFormBrandStatus(brand.status === "disabled" ? "disabled" : "enabled")
     }
     setBrandDialogOpen(true)
@@ -483,6 +504,8 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
     try {
       const fd = new FormData()
       fd.append("name", formName.trim())
+      fd.append("miniprogram_brand_id", formMiniprogramBrandId.trim())
+      fd.append("fen95_brand_id", formFen95BrandId.trim())
       if (editingBrand) {
         fd.append("status", formBrandStatus)
         if (formRemoveLogo) fd.append("remove_logo", "1")
@@ -604,12 +627,13 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
         ) : mode === "brands" ? (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[860px] text-left text-sm">
+              <table className="w-full min-w-[980px] text-left text-sm">
                 <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
                   <tr>
                     <th className="px-5 py-3 font-medium">Logo</th>
                     <th className="px-5 py-3 font-medium">品牌</th>
                     <th className="px-5 py-3 font-medium">规范名</th>
+                    <th className="px-5 py-3 font-medium">小程序品牌ID</th>
                     <th className="px-5 py-3 font-medium">95分ID</th>
                     <th className="px-5 py-3 font-medium">95类目目</th>
                     <th className="px-5 py-3 font-medium">状态</th>
@@ -625,6 +649,13 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
                       </td>
                       <td className="px-5 py-3 font-medium">{brand.name}</td>
                       <td className="px-5 py-3 font-mono text-xs text-muted-foreground">{brand.normalized_name}</td>
+                      <td className="px-5 py-3 font-mono text-xs">
+                        {brand.miniprogram_brand_id ? (
+                          <span className="text-foreground">{brand.miniprogram_brand_id}</span>
+                        ) : (
+                          <span className="text-muted-foreground">未映射</span>
+                        )}
+                      </td>
                       <td className="px-5 py-3 font-mono text-xs">
                         {brand.fen95_ids?.length ? (
                           <span className="text-foreground">{brand.fen95_ids.join(" / ")}</span>
@@ -766,6 +797,30 @@ export function CatalogTaxonomyWorkspace({ pathname }: { pathname: "/products/br
             <div className="space-y-2">
               <Label htmlFor="brand-name">品牌名称</Label>
               <Input id="brand-name" value={formName} onChange={(event) => setFormName(event.target.value)} placeholder="例如 Chanel" autoFocus />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="brand-miniprogram-id">小程序品牌 ID（可选）</Label>
+              <SearchableSelect
+                id="brand-miniprogram-id"
+                value={formMiniprogramBrandId}
+                selectedLabel={editingBrand?.miniprogram_brand_id === formMiniprogramBrandId ? formMiniprogramBrandId : undefined}
+                onValueChange={setFormMiniprogramBrandId}
+                loadOptions={loadMiniprogramBrands}
+                placeholder="搜索小程序品牌名称"
+                searchPlaceholder="搜索小程序品牌名称"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="brand-fen95-id">95分品牌 ID（可选）</Label>
+              <SearchableSelect
+                id="brand-fen95-id"
+                value={formFen95BrandId}
+                selectedLabel={editingBrand?.fen95_brand_id && String(editingBrand.fen95_brand_id) === formFen95BrandId ? formFen95BrandId : undefined}
+                onValueChange={setFormFen95BrandId}
+                loadOptions={loadFen95Brands}
+                placeholder="搜索95分品牌名称或 ID"
+                searchPlaceholder="搜索95分品牌名称或 ID"
+              />
             </div>
             {editingBrand ? (
               <div className="space-y-2">

@@ -58,7 +58,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const stored = readSession()
     if (!stored) {
-      setLoading(false)
+      queueMicrotask(() => setLoading(false))
       router.replace("/login")
       return
     }
@@ -184,7 +184,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           <div className="ml-auto flex items-center gap-2">
             <GlobalSearch permissions={session.user.permissions} />
             <Button variant="ghost" size="icon" aria-label="切换深浅主题" onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}>{resolvedTheme === "dark" ? <Sun /> : <Moon />}</Button>
-            <NotificationBell />
+            {session.user.permissions.includes("menu.system.notifications") && <NotificationBell />}
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={

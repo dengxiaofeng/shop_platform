@@ -7,6 +7,7 @@ import { Search } from "lucide-react"
 import { toast } from "sonner"
 
 import { usePermissions } from "@/components/layout/permissions-context"
+import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { api } from "@/lib/api"
@@ -27,6 +28,8 @@ type InventoryRow = {
   product_id: number
   product_no: string
   title: string
+  has_image: boolean
+  image_url: string | null
   warehouse_name: string
   on_hand: number
   reserved: number
@@ -245,8 +248,10 @@ function OverviewPanel({ initialQuery, canAdjust, canStocktake }: { initialQuery
                 {data?.items.map((row) => (
                   <tr key={row.id}>
                     <td className="px-5 py-3">
-                      <Link href={`/products/${row.product_id}`} className="font-medium hover:text-primary">{row.title}</Link>
-                      <span className="mt-1 block text-xs text-muted-foreground">{row.product_no}</span>
+                      <div className="flex min-w-56 items-center gap-3">
+                        <Link href={`/products/${row.product_id}`} aria-label={`查看${row.title}`} className="shrink-0"><ProductThumbnail id={row.product_id} hasImage={row.has_image} imageUrl={row.image_url} className="size-12 rounded-md" /></Link>
+                        <div className="min-w-0"><Link href={`/products/${row.product_id}`} className="font-medium hover:text-primary">{row.title}</Link><span className="mt-1 block text-xs text-muted-foreground">{row.product_no}</span></div>
+                      </div>
                     </td>
                     <td className="px-5 py-3 font-mono text-xs">{row.sku_code}</td>
                     <td className="px-5 py-3">{row.warehouse_name}</td>

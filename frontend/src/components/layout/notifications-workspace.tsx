@@ -105,6 +105,12 @@ export function NotificationsWorkspace() {
     return () => window.clearInterval(timer)
   }, [load])
 
+  useEffect(() => {
+    const refresh = () => void load({ silent: true })
+    window.addEventListener("notifications:changed", refresh)
+    return () => window.removeEventListener("notifications:changed", refresh)
+  }, [load])
+
   const tabs = useMemo(() => {
     const entries = [
       { value: "all", label: "全部", count: unread.all },
@@ -112,11 +118,9 @@ export function NotificationsWorkspace() {
       { value: "listing", label: "上架消息", count: unread.listing },
       { value: "inventory", label: "库存消息", count: unread.inventory },
     ]
-    if ((unread.system ?? 0) > 0 || category === "system") {
-      entries.push({ value: "system", label: "系统消息", count: unread.system })
-    }
+    entries.push({ value: "system", label: "系统消息", count: unread.system })
     return entries
-  }, [category, unread])
+  }, [unread])
 
   const groups = useMemo(() => {
     const map = new Map<string, { label: string; rows: NotificationItem[] }>()
@@ -141,7 +145,7 @@ export function NotificationsWorkspace() {
         return
       }
       toast.success(result.data.updated ? `已标记 ${result.data.updated} 条为已读` : "没有未读消息")
-      void load({ silent: true })
+      window.dispatchEvent(new Event("notifications:changed"))
     } catch {
       toast.error("操作失败，请检查服务连接")
     } finally {
@@ -149,28 +153,22 @@ export function NotificationsWorkspace() {
     }
   }
 
-  function openItem(item: NotificationItem) {
+  async function openItem(item: NotificationItem) {
     if (!item.read) {
-      setData((current) =>
-        current
-          ? {
-              ...current,
-              items: current.items.map((row) =>
-                row.id === item.id ? { ...row, read: true, read_at: new Date().toISOString() } : row,
-              ),
-            }
-          : current,
-      )
-      void api<{ unread: Unread }>(`/notifications/${item.id}/read`, { method: "POST" })
-        .then((result) => {
-          if (result.code !== 0 || !result.data?.unread) return
-          const nextUnread = result.data.unread
-          setData((current) => (current ? { ...current, unread: nextUnread } : current))
-        })
-        .catch(() => {})
+      try {
+        const result = await api<{ unread: Unread }>(`/notifications/${item.id}/read`, { method: "POST" })
+        if (result.code !== 0 || !result.data) { toast.error(result.message || "标记已读失败"); return }
+        setData((current) => current ? {
+          ...current,
+          unread: result.data.unread,
+          total: unreadOnly ? Math.max(0, current.total - 1) : current.total,
+          items: unreadOnly ? current.items.filter((row) => row.id !== item.id) : current.items.map((row) => row.id === item.id ? { ...row, read: true, read_at: new Date().toISOString() } : row),
+        } : current)
+        window.dispatchEvent(new Event("notifications:changed"))
+      } catch { toast.error("标记已读失败，请检查服务连接"); return }
     }
     const link = typeof item.payload?.link === "string" ? item.payload.link : ""
-    if (link) router.push(link)
+    if (link.startsWith("/") && !link.startsWith("//")) router.push(link)
   }
 
   const filtered = Boolean(query || unreadOnly || category !== "all")

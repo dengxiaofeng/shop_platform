@@ -964,6 +964,28 @@ def _register_catalog(bp: Blueprint) -> None:
                     source_detail.pop("flaws", None)
                 attributes["source_detail"] = source_detail
 
+        if "ebay_aspects" in body:
+            raw_aspects = body["ebay_aspects"]
+            if not isinstance(raw_aspects, dict) or len(raw_aspects) > 100:
+                return fail("类目属性格式无效", 42201, 422)
+            cleaned_aspects = {}
+            for name, raw_value in raw_aspects.items():
+                if not isinstance(name, str) or not isinstance(raw_value, str) or len(name) > 128 or len(raw_value) > 512:
+                    return fail("类目属性格式无效", 42201, 422)
+                if name.strip() and raw_value.strip():
+                    cleaned_aspects[name.strip()] = [raw_value.strip()]
+            ebay_publish = attributes.get("ebay_publish")
+            ebay_publish = dict(ebay_publish) if isinstance(ebay_publish, dict) else {}
+            if cleaned_aspects:
+                ebay_publish["aspects"] = cleaned_aspects
+            else:
+                ebay_publish.pop("aspects", None)
+            if ebay_publish:
+                attributes["ebay_publish"] = ebay_publish
+            else:
+                attributes.pop("ebay_publish", None)
+            updated_fields.append("ebay_aspects")
+
         for key, model_cls, label in (
             ("brand_id", ProductBrand, "品牌"),
             ("category_id", ProductCategory, "类目"),
@@ -1222,7 +1244,7 @@ def _register_catalog(bp: Blueprint) -> None:
         fen95_category_map = fen95_brand_categories(fen95_account_id)
 
         def _brand_fen95_fields(brand: ProductBrand) -> tuple[list[int], str]:
-            ids = match_ids_in_directory(brand.name, fen95_directory)
+            ids = [brand.fen95_brand_id] if brand.fen95_brand_id is not None else match_ids_in_directory(brand.name, fen95_directory)
             merged: list[str] = []
             for remote_id in ids:
                 for part in (fen95_category_map.get(remote_id) or "").split("、"):
@@ -1254,6 +1276,45 @@ def _register_catalog(bp: Blueprint) -> None:
         payload = request.get_json(silent=True) or {}
         return (payload.get("name") or "").strip()
 
+    def _brand_miniprogram_id_from_request() -> tuple[bool, str | None]:
+        """返回 (是否提供该字段, 规整后的值)。空串视为清除映射。"""
+        if _is_multipart():
+            if "miniprogram_brand_id" not in request.form:
+                return False, None
+            raw = request.form.get("miniprogram_brand_id")
+        else:
+            payload = request.get_json(silent=True) or {}
+            if "miniprogram_brand_id" not in payload:
+                return False, None
+            raw = payload.get("miniprogram_brand_id")
+        value = str(raw or "").strip()
+        return True, value or None
+
+    def _brand_fen95_id_from_request() -> tuple[bool, int | None, str | None]:
+        from app.models.entities import Fen95BaseData
+
+        payload = request.form if _is_multipart() else (request.get_json(silent=True) or {})
+        if "fen95_brand_id" not in payload:
+            return False, None, None
+        raw = str(payload.get("fen95_brand_id") or "").strip()
+        if not raw:
+            return True, None, None
+        try:
+            value = int(raw)
+        except ValueError:
+            return True, None, "95分品牌 ID 无效"
+        if value <= 0:
+            return True, None, "95分品牌 ID 无效"
+        from app.services.order_sync import get_fen95_account
+        account = get_fen95_account()
+        if account is None or db.session.scalar(select(Fen95BaseData.id).where(
+            Fen95BaseData.account_id == account.id,
+            Fen95BaseData.data_type == "brand",
+            Fen95BaseData.remote_id == value,
+        )) is None:
+            return True, None, "95分品牌不存在"
+        return True, value, None
+
     def _serialize_brand_row(
         brand: ProductBrand,
         product_count: int = 0,
@@ -1264,6 +1325,8 @@ def _register_catalog(bp: Blueprint) -> None:
             "id": brand.id,
             "name": brand.name,
             "normalized_name": brand.normalized_name,
+            "miniprogram_brand_id": brand.miniprogram_brand_id,
+            "fen95_brand_id": brand.fen95_brand_id,
             "status": brand.status,
             "product_count": product_count,
             "has_logo": bool(brand.logo_object_key),
@@ -1283,7 +1346,25 @@ def _register_catalog(bp: Blueprint) -> None:
         existing = db.session.scalar(select(ProductBrand).where(ProductBrand.normalized_name == normalized))
         if existing is not None:
             return fail("品牌已存在", 42202, 422)
+        miniprogram_provided, miniprogram_brand_id = _brand_miniprogram_id_from_request()
+        if miniprogram_provided and miniprogram_brand_id is not None:
+            if len(miniprogram_brand_id) > 64:
+                return fail("小程序品牌 ID 无效", 42204, 422)
+            mapped = db.session.scalar(
+                select(ProductBrand).where(ProductBrand.miniprogram_brand_id == miniprogram_brand_id)
+            )
+            if mapped is not None:
+                return fail("小程序品牌 ID 已被其他品牌映射", 42205, 422)
+        fen95_provided, fen95_brand_id, fen95_error = _brand_fen95_id_from_request()
+        if fen95_error:
+            return fail(fen95_error, 42204, 422)
+        if fen95_brand_id is not None and db.session.scalar(select(ProductBrand.id).where(ProductBrand.fen95_brand_id == fen95_brand_id)) is not None:
+            return fail("95分品牌 ID 已被其他品牌映射", 42205, 422)
         brand = ProductBrand(name=name, normalized_name=normalized, status="enabled")
+        if miniprogram_provided:
+            brand.miniprogram_brand_id = miniprogram_brand_id
+        if fen95_provided:
+            brand.fen95_brand_id = fen95_brand_id
         db.session.add(brand)
         db.session.flush()
         logo = request.files.get("logo") if _is_multipart() else None
@@ -1330,6 +1411,29 @@ def _register_catalog(bp: Blueprint) -> None:
             brand.normalized_name = normalized
         brand.name = name
         brand.status = status
+
+        miniprogram_provided, miniprogram_brand_id = _brand_miniprogram_id_from_request()
+        if miniprogram_provided:
+            if miniprogram_brand_id is not None:
+                if len(miniprogram_brand_id) > 64:
+                    return fail("小程序品牌 ID 无效", 42204, 422)
+                mapped = db.session.scalar(
+                    select(ProductBrand).where(
+                        ProductBrand.miniprogram_brand_id == miniprogram_brand_id,
+                        ProductBrand.id != brand.id,
+                    )
+                )
+                if mapped is not None:
+                    return fail("小程序品牌 ID 已被其他品牌映射", 42205, 422)
+            brand.miniprogram_brand_id = miniprogram_brand_id
+
+        fen95_provided, fen95_brand_id, fen95_error = _brand_fen95_id_from_request()
+        if fen95_error:
+            return fail(fen95_error, 42204, 422)
+        if fen95_brand_id is not None and db.session.scalar(select(ProductBrand.id).where(ProductBrand.fen95_brand_id == fen95_brand_id, ProductBrand.id != brand.id)) is not None:
+            return fail("95分品牌 ID 已被其他品牌映射", 42205, 422)
+        if fen95_provided:
+            brand.fen95_brand_id = fen95_brand_id
 
         if remove_logo:
             brand_media.clear_logo(brand)
@@ -2199,6 +2303,41 @@ def _register_publishing(bp: Blueprint) -> None:
                 "active_listings": db.session.scalar(select(func.count(PlatformProduct.id)).where(PlatformProduct.remote_status == "active")) or 0,
             },
         })
+
+    @bp.get("/brands/fen95")
+    @permission_required("menu.brands", "product.update", mode="any")
+    def fen95_brands():
+        from app.services.fen95_base_data import list_rows
+        from app.services.order_sync import get_fen95_account
+
+        account = get_fen95_account()
+        if account is None:
+            return ok({"items": []})
+        items = list_rows(account.id, data_type="brand", keyword=(request.args.get("q") or "")[:100], limit=2000)
+        return ok({"items": items})
+
+    @bp.get("/brands/miniprogram")
+    @permission_required("menu.brands", "product.update", mode="any")
+    def miniprogram_brands():
+        from app.adapters.miniprogram.adapter import MiniProgramOpenClient, MiniProgramOpenError
+
+        page = request.args.get("page", 1, type=int)
+        if page is None or page < 1:
+            return fail("页码无效", 42201, 422)
+        account = db.session.scalar(
+            select(PlatformAccount)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(Platform.code == "wechat_mp", PlatformAccount.status == "enabled")
+            .order_by(PlatformAccount.id)
+        )
+        try:
+            data = MiniProgramOpenClient.from_account(account).list_brands(
+                q=request.args.get("q", "").strip()[:100],
+                page=page, pageSize=20, enabled="true",
+            )
+        except MiniProgramOpenError as exc:
+            return fail(str(exc), 50201, 502)
+        return ok(data)
 
     @bp.get("/platforms/miniprogram/health")
     @permission_required("menu.platforms")

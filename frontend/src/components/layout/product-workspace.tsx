@@ -114,14 +114,13 @@ const CHANNEL_SHORT_LABELS: Record<string, string> = {
   wechat_mp: "小程序",
   fen95: "95分",
   ebay: "eBay",
-  hongbulin: "红布林",
 }
 
+// 挂售可选平台；红布林暂不开放挂售
 const PUBLISH_PLATFORM_OPTIONS = [
   { code: "wechat_mp", label: "微信小程序" },
   { code: "fen95", label: "95分" },
   { code: "ebay", label: "eBay" },
-  { code: "hongbulin", label: "红布林" },
 ] as const
 
 const channelStatusClass: Record<ChannelListingStatus, string> = {
@@ -153,7 +152,14 @@ function publishMenuStatusHint(status: ChannelListingStatus | undefined) {
 }
 
 function productHasUnpublishOptions(item: ProductRow) {
-  return item.can_shelf_down || item.channel_listings?.some((row) => row.can_unpublish)
+  return (
+    item.can_shelf_down ||
+    Boolean(
+      item.channel_listings?.some(
+        (row) => row.can_unpublish && PUBLISH_PLATFORM_OPTIONS.some((platform) => platform.code === row.code),
+      ),
+    )
+  )
 }
 
 function ProductUnpublishMenu({
@@ -230,9 +236,13 @@ function ProductUnpublishMenu({
 
 function ProductPublishMenu({ productId, listings }: { productId: number; listings?: ChannelListing[] }) {
   const router = useRouter()
-  const byCode = new Map(listings?.map((row) => [row.code, row.status]) ?? [])
+  // 红布林已屏蔽挂售，历史渠道状态不参与展示
+  const visibleListings = listings?.filter((row) =>
+    PUBLISH_PLATFORM_OPTIONS.some((platform) => platform.code === row.code),
+  )
+  const byCode = new Map(visibleListings?.map((row) => [row.code, row.status]) ?? [])
   // 存在已下架的渠道时，按钮文案改为「重新挂售」
-  const hasInactive = listings?.some((row) => row.status === "inactive") ?? false
+  const hasInactive = visibleListings?.some((row) => row.status === "inactive") ?? false
 
   return (
     <DropdownMenu>
@@ -264,8 +274,12 @@ function ProductPublishMenu({ productId, listings }: { productId: number; listin
 }
 
 function ProductChannelListings({ listings }: { listings?: ChannelListing[] }) {
-  const rows = listings?.length
-    ? listings
+  // 红布林已屏蔽挂售，渠道标签不再展示
+  const visibleListings = listings?.filter((row) =>
+    PUBLISH_PLATFORM_OPTIONS.some((platform) => platform.code === row.code),
+  )
+  const rows = visibleListings?.length
+    ? visibleListings
     : (Object.keys(CHANNEL_SHORT_LABELS) as string[]).map((code) => ({
         code,
         name: CHANNEL_SHORT_LABELS[code] ?? code,

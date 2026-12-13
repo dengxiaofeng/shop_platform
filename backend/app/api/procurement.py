@@ -480,7 +480,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
         return ok(payload)
 
     @bp.get("/procurements/catalog-attributes")
-    @permission_required("menu.procurement", "product.create", mode="any")
+    @permission_required("menu.procurement", "product.create", "menu.products", mode="any")
     def procurement_catalog_attributes():
         from app.services.catalog_associations import build_attribute_associations
 
@@ -500,6 +500,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
             category_id,
             marketplace_id=(request.args.get("marketplace_id") or "").strip() or None,
             values=values,
+            translate_aspect=(request.args.get("translate_aspect") or "").strip()[:128] or None,
         )
         return ok(payload)
 

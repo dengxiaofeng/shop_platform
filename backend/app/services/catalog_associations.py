@@ -532,6 +532,7 @@ def build_attribute_associations(
     category_id: int,
     marketplace_id: str | None = None,
     values: dict[str, str] | None = None,
+    translate_aspect: str | None = None,
 ) -> dict[str, Any]:
     """系列/货号/型号/颜色/材质/规格/成色 → eBay 类目属性与 95分 发布字段的只读关联。"""
     market = str(marketplace_id or DEFAULT_MARKETPLACE)
@@ -548,7 +549,10 @@ def build_attribute_associations(
         payload["ebay_category_note"] = "请先选择类目完成 eBay 类目关联"
     else:
         payload["ebay_category_id"] = str(mapping.get("ebay_category_id") or "")
-        aspects = cached_category_aspects(market, payload["ebay_category_id"])
+        aspects = cached_category_aspects(
+            market, payload["ebay_category_id"],
+            with_translation=bool(translate_aspect), aspect_name=translate_aspect,
+        )
         if not aspects:
             # 缓存未命中（如映射由官方建议新建）时回源同步类目属性
             account = get_ebay_account()

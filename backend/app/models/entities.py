@@ -137,6 +137,9 @@ class ProductBrand(TimestampMixin, db.Model):
     id: Mapped[int] = _pk()
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     normalized_name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    # 小程序商城品牌 ID（brands.id，slug 形式如 chanel），用于同步小程序品牌数据
+    miniprogram_brand_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    fen95_brand_id: Mapped[int | None] = mapped_column(BigInteger, unique=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="enabled")
     logo_object_key: Mapped[str | None] = mapped_column(String(512))
     logo_mime_type: Mapped[str | None] = mapped_column(String(64))

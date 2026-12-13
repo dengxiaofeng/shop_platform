@@ -16,15 +16,94 @@
 from __future__ import annotations
 
 import json
+import re
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from flask import current_app
 
 from app.adapters.base import PlatformAdapter
 from app.common.credentials import decrypt_credentials
+
+
+_CATALOG_TTL_SECONDS = 300
+_CATALOG_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _fold_name(value: Any) -> str:
+    """品牌 / 类目名称归一：去重音、忽略大小写与空白，保留中文，便于跨系统名称匹配。"""
+    text = unicodedata.normalize("NFKD", str(value or "").strip())
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return "".join(text.lower().split())
+
+
+def _name_variants(value: Any) -> list[str]:
+    """品牌名常见「CHANEL|香奈儿」「Hermès 爱马仕」写法：整名与拆段都作为匹配候选。"""
+    text = str(value or "").strip()
+    if not text:
+        return []
+    keys = [_fold_name(text)]
+    for part in re.split(r"[|｜/／,，、]+", text):
+        key = _fold_name(part)
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _catalog_indexes(meta: dict) -> tuple[dict[str, str], dict[str, str]]:
+    """小程序品牌 / 类目元数据 → 名称（含英文名）到 ID 的映射。"""
+    brands: dict[str, str] = {}
+    for row in (meta or {}).get("brands") or []:
+        if not isinstance(row, dict):
+            continue
+        brand_id = str(row.get("id") or "").strip()
+        if not brand_id:
+            continue
+        for name in (row.get("name"), row.get("nameEn")):
+            key = _fold_name(name)
+            if key:
+                brands.setdefault(key, brand_id)
+    categories: dict[str, str] = {}
+    for row in (meta or {}).get("categories") or []:
+        if not isinstance(row, dict):
+            continue
+        category_id = str(row.get("id") or "").strip()
+        key = _fold_name(row.get("name"))
+        if category_id and key:
+            categories.setdefault(key, category_id)
+    return brands, categories
+
+
+def _safe_catalog_indexes(client: "MiniProgramOpenClient") -> tuple[dict[str, str], dict[str, str]]:
+    """读取并缓存品牌 / 类目映射；接口不可用时返回空映射（退回按名称同步）。"""
+    now = time.monotonic()
+    cached = _CATALOG_CACHE.get(client.base_url)
+    if cached is not None and now - cached[0] < _CATALOG_TTL_SECONDS:
+        meta = cached[1]
+    else:
+        try:
+            meta = client.catalog_meta() or {}
+        except Exception:  # noqa: BLE001 - 元数据只影响 ID 映射，不阻断挂售
+            meta = {}
+        meta = meta if isinstance(meta, dict) else {}
+        _CATALOG_CACHE[client.base_url] = (now, meta)
+    return _catalog_indexes(meta)
+
+
+def _remote_status_from_product(product: dict) -> str:
+    """小程序商品状态 → 本系统 remote_status。"""
+    review = str(product.get("reviewStatus") or "").strip().lower()
+    if review == "rejected":
+        return "failed"
+    if review == "pending":
+        return "publishing"
+    status = str(product.get("status") or "").strip().lower()
+    return {"listed": "active", "delisted": "inactive", "unlisted": "inactive"}.get(status, "unknown")
 
 
 class MiniProgramOpenError(Exception):
@@ -147,6 +226,9 @@ class MiniProgramOpenClient:
     def catalog_meta(self) -> dict:
         return self._request("GET", "/open/catalog/meta")
 
+    def list_brands(self, **params: Any) -> dict:
+        return self._request("GET", "/open/brands", params=params)
+
     def list_products(self, **params: Any) -> dict:
         return self._request("GET", "/open/products", params=params)
 
@@ -260,7 +342,9 @@ class MiniProgramAdapter(PlatformAdapter):
         if not isinstance(items, list):
             return self._fail(RuntimeError("payload 需包含 products 列表或带 externalId 的商品对象"), action="publish_product")
         try:
-            summary = self.client_for(account).sync_products(items)
+            client = self.client_for(account)
+            items = [self._map_catalog_fields(client, item) for item in items]
+            summary = client.sync_products(items)
         except Exception as exc:  # noqa: BLE001
             return self._fail(exc, action="publish_product")
         failed = [row for row in summary.get("results") or [] if not row.get("ok")]
@@ -278,6 +362,33 @@ class MiniProgramAdapter(PlatformAdapter):
             external_id=next((str(row.get("externalId")) for row in summary.get("results") or [] if row.get("externalId")), None),
             data=summary,
         )
+
+    @staticmethod
+    def _map_catalog_fields(client: MiniProgramOpenClient, item: dict) -> dict:
+        """把品牌 / 类目名称解析成小程序本店 ID；对不上时保留名称，交给远端校验。"""
+        if not isinstance(item, dict):
+            return item
+        mapped = dict(item)
+        brand_key = item.get("brandName") or item.get("brand")
+        category_key = item.get("categoryName") or item.get("categoryLabel") or item.get("category")
+        if not brand_key and not category_key:
+            return mapped
+        brands, categories = _safe_catalog_indexes(client)
+        brand_id = next(
+            (brands[key] for key in _name_variants(brand_key) if brands.get(key)), None
+        ) if brand_key else None
+        if brand_id:
+            mapped["brandId"] = brand_id
+        category_id = next(
+            (categories[key] for key in _name_variants(category_key) if categories.get(key)), None
+        ) if category_key else None
+        if category_id:
+            mapped["categoryId"] = category_id
+            mapped.pop("categoryName", None)
+        elif "categoryName" in mapped:
+            # 分类名对不上时移除 categoryName，避免远端按名称精确匹配直接失败
+            mapped.pop("categoryName", None)
+        return mapped
 
     def unpublish_product(self, account, payload) -> dict:
         ids = self._external_ids(payload)
@@ -323,7 +434,15 @@ class MiniProgramAdapter(PlatformAdapter):
             return self._fail(RuntimeError("payload 需包含 externalId"), action=action)
         if field not in payload:
             return self._fail(RuntimeError(f"payload 需包含 {field}"), action=action)
-        item = {"externalId": str(payload["externalId"]), field: payload[field]}
+        item: dict[str, Any] = {"externalId": str(payload["externalId"]), field: payload[field]}
+        if field == "price":
+            # 本系统价格单位元，小程序开放接口要求分
+            try:
+                item[field] = int(
+                    (Decimal(str(payload[field])) * 100).to_integral_value(rounding=ROUND_HALF_UP)
+                )
+            except (ArithmeticError, ValueError):
+                return self._fail(RuntimeError("price 需为数字（单位元）"), action=action)
         try:
             summary = self.client_for(account).sync_products([item])
         except Exception as exc:  # noqa: BLE001
@@ -345,6 +464,40 @@ class MiniProgramAdapter(PlatformAdapter):
         if not isinstance(raw, list):
             return []
         return [str(item).strip() for item in raw if str(item).strip()]
+
+    # ---- 状态核对 ----
+
+    def get_product_status(self, account, external_listing_id) -> dict:
+        """按 externalId 查询商品，映射为在售 / 下架 / 待审核 / 审核未通过。"""
+        external = str(external_listing_id or "").strip()
+        if not external:
+            return self._fail(RuntimeError("缺少小程序商品编号"), action="get_product_status")
+        try:
+            data = self.client_for(account).list_products(externalId=external, pageSize=20)
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(exc, action="get_product_status")
+        rows = data.get("list") if isinstance(data, dict) else None
+        product = next(
+            (row for row in rows or [] if str(row.get("externalId") or "").strip() == external),
+            None,
+        )
+        if product is None:
+            return self._fail(
+                MiniProgramOpenError(f"小程序未找到商品：{external}"), action="get_product_status"
+            )
+        remote_status = _remote_status_from_product(product)
+        label = {
+            "active": "在售",
+            "inactive": "已下架",
+            "failed": "审核未通过",
+            "publishing": "待审核",
+        }.get(remote_status, "未知")
+        return self._ok(
+            f"小程序商品状态：{product.get('status') or 'unknown'}（{label}）",
+            remote_status=remote_status,
+            external_id=external,
+            data=product,
+        )
 
     # ---- 订单 ----
 

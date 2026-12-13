@@ -12,14 +12,25 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SearchableSelect } from "@/components/ui/searchable-select"
+import { BAG_CATEGORY_ROOT_CODE } from "@/components/layout/category-search-select"
 
 type SourceImage = { url: string; label: string }
+type CatalogAttribute = { name: string; name_zh: string; local_field: string | null; local_field_label: string; values: { value: string; value_zh: string }[] }
+const localAttributeFields = [
+  { key: "series", label: "系列", productKey: "series" },
+  { key: "articleNo", label: "货号", productKey: "article_no" },
+  { key: "modelName", label: "型号", productKey: "model_name" },
+  { key: "color", label: "颜色", productKey: "color" },
+  { key: "material", label: "材质", productKey: "material" },
+  { key: "specification", label: "规格", productKey: "specification" },
+] as const
 type ProductDetail = {
   id: number; product_no: string; title: string; brand: string | null; category: string | null;
   brand_id: number | null; category_id: number | null; condition_grade: string | null;
   series: string | null; article_no: string | null; model_name: string | null;
   color: string | null; material: string | null; specification: string | null;
   condition: string | null; description: string | null; defects: unknown; accessories: unknown;
+  ebay_aspects?: Record<string, string | string[]>;
   origin: string; platform_status: string | null; lifecycle_status: string;
   source_sku: string | null; platform_item_id: string | null; store: string | null;
   release_date: string | null; sold_at: string | null; market_price: string | number | null;
@@ -89,11 +100,11 @@ function defectText(value: unknown) {
 }
 
 function Field({ label, value }: { label: string; value: unknown }) {
-  return <div className="grid grid-cols-[5.5rem_minmax(0,1fr)] gap-3 border-b py-3 text-sm last:border-b-0"><dt className="text-muted-foreground">{label}</dt><dd className="min-w-0 break-words">{asText(value)}</dd></div>
+  return <div className="min-w-0 space-y-1.5"><dt className="text-xs font-medium text-muted-foreground">{label}</dt><dd className="min-h-9 break-words rounded-md border bg-muted/20 px-3 py-2 text-sm leading-5">{asText(value)}</dd></div>
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
-  return <section className="overflow-hidden rounded-xl border bg-card"><h2 className="border-b px-5 py-3.5 text-sm font-semibold">{title}</h2><div className="px-5 py-2">{children}</div></section>
+function Section({ title, description, children }: { title: string; description?: string; children: React.ReactNode }) {
+  return <section className="overflow-hidden rounded-xl border bg-card"><div className="border-b px-5 py-4"><h2 className="text-sm font-semibold">{title}</h2>{description && <p className="mt-1 text-xs text-muted-foreground">{description}</p>}</div><div className="p-5">{children}</div></section>
 }
 
 function EditThumbnail({ productId, imageId, className }: { productId: number; imageId: number; className?: string }) {
@@ -125,13 +136,15 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const [editing, setEditing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [form, setForm] = useState<ProductForm>(emptyForm)
+  const [catalogState, setCatalogState] = useState<{ categoryId: string; attributes: CatalogAttribute[] }>({ categoryId: "", attributes: [] })
+  const translatedAspectsRef = useRef(new Set<string>())
+  const [extraAspects, setExtraAspects] = useState<Record<string, string>>({})
   const [primaryChoice, setPrimaryChoice] = useState<PrimaryChoice | null>(null)
   const [detailItems, setDetailItems] = useState<DetailItem[]>([])
   const [removedImageIds, setRemovedImageIds] = useState<number[]>([])
   const originalPrimaryRef = useRef<number | null>(null)
 
-  const loadProduct = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true)
+  const loadProduct = useCallback(async () => {
     try {
       const result = await api<ProductDetail>(`/products/${productId}`)
       if (result.code !== 0) { setError(result.message); return }
@@ -144,7 +157,18 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
     }
   }, [productId])
 
-  useEffect(() => { void loadProduct() }, [loadProduct])
+  useEffect(() => { queueMicrotask(() => void loadProduct()) }, [loadProduct])
+
+  const activeCategoryId = editing ? form.categoryId : product?.category_id ? String(product.category_id) : ""
+  const catalogAttributes = catalogState.categoryId === activeCategoryId ? catalogState.attributes : []
+  useEffect(() => {
+    if (!activeCategoryId) return
+    let cancelled = false
+    void api<{ attributes: CatalogAttribute[] }>(`/procurements/catalog-attributes?category_id=${encodeURIComponent(activeCategoryId)}`)
+      .then((result) => { if (!cancelled) setCatalogState({ categoryId: activeCategoryId, attributes: result.code === 0 ? result.data.attributes ?? [] : [] }) })
+      .catch(() => { if (!cancelled) setCatalogState({ categoryId: activeCategoryId, attributes: [] }) })
+    return () => { cancelled = true }
+  }, [activeCategoryId])
 
   const loadBrandOptions = useCallback(async (query: string) => {
     const suffix = query ? `&q=${encodeURIComponent(query)}` : ""
@@ -155,7 +179,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
 
   const loadCategoryOptions = useCallback(async (query: string) => {
     const suffix = query ? `&q=${encodeURIComponent(query)}` : ""
-    const result = await api<{ items: { id: number; name: string }[] }>(`/categories?status=all&limit=50${suffix}`)
+    const result = await api<{ items: { id: number; name: string }[] }>(`/categories?status=all&root_code=${BAG_CATEGORY_ROOT_CODE}&limit=500${suffix}`)
     if (result.code !== 0) return []
     return result.data.items.map((item) => ({ value: String(item.id), label: item.name }))
   }, [])
@@ -213,6 +237,15 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
       costPrice: sku ? inputPrice(sku.cost_price) : "",
       salePrice: sku ? inputPrice(sku.sale_price) : "",
     })
+    const savedAspects = Object.fromEntries(Object.entries(product.ebay_aspects ?? {}).map(([name, value]) => [name, Array.isArray(value) ? String(value[0] ?? "") : String(value ?? "")]))
+    const importedAttributes = Array.isArray(product.details) ? product.details : product.details && typeof product.details === "object" ? Object.entries(product.details).map(([name, value]) => ({ name, value })) : []
+    for (const item of importedAttributes) {
+      if (item && typeof item === "object" && "name" in item && typeof item.name === "string" && !savedAspects[item.name]) {
+        const value = "values" in item ? item.values : "value" in item ? item.value : null
+        if (typeof value === "string") savedAspects[item.name] = value
+      }
+    }
+    setExtraAspects(savedAspects)
     const primary = product.images.find((item) => item.is_primary) ?? product.images[0] ?? null
     originalPrimaryRef.current = primary?.id ?? null
     setPrimaryChoice(primary ? { kind: "existing", id: primary.id } : null)
@@ -352,6 +385,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
         settlement_price: form.settlementPrice.trim(),
         cost_price: form.costPrice.trim(),
         sale_price: form.salePrice.trim(),
+        ebay_aspects: extraAspects,
       }
       const imageOps = {
         remove_image_ids: removedImageIds,
@@ -377,7 +411,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
       toast.success("商品资料已更新")
       resetImageEdit()
       setEditing(false)
-      await loadProduct(true)
+      await loadProduct()
     } catch {
       toast.error("保存失败，请检查网络连接")
     } finally {
@@ -390,218 +424,113 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   if (error || !product) return <div className="space-y-4"><Link href="/products" className="text-sm text-muted-foreground hover:text-foreground">← 返回商品库</Link><p className="rounded-xl border p-8 text-sm">{error || "商品不存在"}</p></div>
 
   const sku = product.skus[0]
-  const price = product.origin === "owned" ? sku?.cost_price : sku?.sale_price
   const status = product.platform_status === "unknown" ? "待确认" : product.platform_status === "offline" ? "已下架" : statusNames[product.lifecycle_status] || product.lifecycle_status
-  const photo = editing && primaryChoice?.kind === "new" ? primaryChoice.url : selectedLocal || selectedRemote || localImage
+  const mainPhoto = editing && primaryChoice?.kind === "new" ? primaryChoice.url : (editing && primaryChoice?.kind === "existing" ? imageUrls[primaryChoice.id] : "") || localImage
+  const photo = selectedLocal || selectedRemote || mainPhoto
   const attributes = Array.isArray(product.details)
     ? product.details.map((item) => ({ label: item?.name || "属性", value: item?.values || item?.value })).filter((item) => item.value != null)
     : product.details && typeof product.details === "object"
       ? Object.entries(product.details as Record<string, unknown>).map(([label, value]) => ({ label, value })).filter((item) => item.value != null)
       : []
-  const flaws = Array.isArray(product.defects) ? product.defects : []
-  const maintenance = Array.isArray(product.maintenance) ? product.maintenance : []
-  const accessories = Array.isArray(product.accessories) ? product.accessories : []
-
-  return <div className="space-y-4">
-    <Link href="/products" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"><ArrowLeft className="size-4" />返回商品库</Link>
-    <section className="grid gap-5 rounded-xl border bg-card p-4 lg:grid-cols-[minmax(340px,0.82fr)_minmax(0,1.18fr)] lg:gap-6 lg:p-5">
-      <div className="min-w-0">
-        <button type="button" onClick={() => photo && setZoomed(true)} aria-label="放大商品图片" className="flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg border bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-          {photo ? <Image src={photo} alt={product.title} width={760} height={760} unoptimized onError={() => selectedRemote && setSelectedRemote("")} className="size-full object-contain" /> : <div className="flex flex-col items-center gap-3 text-muted-foreground"><Package className="size-9" /><span className="text-sm">暂无商品图片</span></div>}
-        </button>
-        {(localImage || localDetailIds.length > 0 || product.detail_images.length > 0) && <div className="mt-2 grid grid-cols-7 gap-2 sm:grid-cols-9 lg:grid-cols-7 xl:grid-cols-9">
-          {localImage && <button type="button" onClick={() => { setSelectedRemote(""); setSelectedLocal("") }} aria-label="查看商品主图" aria-pressed={!selectedRemote && !selectedLocal} className={`aspect-square overflow-hidden rounded-md border bg-white ${!selectedRemote && !selectedLocal ? "border-foreground ring-1 ring-foreground" : "hover:border-foreground/50"}`}><Image src={localImage} alt="主图" width={80} height={80} unoptimized className="size-full object-contain" /></button>}
-          {localDetailIds.map((id, index) => imageUrls[id] ? <button type="button" key={`local-${id}`} onClick={() => { setSelectedLocal(imageUrls[id]); setSelectedRemote("") }} aria-label={`查看商品细节图 ${index + 1}`} aria-pressed={selectedLocal === imageUrls[id]} className={`aspect-square overflow-hidden rounded-md border bg-white ${selectedLocal === imageUrls[id] ? "border-foreground ring-1 ring-foreground" : "hover:border-foreground/50"}`}><Image src={imageUrls[id]} alt={`细节图 ${index + 1}`} width={80} height={80} unoptimized loading="lazy" className="size-full object-contain" /></button> : null)}
-          {product.detail_images.map((image, index) => <button type="button" key={image.url} onClick={() => { setSelectedRemote(image.url); setSelectedLocal("") }} aria-label={`查看第 ${index + 1} 张详情图`} aria-pressed={selectedRemote === image.url} className={`aspect-square overflow-hidden rounded-md border bg-white ${selectedRemote === image.url ? "border-foreground ring-1 ring-foreground" : "hover:border-foreground/50"}`}><Image src={image.url} alt={image.label || `详情图 ${index + 1}`} width={80} height={80} unoptimized loading="lazy" className="size-full object-contain" /></button>)}
-        </div>}
-        <p className="mt-2 text-xs text-muted-foreground">共 {product.images.length || product.detail_images.length} 张商品图片</p>
-      </div>
-      <div className="min-w-0">
-        <div className="flex items-start justify-between gap-3">
-          <div><p className="text-sm text-muted-foreground">{product.brand || sourceNames[product.origin]}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight">{product.title}</h1><p className="mt-2 text-xs text-muted-foreground">商品编号 · {product.product_no}</p></div>
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="rounded-full border px-2.5 py-1 text-xs">{status}</span>
-            {canUpdate && !editing ? (
-              <Button type="button" size="sm" variant="outline" onClick={startEdit}>
-                <Pencil className="size-3.5" />编辑
-              </Button>
-            ) : null}
-          </div>
-        </div>
-        <div className="mt-5 grid gap-3 sm:grid-cols-3"><div className="rounded-lg border bg-muted/30 p-4"><p className="text-xs text-muted-foreground">{product.origin === "owned" ? "采购价" : "售价"}</p><p className="mt-2 text-2xl font-semibold tabular-nums">{money(price, sku?.currency)}</p></div><div className="rounded-lg border p-4"><p className="text-xs text-muted-foreground">可售库存</p><p className="mt-2 text-2xl font-semibold tabular-nums">{product.stock?.available ?? 0}</p><p className="mt-1 text-xs text-muted-foreground">在库 {product.stock?.on_hand ?? 0} · 锁定 {product.stock?.reserved ?? 0}</p>{permissions.includes("menu.inventory") ? <Link href={`/inventory?q=${encodeURIComponent(product.product_no)}`} className="mt-2 inline-block text-xs text-muted-foreground hover:text-foreground">查看库存</Link> : null}</div><div className="rounded-lg border bg-emerald-50/60 p-4 dark:bg-emerald-950/20"><p className="text-xs text-muted-foreground">到手价</p><p className="mt-2 text-2xl font-semibold tabular-nums">{money(product.settlement_price)}</p></div></div>
-        {editing ? (
-          <div className="mt-5 space-y-4">
-            <div className="space-y-2">
-              <Label className="text-xs text-muted-foreground">商品主图</Label>
-              <div className="flex items-center gap-3">
-                <label className="flex size-20 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40">
-                  {primaryChoice?.kind === "new" ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img src={primaryChoice.url} alt="" className="size-full object-cover" />
-                  ) : primaryChoice?.kind === "existing" ? (
-                    <EditThumbnail productId={productId} imageId={primaryChoice.id} className="size-full object-cover" />
-                  ) : (
-                    <ImagePlus className="size-5 text-muted-foreground" />
-                  )}
-                  <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => { choosePrimaryImage(event.target.files?.[0] ?? null); event.target.value = "" }} />
-                </label>
-                <div className="space-y-1 text-xs text-muted-foreground">
-                  <p>点击图片更换主图，将作为商品首图与平台主图。</p>
-                  {primaryChoice?.kind === "new" ? <button type="button" className="underline" onClick={clearNewPrimary}>撤销更换</button> : null}
-                </div>
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label className="text-xs text-muted-foreground">商品细节图</Label>
-              <div className="flex flex-wrap items-center gap-2">
-                {detailItems.map((item) => (
-                  <div
-                    key={detailKey(item)}
-                    draggable
-                    onDragStart={(event) => {
-                      event.dataTransfer.setData("text/plain", detailKey(item))
-                      event.dataTransfer.effectAllowed = "move"
-                    }}
-                    onDragOver={(event) => {
-                      event.preventDefault()
-                      event.dataTransfer.dropEffect = "move"
-                    }}
-                    onDrop={(event) => {
-                      event.preventDefault()
-                      const key = event.dataTransfer.getData("text/plain")
-                      if (key) reorderDetailItems(key, detailKey(item))
-                    }}
-                    className="group relative size-20 cursor-grab overflow-hidden rounded-lg border active:cursor-grabbing"
-                    title="拖动可排序，悬停可设为主图或删除"
-                  >
-                    {item.kind === "new" ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img src={item.url} alt="" className="size-full object-cover" draggable={false} />
-                    ) : (
-                      <EditThumbnail productId={productId} imageId={item.id} className="size-full object-cover" />
-                    )}
-                    <button
-                      type="button"
-                      aria-label="移除细节图"
-                      className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white"
-                      onClick={() => removeDetailItem(item)}
-                    >
-                      ×
-                    </button>
-                    <button
-                      type="button"
-                      className="absolute inset-x-0 bottom-0 bg-black/60 py-0.5 text-[10px] leading-tight text-white opacity-0 transition group-hover:opacity-100"
-                      onClick={() => promoteToPrimary(item)}
-                    >
-                      设为主图
-                    </button>
-                  </div>
-                ))}
-                <label className="flex size-20 cursor-pointer items-center justify-center rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40">
-                  <ImagePlus className="size-5 text-muted-foreground" />
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp"
-                    multiple
-                    className="sr-only"
-                    onChange={(event) => {
-                      if (event.target.files) addDetailImages(event.target.files)
-                      event.target.value = ""
-                    }}
-                  />
-                </label>
-              </div>
-              <p className="text-xs text-muted-foreground">最多 {MAX_DETAIL_IMAGES} 张；拖动缩略图可排序或设为主图，新上传图片追加在现有图片之后。</p>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="sm:col-span-2">
-                <Label htmlFor="product-title" className="text-xs text-muted-foreground">标题</Label>
-                <Input id="product-title" className="mt-1" value={form.title} onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))} />
-              </div>
-              <div>
-                <Label className="text-xs text-muted-foreground">品牌</Label>
-                <SearchableSelect className="mt-1" value={form.brandId} selectedLabel={product.brand ?? ""} placeholder="选择品牌" loadOptions={loadBrandOptions} onValueChange={(value) => setForm((current) => ({ ...current, brandId: value }))} />
-              </div>
-              <div>
-                <Label className="text-xs text-muted-foreground">类目</Label>
-                <SearchableSelect className="mt-1" value={form.categoryId} selectedLabel={product.category ?? ""} placeholder="选择类目" loadOptions={loadCategoryOptions} onValueChange={(value) => setForm((current) => ({ ...current, categoryId: value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-series" className="text-xs text-muted-foreground">系列</Label>
-                <Input id="product-series" className="mt-1" value={form.series} onChange={(event) => setForm((current) => ({ ...current, series: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-article-no" className="text-xs text-muted-foreground">货号</Label>
-                <Input id="product-article-no" className="mt-1" value={form.articleNo} onChange={(event) => setForm((current) => ({ ...current, articleNo: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-model-name" className="text-xs text-muted-foreground">型号</Label>
-                <Input id="product-model-name" className="mt-1" value={form.modelName} onChange={(event) => setForm((current) => ({ ...current, modelName: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-condition" className="text-xs text-muted-foreground">成色</Label>
-                <Input id="product-condition" className="mt-1" value={form.conditionGrade} onChange={(event) => setForm((current) => ({ ...current, conditionGrade: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-color" className="text-xs text-muted-foreground">颜色</Label>
-                <Input id="product-color" className="mt-1" value={form.color} onChange={(event) => setForm((current) => ({ ...current, color: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-material" className="text-xs text-muted-foreground">材质</Label>
-                <Input id="product-material" className="mt-1" value={form.material} onChange={(event) => setForm((current) => ({ ...current, material: event.target.value }))} />
-              </div>
-              <div className="sm:col-span-2">
-                <Label htmlFor="product-spec" className="text-xs text-muted-foreground">规格</Label>
-                <Input id="product-spec" className="mt-1" value={form.specification} onChange={(event) => setForm((current) => ({ ...current, specification: event.target.value }))} />
-              </div>
-            </div>
-            <div>
-              <Label htmlFor="product-description" className="text-xs text-muted-foreground">描述</Label>
-              <textarea id="product-description" rows={4} className="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40" value={form.description} onChange={(event) => setForm((current) => ({ ...current, description: event.target.value }))} />
-            </div>
-            <div>
-              <Label htmlFor="product-defects" className="text-xs text-muted-foreground">瑕疵说明</Label>
-              <textarea id="product-defects" rows={3} placeholder="记录瑕疵部位与描述，如：包身底部有轻微划痕" className="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40" value={form.defects} onChange={(event) => setForm((current) => ({ ...current, defects: event.target.value }))} />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label htmlFor="product-market-price" className="text-xs text-muted-foreground">参考价</Label>
-                <Input id="product-market-price" inputMode="decimal" className="mt-1" value={form.marketPrice} onChange={(event) => setForm((current) => ({ ...current, marketPrice: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-settlement-price" className="text-xs text-muted-foreground">到手价</Label>
-                <Input id="product-settlement-price" inputMode="decimal" className="mt-1" value={form.settlementPrice} onChange={(event) => setForm((current) => ({ ...current, settlementPrice: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-cost-price" className="text-xs text-muted-foreground">采购价</Label>
-                <Input id="product-cost-price" inputMode="decimal" className="mt-1" value={form.costPrice} onChange={(event) => setForm((current) => ({ ...current, costPrice: event.target.value }))} />
-              </div>
-              <div>
-                <Label htmlFor="product-sale-price" className="text-xs text-muted-foreground">售价</Label>
-                <Input id="product-sale-price" inputMode="decimal" className="mt-1" value={form.salePrice} onChange={(event) => setForm((current) => ({ ...current, salePrice: event.target.value }))} />
-              </div>
-            </div>
-            <div className="flex items-center gap-2 pt-1">
-              <Button type="button" size="sm" disabled={saving} onClick={() => void saveEdit()}>{saving ? "保存中..." : "保存"}</Button>
-              <Button type="button" size="sm" variant="outline" disabled={saving} onClick={cancelEdit}>取消</Button>
-            </div>
-          </div>
-        ) : (
-          <>
-            <p className="mt-3 text-xs text-muted-foreground">参考价 {money(product.market_price)}</p>
-            <dl className="mt-4 grid gap-x-5 md:grid-cols-2"><Field label="SKU" value={product.source_sku || sku?.code} /><Field label="平台 ID" value={product.platform_item_id} /><Field label="成色" value={product.condition} /><Field label="类目" value={product.category} /><Field label="系列" value={product.series} /><Field label="来源" value={sourceNames[product.origin]} /><Field label="店铺" value={product.store} /></dl>
-            {product.source_url?.startsWith("https://") && <a href={product.source_url} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">查看平台原页面<ExternalLink className="size-3.5" /></a>}
-          </>
-        )}
-      </div>
-    </section>
-    <div className="grid gap-4 lg:grid-cols-2">
-      <Section title="商品属性"><dl>{attributes.length ? attributes.slice(0, 24).map((item, index) => <Field key={`${item.label}-${index}`} label={item.label} value={item.value} />) : <><Field label="材质" value={product.material} /><Field label="颜色" value={product.color} /><Field label="规格" value={product.specification} /><Field label="系列" value={product.series} /></>}</dl></Section>
-      <Section title="成色与瑕疵"><p className="py-2 text-xs font-medium">成色说明</p><p className="pb-3 text-sm leading-6">{asText(product.description)}</p><p className="border-t py-3 text-xs font-medium">瑕疵记录</p>{flaws.length ? <dl>{flaws.map((flaw, index) => <Field key={index} label={flaw?.position || "未标注部位"} value={flaw?.name || flaw} />)}</dl> : <p className="pb-3 text-sm text-muted-foreground">{asText(product.defects) === "—" ? "暂无瑕疵记录" : asText(product.defects)}</p>}</Section>
+  const mappedFields = new Set(catalogAttributes.map((row) => row.local_field).filter(Boolean))
+  const catalogNames = new Set(catalogAttributes.flatMap((row) => [row.name, row.name_zh]))
+  const attributeValue = (row: CatalogAttribute) => {
+    const local = localAttributeFields.find((item) => item.key === row.local_field)
+    if (local) return editing ? form[local.key] : product[local.productKey] ?? ""
+    return editing ? extraAspects[row.name] ?? "" : product.ebay_aspects?.[row.name] ?? attributes.find((item) => item.label === row.name || item.label === row.name_zh)?.value ?? ""
+  }
+  const translatedValue = (row: CatalogAttribute, value: unknown) => {
+    const raw = Array.isArray(value) ? String(value[0] ?? "") : String(value ?? "")
+    const translated = row.values.find((item) => item.value === raw)?.value_zh
+    return translated ? `${translated}（${raw}）` : raw
+  }
+  const loadAspectOptions = async (row: CatalogAttribute, query: string) => {
+    let options = row.values
+    const key = `${activeCategoryId}:${row.name}`
+    if (!translatedAspectsRef.current.has(key) && activeCategoryId && (!row.name_zh || options.some((item) => !item.value_zh))) {
+      translatedAspectsRef.current.add(key)
+      try {
+        const params = new URLSearchParams({ category_id: activeCategoryId, translate_aspect: row.name })
+        const result = await api<{ attributes: CatalogAttribute[] }>(`/procurements/catalog-attributes?${params}`)
+        if (result.code === 0) {
+          const updated = result.data.attributes.find((item) => item.name === row.name)
+          if (updated) options = updated.values
+          setCatalogState((current) => current.categoryId === activeCategoryId ? { ...current, attributes: result.data.attributes } : current)
+        }
+      } catch { /* 保留原文选项，下一次进入页面可重试 */ }
+    }
+    const needle = query.trim().toLowerCase()
+    return options.filter((item) => !needle || item.value.toLowerCase().includes(needle) || item.value_zh.includes(query.trim())).slice(0, 50).map((item) => ({ value: item.value, label: item.value_zh ? `${item.value_zh}（${item.value}）` : item.value }))
+  }
+  const formField = (label: string, key: keyof ProductForm, id: string, options?: { wide?: boolean; multiline?: boolean; price?: boolean }) => (
+    <div key={id} className={options?.wide ? "sm:col-span-2" : ""}>
+      <Label htmlFor={id} className="mb-1.5 block text-xs font-medium text-muted-foreground">{label}</Label>
+      {options?.multiline ? <textarea id={id} rows={4} className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/40" value={form[key]} onChange={(event) => setForm((current) => ({ ...current, [key]: event.target.value }))} /> : <Input id={id} inputMode={options?.price ? "decimal" : undefined} value={form[key]} onChange={(event) => setForm((current) => ({ ...current, [key]: event.target.value }))} />}
     </div>
-    <Section title="瑕疵图片">{product.flaw_images.length ? <div className="grid grid-cols-3 gap-3 py-3 sm:grid-cols-5 lg:grid-cols-8">{product.flaw_images.map((image) => <a key={image.url} href={image.url} target="_blank" rel="noopener noreferrer" className="group"><span className="block aspect-square overflow-hidden rounded-md border bg-white"><Image src={image.url} alt={image.label || "瑕疵图片"} width={160} height={160} unoptimized loading="lazy" className="size-full object-cover transition-transform group-hover:scale-105" /></span><span className="mt-1 block truncate text-xs text-muted-foreground">{image.label || "瑕疵图片"}</span></a>)}</div> : <p className="py-3 text-sm text-muted-foreground">暂无瑕疵图片记录</p>}</Section>
-    <Section title="维修、附件与鉴定"><div className="grid gap-5 py-3 md:grid-cols-3"><div><h3 className="text-xs font-medium">维修 / 处理记录</h3><p className="mt-3 text-sm text-muted-foreground">{maintenance.length ? asText(maintenance) : "暂无维修记录"}</p></div><div><h3 className="text-xs font-medium">随附附件</h3><div className="mt-3 flex flex-wrap gap-1.5">{accessories.length ? accessories.map((item, index) => <span key={index} className="rounded-md border px-2 py-1 text-xs">{asText(item)}</span>) : <span className="text-sm text-muted-foreground">暂无附件记录</span>}</div></div><div><h3 className="text-xs font-medium">鉴定日期</h3><p className="mt-3 text-sm">{product.inspected_at?.slice(0, 10) || "—"}</p>{product.inspection_details != null && <p className="mt-2 text-xs text-muted-foreground">{asText(product.inspection_details)}</p>}</div></div></Section>
-    <Section title="记录信息"><dl className="grid gap-x-8 md:grid-cols-3"><Field label="挂售日期" value={product.release_date?.slice(0, 10)} /><Field label="售出日期" value={product.sold_at?.slice(0, 10)} /><Field label="录入日期" value={product.created_at?.slice(0, 10)} /></dl></Section>
+  )
+  const showField = (label: string, value: unknown, wide = false) => <div className={wide ? "sm:col-span-2" : ""}><Field label={label} value={value} /></div>
+
+  return <div className="mx-auto max-w-7xl space-y-5 pb-10">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <Link href="/products" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"><ArrowLeft className="size-4" />返回商品库</Link>
+      <div className="flex items-center gap-2">
+        <span className="rounded-full border px-3 py-1 text-xs">{status}</span>
+        {canUpdate && (editing ? <><Button size="sm" variant="outline" disabled={saving} onClick={cancelEdit}>取消</Button><Button size="sm" disabled={saving} onClick={() => void saveEdit()}>{saving ? "保存中..." : "保存修改"}</Button></> : <Button size="sm" onClick={startEdit}><Pencil className="size-3.5" />编辑商品</Button>)}
+      </div>
+    </div>
+    <div className="space-y-1"><p className="text-xs text-muted-foreground">商品库 / 商品详情</p><h1 className="text-2xl font-semibold tracking-tight">{product.title}</h1><p className="text-sm text-muted-foreground">商品编号 {product.product_no} · {sourceNames[product.origin] || product.origin}</p></div>
+    <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="space-y-5">
+        <Section title="基础信息" description="商品识别与分类资料">
+          <dl className="grid gap-4 sm:grid-cols-2">
+            {editing ? <>
+              {formField("商品标题", "title", "product-title", { wide: true })}
+              <div><Label className="mb-1.5 block text-xs text-muted-foreground">品牌</Label><SearchableSelect value={form.brandId} selectedLabel={product.brand ?? ""} placeholder="选择品牌" loadOptions={loadBrandOptions} onValueChange={(value) => setForm((current) => ({ ...current, brandId: value }))} /></div>
+              <div><Label className="mb-1.5 block text-xs text-muted-foreground">类目</Label><SearchableSelect value={form.categoryId} selectedLabel={product.category ?? ""} placeholder="选择类目" loadOptions={loadCategoryOptions} onValueChange={(value) => setForm((current) => ({ ...current, categoryId: value }))} /></div>
+              {formField("成色", "conditionGrade", "product-condition")}
+            </> : <>
+              {showField("商品标题", product.title, true)}{showField("品牌", product.brand)}{showField("类目", product.category)}{showField("成色", product.condition_grade || product.condition)}
+            </>}
+          </dl>
+          <div className="mt-5 border-t pt-5">
+            <p className="mb-4 text-xs font-medium text-muted-foreground">类目属性</p>
+            <div className="grid gap-4 sm:grid-cols-2">
+            {catalogAttributes.map((row) => <div key={row.name} className="min-w-0">{editing ? <><Label className="mb-1.5 block text-xs text-muted-foreground">{row.name_zh || row.local_field_label || row.name}</Label><SearchableSelect value={String(attributeValue(row) || "")} selectedLabel={translatedValue(row, attributeValue(row))} placeholder={`选择或输入${row.name_zh || row.name}`} allowCustom loadOptions={(query) => loadAspectOptions(row, query)} onValueChange={(value) => { const local = localAttributeFields.find((item) => item.key === row.local_field); if (local) setForm((current) => ({ ...current, [local.key]: value })); else setExtraAspects((current) => ({ ...current, [row.name]: value })) }} /></> : <Field label={row.name_zh || row.local_field_label || row.name} value={translatedValue(row, attributeValue(row))} />}</div>)}
+            {localAttributeFields.filter((item) => !mappedFields.has(item.key)).map((item) => editing ? formField(item.label, item.key, `product-${item.key}`) : <Field key={item.key} label={item.label} value={product[item.productKey]} />)}
+            {!editing && attributes.filter((item) => !catalogNames.has(item.label)).slice(0, 24).map((item, index) => <Field key={`${item.label}-${index}`} label={item.label} value={item.value} />)}
+            </div>
+          </div>
+        </Section>
+        <Section title="价格与库存" description="金额以商品原币种展示；库存由库存管理维护">
+          <dl className="grid gap-4 sm:grid-cols-2">
+            {editing ? <>{formField("参考价", "marketPrice", "product-market-price", { price: true })}{formField("到手价", "settlementPrice", "product-settlement-price", { price: true })}{formField("采购价", "costPrice", "product-cost-price", { price: true })}{formField("售价", "salePrice", "product-sale-price", { price: true })}</> : <>{showField("参考价", money(product.market_price))}{showField("到手价", money(product.settlement_price))}{showField("采购价", money(sku?.cost_price, sku?.currency))}{showField("售价", money(sku?.sale_price, sku?.currency))}</>}
+            {showField("可售库存", product.stock?.available ?? 0)}{showField("在库 / 锁定", `${product.stock?.on_hand ?? 0} / ${product.stock?.reserved ?? 0}`)}
+          </dl>
+          {permissions.includes("menu.inventory") && <Link href={`/inventory?q=${encodeURIComponent(product.product_no)}`} className="mt-4 inline-flex text-sm text-primary hover:underline">查看库存记录</Link>}
+        </Section>
+        <Section title="成色与描述" description="商品描述、瑕疵和随附信息">
+          <dl className="grid gap-4 sm:grid-cols-2">
+            {editing ? <>{formField("商品描述", "description", "product-description", { wide: true, multiline: true })}{formField("瑕疵说明", "defects", "product-defects", { wide: true, multiline: true })}</> : <>{showField("商品描述", product.description, true)}{showField("瑕疵说明", product.defects, true)}</>}
+            {showField("随附附件", product.accessories)}{showField("维修 / 处理记录", product.maintenance)}{showField("鉴定日期", product.inspected_at?.slice(0, 10))}{showField("鉴定详情", product.inspection_details)}
+          </dl>
+        </Section>
+        <Section title="来源与记录">
+          <dl className="grid gap-4 sm:grid-cols-2">{showField("来源", sourceNames[product.origin] || product.origin)}{showField("店铺", product.store)}{showField("SKU", product.source_sku || sku?.code)}{showField("平台 ID", product.platform_item_id)}{showField("挂售日期", product.release_date?.slice(0, 10))}{showField("售出日期", product.sold_at?.slice(0, 10))}{showField("录入日期", product.created_at?.slice(0, 10))}</dl>
+          {product.source_url?.startsWith("https://") && <a href={product.source_url} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex items-center gap-1 text-sm text-primary hover:underline">查看平台原页面<ExternalLink className="size-3.5" /></a>}
+        </Section>
+      </div>
+      <div className="space-y-5 xl:sticky xl:top-5">
+        <Section title="商品图片" description="商品图与商品细节图">
+          <div className="space-y-2"><p className="text-xs font-medium text-muted-foreground">商品图</p><button type="button" onClick={() => { setSelectedLocal(""); setSelectedRemote(""); if (mainPhoto) setZoomed(true) }} aria-label="放大商品图片" className="flex size-40 items-center justify-center overflow-hidden rounded-lg border bg-white">{mainPhoto ? <Image src={mainPhoto} alt={product.title} width={160} height={160} unoptimized className="size-full object-contain" /> : <span className="flex flex-col items-center gap-2 text-muted-foreground"><Package className="size-7" /><span className="text-xs">暂无商品图</span></span>}</button></div>
+          <div className="mt-5 border-t pt-4"><p className="mb-2 text-xs font-medium text-muted-foreground">商品细节图 · {localDetailIds.length + product.detail_images.length} 张</p>{localDetailIds.length + product.detail_images.length ? <div className="grid grid-cols-4 gap-2">
+            {localDetailIds.map((id, index) => imageUrls[id] && <button type="button" key={id} onClick={() => { setSelectedLocal(imageUrls[id]); setSelectedRemote(""); setZoomed(true) }} aria-label={`查看商品细节图 ${index + 1}`} className="aspect-square overflow-hidden rounded border bg-white hover:border-foreground/50"><Image src={imageUrls[id]} alt={`商品细节图 ${index + 1}`} width={100} height={100} unoptimized className="size-full object-contain" /></button>)}
+            {product.detail_images.map((item, index) => <button type="button" key={item.url} onClick={() => { setSelectedRemote(item.url); setSelectedLocal(""); setZoomed(true) }} aria-label={`查看商品细节图 ${localDetailIds.length + index + 1}`} className="aspect-square overflow-hidden rounded border bg-white hover:border-foreground/50"><Image src={item.url} alt={item.label || `商品细节图 ${localDetailIds.length + index + 1}`} width={100} height={100} unoptimized className="size-full object-contain" /></button>)}
+          </div> : <p className="text-xs text-muted-foreground">暂无商品细节图</p>}</div>
+          {editing && <div className="mt-5 space-y-4 border-t pt-4"><div><Label className="mb-2 block text-xs">更换主图</Label><div className="flex items-center gap-2"><label className="flex size-16 cursor-pointer items-center justify-center overflow-hidden rounded-md border border-dashed">{primaryChoice?.kind === "new" ? <Image src={primaryChoice.url} alt="新主图" width={64} height={64} unoptimized className="size-full object-cover" /> : <ImagePlus className="size-5 text-muted-foreground" />}<input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => { choosePrimaryImage(event.target.files?.[0] ?? null); event.target.value = "" }} /></label>{primaryChoice?.kind === "new" && <button type="button" className="text-xs underline" onClick={clearNewPrimary}>撤销更换</button>}</div></div><div><Label className="mb-2 block text-xs">细节图</Label><div className="flex flex-wrap gap-2">{detailItems.map((item) => <div key={detailKey(item)} draggable onDragStart={(event) => event.dataTransfer.setData("text/plain", detailKey(item))} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); reorderDetailItems(event.dataTransfer.getData("text/plain"), detailKey(item)) }} className="group relative size-16 overflow-hidden rounded-md border">{item.kind === "new" ? <Image src={item.url} alt="新细节图" width={64} height={64} unoptimized className="size-full object-cover" /> : <EditThumbnail productId={productId} imageId={item.id} className="size-full object-cover" />}<button type="button" aria-label="移除细节图" onClick={() => removeDetailItem(item)} className="absolute right-0 top-0 bg-black/70 px-1 text-xs text-white">×</button><button type="button" onClick={() => promoteToPrimary(item)} className="absolute inset-x-0 bottom-0 bg-black/70 text-[10px] text-white">设为主图</button></div>)}<label className="flex size-16 cursor-pointer items-center justify-center rounded-md border border-dashed"><ImagePlus className="size-5 text-muted-foreground" /><input type="file" accept="image/jpeg,image/png,image/webp" multiple className="sr-only" onChange={(event) => { if (event.target.files) addDetailImages(event.target.files); event.target.value = "" }} /></label></div><p className="mt-2 text-xs text-muted-foreground">最多 {MAX_DETAIL_IMAGES} 张，拖动可排序</p></div></div>}
+        </Section>
+        {product.flaw_images.length > 0 && <Section title="瑕疵图片"><div className="grid grid-cols-4 gap-2">{product.flaw_images.map((item) => <a key={item.url} href={item.url} target="_blank" rel="noopener noreferrer" className="aspect-square overflow-hidden rounded border"><Image src={item.url} alt={item.label || "瑕疵图"} width={80} height={80} unoptimized className="size-full object-cover" /></a>)}</div></Section>}
+      </div>
+    </div>
     {zoomed && photo && <div role="dialog" aria-modal="true" aria-label="放大商品图片" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-5" onClick={() => setZoomed(false)}><button type="button" aria-label="关闭大图" onClick={() => setZoomed(false)} className="absolute right-5 top-5 rounded-full bg-white p-2 text-black"><X className="size-5" /></button><Image src={photo} alt={product.title} width={1200} height={1200} unoptimized className="max-h-[90vh] w-auto max-w-full object-contain" /></div>}
   </div>
 }

@@ -1,0 +1,790 @@
+{
+  "applied": true,
+  "total": 156,
+  "mapped_count": 33,
+  "unresolved_count": 123,
+  "mapped": [
+    {
+      "id": 10,
+      "name": "CHANEL|香奈儿",
+      "miniprogram_brand_id": "chanel"
+    },
+    {
+      "id": 12,
+      "name": "Prada|普拉达",
+      "miniprogram_brand_id": "prada"
+    },
+    {
+      "id": 13,
+      "name": "Hermes|爱马仕",
+      "miniprogram_brand_id": "hermes"
+    },
+    {
+      "id": 14,
+      "name": "Dior|迪奥",
+      "miniprogram_brand_id": "christian-dior"
+    },
+    {
+      "id": 15,
+      "name": "Gucci|古驰",
+      "miniprogram_brand_id": "gucci"
+    },
+    {
+      "id": 16,
+      "name": "Balenciaga|巴黎世家",
+      "miniprogram_brand_id": "balenciaga"
+    },
+    {
+      "id": 17,
+      "name": "CELINE|赛琳",
+      "miniprogram_brand_id": "celine"
+    },
+    {
+      "id": 77,
+      "name": "MCM",
+      "miniprogram_brand_id": "mcm"
+    },
+    {
+      "id": 79,
+      "name": "MIU MIU|缪缪",
+      "miniprogram_brand_id": "miu-miu"
+    },
+    {
+      "id": 80,
+      "name": "Givenchy|纪梵希",
+      "miniprogram_brand_id": "givenchy"
+    },
+    {
+      "id": 83,
+      "name": "Bottega Veneta|葆蝶家",
+      "miniprogram_brand_id": "bottega-veneta"
+    },
+    {
+      "id": 85,
+      "name": "Valentino|华伦天奴",
+      "miniprogram_brand_id": "valentino-garavani"
+    },
+    {
+      "id": 87,
+      "name": "Alexander Wang|亚历山大·王",
+      "miniprogram_brand_id": "alexander-wang"
+    },
+    {
+      "id": 88,
+      "name": "TIFFANY & CO.|蒂芙尼",
+      "miniprogram_brand_id": "tiffany"
+    },
+    {
+      "id": 89,
+      "name": "Jimmy Choo",
+      "miniprogram_brand_id": "jimmy-choo"
+    },
+    {
+      "id": 92,
+      "name": "Chloé|克洛伊",
+      "miniprogram_brand_id": "chloe"
+    },
+    {
+      "id": 93,
+      "name": "BVLGARI|宝格丽",
+      "miniprogram_brand_id": "bulgari"
+    },
+    {
+      "id": 96,
+      "name": "FENDI|芬迪",
+      "miniprogram_brand_id": "fendi"
+    },
+    {
+      "id": 97,
+      "name": "Delvaux",
+      "miniprogram_brand_id": "delvaux"
+    },
+    {
+      "id": 99,
+      "name": "LOEWE|罗意威",
+      "miniprogram_brand_id": "loewe"
+    },
+    {
+      "id": 103,
+      "name": "Alexander McQueen",
+      "miniprogram_brand_id": "alexander-mcqueen"
+    },
+    {
+      "id": 253,
+      "name": "GOYARD|高雅德",
+      "miniprogram_brand_id": "goyard"
+    },
+    {
+      "id": 254,
+      "name": "Yves Saint Laurent|圣罗兰",
+      "miniprogram_brand_id": "saint-laurent"
+    },
+    {
+      "id": 255,
+      "name": "LOUIS VUITTON|路易威登（LV）",
+      "miniprogram_brand_id": "louis-vuitton"
+    },
+    {
+      "id": 264,
+      "name": "Burberry|博柏利",
+      "miniprogram_brand_id": "burberry"
+    },
+    {
+      "id": 273,
+      "name": "Versace|范思哲",
+      "miniprogram_brand_id": "versace"
+    },
+    {
+      "id": 275,
+      "name": "DOLCE&GABBANA",
+      "miniprogram_brand_id": "dolce-gabbana"
+    },
+    {
+      "id": 277,
+      "name": "Cartier|卡地亚",
+      "miniprogram_brand_id": "cartier"
+    },
+    {
+      "id": 298,
+      "name": "克里斯提·鲁布托|Christian Louboutin",
+      "miniprogram_brand_id": "christian-louboutin"
+    },
+    {
+      "id": 341,
+      "name": "OFF-WHITE",
+      "miniprogram_brand_id": "off-white"
+    },
+    {
+      "id": 391,
+      "name": "MARC JACOBS|莫杰",
+      "miniprogram_brand_id": "marc-jacobs"
+    },
+    {
+      "id": 396,
+      "name": "Stella McCartney|斯特拉·麦卡特尼",
+      "miniprogram_brand_id": "stella-mccartney"
+    },
+    {
+      "id": 398,
+      "name": "Chrome Hearts",
+      "miniprogram_brand_id": "chrome-hearts"
+    }
+  ],
+  "unresolved": [
+    {
+      "id": 81,
+      "name": "Coach",
+      "candidates": []
+    },
+    {
+      "id": 86,
+      "name": "MICHAEL KORS|迈克. 科尔斯",
+      "candidates": []
+    },
+    {
+      "id": 91,
+      "name": "Bally",
+      "candidates": []
+    },
+    {
+      "id": 95,
+      "name": "Marni",
+      "candidates": []
+    },
+    {
+      "id": 218,
+      "name": "CK",
+      "candidates": []
+    },
+    {
+      "id": 225,
+      "name": "LONGINES",
+      "candidates": []
+    },
+    {
+      "id": 226,
+      "name": "TISSOT|天梭",
+      "candidates": []
+    },
+    {
+      "id": 230,
+      "name": "FILA",
+      "candidates": []
+    },
+    {
+      "id": 232,
+      "name": "TUDOR|帝舵",
+      "candidates": []
+    },
+    {
+      "id": 234,
+      "name": "JAEGER-LECOULTRE",
+      "candidates": []
+    },
+    {
+      "id": 240,
+      "name": "FURLA",
+      "candidates": []
+    },
+    {
+      "id": 244,
+      "name": "Chopard",
+      "candidates": []
+    },
+    {
+      "id": 249,
+      "name": "chaumet|尚美",
+      "candidates": []
+    },
+    {
+      "id": 252,
+      "name": "Van Cleef & Arpels|梵克雅宝",
+      "candidates": []
+    },
+    {
+      "id": 268,
+      "name": "MONTBLANC|万宝龙",
+      "candidates": []
+    },
+    {
+      "id": 270,
+      "name": "OMEGA|欧米茄",
+      "candidates": []
+    },
+    {
+      "id": 271,
+      "name": "PANDORA|潘多拉",
+      "candidates": []
+    },
+    {
+      "id": 297,
+      "name": "Roger Vivier | 罗杰维维亚‌",
+      "candidates": []
+    },
+    {
+      "id": 323,
+      "name": "劳力士",
+      "candidates": []
+    },
+    {
+      "id": 326,
+      "name": "adidas Originals|三叶草",
+      "candidates": []
+    },
+    {
+      "id": 327,
+      "name": "Nike|耐克",
+      "candidates": []
+    },
+    {
+      "id": 328,
+      "name": "Jordan Brand|乔丹",
+      "candidates": []
+    },
+    {
+      "id": 329,
+      "name": "adidas|阿迪达斯",
+      "candidates": []
+    },
+    {
+      "id": 330,
+      "name": "Reebok|锐步",
+      "candidates": []
+    },
+    {
+      "id": 331,
+      "name": "Puma|彪马",
+      "candidates": []
+    },
+    {
+      "id": 332,
+      "name": "Y-3",
+      "candidates": []
+    },
+    {
+      "id": 333,
+      "name": "Vans|范斯",
+      "candidates": []
+    },
+    {
+      "id": 334,
+      "name": "Converse|匡威",
+      "candidates": []
+    },
+    {
+      "id": 335,
+      "name": "Li Ning|李宁",
+      "candidates": []
+    },
+    {
+      "id": 336,
+      "name": "Under Armour|安德玛",
+      "candidates": []
+    },
+    {
+      "id": 337,
+      "name": "New Balance|新百伦",
+      "candidates": []
+    },
+    {
+      "id": 338,
+      "name": "Timberland|添柏岚",
+      "candidates": []
+    },
+    {
+      "id": 339,
+      "name": "Asics|亚瑟士",
+      "candidates": []
+    },
+    {
+      "id": 340,
+      "name": "Anta|安踏",
+      "candidates": []
+    },
+    {
+      "id": 342,
+      "name": "KENZO",
+      "candidates": []
+    },
+    {
+      "id": 343,
+      "name": "Rick Owens|瑞克·欧文斯",
+      "candidates": []
+    },
+    {
+      "id": 344,
+      "name": "Onitsuka Tiger|鬼冢虎",
+      "candidates": []
+    },
+    {
+      "id": 345,
+      "name": "VEJA",
+      "candidates": []
+    },
+    {
+      "id": 346,
+      "name": "GOLDEN GOOSE",
+      "candidates": []
+    },
+    {
+      "id": 347,
+      "name": "Champion|冠军",
+      "candidates": []
+    },
+    {
+      "id": 348,
+      "name": "THOM BROWNE|汤姆布朗",
+      "candidates": []
+    },
+    {
+      "id": 349,
+      "name": "Peak|匹克",
+      "candidates": []
+    },
+    {
+      "id": 350,
+      "name": "Skechers|斯凯奇",
+      "candidates": []
+    },
+    {
+      "id": 351,
+      "name": "Excelsior",
+      "candidates": []
+    },
+    {
+      "id": 352,
+      "name": "Saucony|索康尼",
+      "candidates": []
+    },
+    {
+      "id": 353,
+      "name": "Dr. Martens",
+      "candidates": []
+    },
+    {
+      "id": 354,
+      "name": "Pony|波尼",
+      "candidates": []
+    },
+    {
+      "id": 355,
+      "name": "Mizuno|美津浓",
+      "candidates": []
+    },
+    {
+      "id": 356,
+      "name": "361°|361度",
+      "candidates": []
+    },
+    {
+      "id": 357,
+      "name": "Columbia|哥伦比亚",
+      "candidates": []
+    },
+    {
+      "id": 358,
+      "name": "UGG",
+      "candidates": []
+    },
+    {
+      "id": 359,
+      "name": "Xtep|特步",
+      "candidates": []
+    },
+    {
+      "id": 360,
+      "name": "Bape",
+      "candidates": []
+    },
+    {
+      "id": 361,
+      "name": "erke|鸿星尔克",
+      "candidates": []
+    },
+    {
+      "id": 362,
+      "name": "Suicoke",
+      "candidates": []
+    },
+    {
+      "id": 363,
+      "name": "Kappa|卡帕",
+      "candidates": []
+    },
+    {
+      "id": 364,
+      "name": "Fear Of God",
+      "candidates": []
+    },
+    {
+      "id": 365,
+      "name": "Crocs|卡洛驰",
+      "candidates": []
+    },
+    {
+      "id": 366,
+      "name": "EQUALIZER",
+      "candidates": []
+    },
+    {
+      "id": 367,
+      "name": "Salomon|萨洛蒙",
+      "candidates": []
+    },
+    {
+      "id": 369,
+      "name": "朗格",
+      "candidates": []
+    },
+    {
+      "id": 370,
+      "name": "Moncler|盟可睐",
+      "candidates": []
+    },
+    {
+      "id": 371,
+      "name": "MOSCHINO|莫斯奇诺",
+      "candidates": []
+    },
+    {
+      "id": 372,
+      "name": "Canada Goose|加拿大鹅",
+      "candidates": []
+    },
+    {
+      "id": 373,
+      "name": "MLB",
+      "candidates": []
+    },
+    {
+      "id": 374,
+      "name": "xVESSEL",
+      "candidates": []
+    },
+    {
+      "id": 375,
+      "name": "MIHARA YASUHIRO",
+      "candidates": []
+    },
+    {
+      "id": 376,
+      "name": "Maison Margiela",
+      "candidates": []
+    },
+    {
+      "id": 377,
+      "name": "Acne Studios|艾克妮",
+      "candidates": []
+    },
+    {
+      "id": 378,
+      "name": "百年灵",
+      "candidates": []
+    },
+    {
+      "id": 379,
+      "name": "IWC|万国",
+      "candidates": []
+    },
+    {
+      "id": 380,
+      "name": "宝玑",
+      "candidates": []
+    },
+    {
+      "id": 381,
+      "name": "BLANCPAIN|宝珀",
+      "candidates": []
+    },
+    {
+      "id": 382,
+      "name": "Vacheron Constantin|江诗丹顿",
+      "candidates": []
+    },
+    {
+      "id": 383,
+      "name": "沛纳海",
+      "candidates": []
+    },
+    {
+      "id": 384,
+      "name": "HAMILTON|汉米尔顿",
+      "candidates": []
+    },
+    {
+      "id": 385,
+      "name": "AUDEMARS PIGUET|爱彼",
+      "candidates": []
+    },
+    {
+      "id": 386,
+      "name": "PATEK PHILIPPE|百达翡丽",
+      "candidates": []
+    },
+    {
+      "id": 387,
+      "name": "TAG Heuer|泰格豪雅",
+      "candidates": []
+    },
+    {
+      "id": 388,
+      "name": "ZENITH|真力时",
+      "candidates": []
+    },
+    {
+      "id": 389,
+      "name": "MR&MRS|意大利夫妇",
+      "candidates": []
+    },
+    {
+      "id": 390,
+      "name": "PHILIPP PLEIN|菲利普普来因",
+      "candidates": []
+    },
+    {
+      "id": 392,
+      "name": "BOYY",
+      "candidates": []
+    },
+    {
+      "id": 393,
+      "name": "Stuart Weitzman",
+      "candidates": []
+    },
+    {
+      "id": 394,
+      "name": "Cat|卡特",
+      "candidates": []
+    },
+    {
+      "id": 395,
+      "name": "Guidi",
+      "candidates": []
+    },
+    {
+      "id": 397,
+      "name": "格拉苏蒂",
+      "candidates": []
+    },
+    {
+      "id": 399,
+      "name": "Armani|阿玛尼",
+      "candidates": []
+    },
+    {
+      "id": 400,
+      "name": "Common Projects",
+      "candidates": []
+    },
+    {
+      "id": 401,
+      "name": "艾美",
+      "candidates": []
+    },
+    {
+      "id": 402,
+      "name": "昆仑",
+      "candidates": []
+    },
+    {
+      "id": 403,
+      "name": "apm monaco",
+      "candidates": []
+    },
+    {
+      "id": 404,
+      "name": "HUBLOT|宇舶",
+      "candidates": []
+    },
+    {
+      "id": 405,
+      "name": "周大福",
+      "candidates": []
+    },
+    {
+      "id": 406,
+      "name": "I DO",
+      "candidates": []
+    },
+    {
+      "id": 407,
+      "name": "潮宏基",
+      "candidates": []
+    },
+    {
+      "id": 408,
+      "name": "雷朋",
+      "candidates": []
+    },
+    {
+      "id": 409,
+      "name": "Qeelin|麒麟",
+      "candidates": []
+    },
+    {
+      "id": 411,
+      "name": "FRED|斐登",
+      "candidates": []
+    },
+    {
+      "id": 412,
+      "name": "PIAGET|伯爵",
+      "candidates": []
+    },
+    {
+      "id": 413,
+      "name": "TASAKI",
+      "candidates": []
+    },
+    {
+      "id": 414,
+      "name": "雅典",
+      "candidates": []
+    },
+    {
+      "id": 415,
+      "name": "Franck Muller|法穆兰",
+      "candidates": []
+    },
+    {
+      "id": 416,
+      "name": "罗杰杜彼",
+      "candidates": []
+    },
+    {
+      "id": 417,
+      "name": "Girard-Perregaux|芝柏",
+      "candidates": []
+    },
+    {
+      "id": 418,
+      "name": "理查德米勒",
+      "candidates": []
+    },
+    {
+      "id": 419,
+      "name": "宝齐莱",
+      "candidates": []
+    },
+    {
+      "id": 420,
+      "name": "Dunhill|登喜路",
+      "candidates": []
+    },
+    {
+      "id": 421,
+      "name": "卡沃利",
+      "candidates": []
+    },
+    {
+      "id": 422,
+      "name": "雅克德罗",
+      "candidates": []
+    },
+    {
+      "id": 423,
+      "name": "帕玛强尼",
+      "candidates": []
+    },
+    {
+      "id": 424,
+      "name": "都彭S.T.Dupont",
+      "candidates": []
+    },
+    {
+      "id": 425,
+      "name": "蔡司",
+      "candidates": []
+    },
+    {
+      "id": 426,
+      "name": "ROYAL皇家",
+      "candidates": []
+    },
+    {
+      "id": 427,
+      "name": "Trifari",
+      "candidates": []
+    },
+    {
+      "id": 428,
+      "name": "Monet",
+      "candidates": []
+    },
+    {
+      "id": 429,
+      "name": "Joan Rivers",
+      "candidates": []
+    },
+    {
+      "id": 430,
+      "name": "KJL（Kenneth Jay Lane）",
+      "candidates": []
+    },
+    {
+      "id": 431,
+      "name": "Sarah Coventry",
+      "candidates": []
+    },
+    {
+      "id": 432,
+      "name": "AVON",
+      "candidates": []
+    },
+    {
+      "id": 433,
+      "name": "Napier",
+      "candidates": []
+    },
+    {
+      "id": 434,
+      "name": "DAMIANI",
+      "candidates": []
+    },
+    {
+      "id": 435,
+      "name": "GOROS",
+      "candidates": []
+    }
+  ]
+}

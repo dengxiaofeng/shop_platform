@@ -80,6 +80,9 @@ def register_inventory_routes(bp: Blueprint) -> None:
             .limit(PAGE_SIZE)
             .offset((page - 1) * PAGE_SIZE)
         ).all()
+        from app.services.product_media_storage import primary_images_by_product, product_image_access_url
+
+        images = primary_images_by_product(list({product.id for _, _, product, _ in rows}))
         sums = db.session.execute(
             select(
                 func.coalesce(func.sum(Inventory.on_hand), 0),
@@ -94,7 +97,14 @@ def register_inventory_routes(bp: Blueprint) -> None:
         ) or 0
         return ok(
             {
-                "items": [_inventory_row(inventory, sku, product, warehouse) for inventory, sku, product, warehouse in rows],
+                "items": [
+                    {
+                        **_inventory_row(inventory, sku, product, warehouse),
+                        "has_image": product.id in images,
+                        "image_url": product_image_access_url(product.id, images.get(product.id)),
+                    }
+                    for inventory, sku, product, warehouse in rows
+                ],
                 "total": int(total),
                 "page": page,
                 "page_size": PAGE_SIZE,

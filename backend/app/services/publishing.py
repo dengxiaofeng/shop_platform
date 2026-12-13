@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+import re
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -107,6 +108,143 @@ def _https_image_urls(product: Product) -> list[str]:
     return urls
 
 
+_WECHAT_MP_MAX_IMAGES = 20
+
+
+def _yuan_to_cents(value: Any) -> int:
+    """元金额 → 分：小程序开放接口价格单位为分，四舍五入到整数。"""
+    try:
+        amount = Decimal(str(value if value not in (None, "") else 0))
+    except (ArithmeticError, ValueError):
+        raise PublishingError("价格格式无效") from None
+    return int((amount * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _wechat_mp_image_urls(product: Product, *, limit: int = _WECHAT_MP_MAX_IMAGES) -> list[str]:
+    """商品图：自有 COS 公网 https 地址优先，缺省回落到属性里的外链图片。"""
+    urls: list[str] = []
+    from flask import has_app_context
+
+    if has_app_context():
+        from app.models.entities import ProductImage
+        from app.services.product_media_storage import public_image_url
+
+        images = db.session.scalars(
+            select(ProductImage)
+            .where(ProductImage.product_id == product.id)
+            .order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id)
+        )
+        for image in images:
+            url = public_image_url(image.object_key)
+            if url and url.startswith("https://") and url not in urls:
+                urls.append(url)
+            if len(urls) >= limit:
+                break
+    for url in _https_image_urls(product):
+        if len(urls) >= limit:
+            break
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _wechat_mp_condition(product: Product, override: Any = None) -> float | None:
+    """成色文本 → 小程序 0-10 成色分；无法识别时返回 None（远端保持默认）。"""
+    attrs = product.attributes if isinstance(product.attributes, dict) else {}
+    raw = override if override not in (None, "") else (
+        product.condition_grade or attrs.get("condition_text") or attrs.get("condition")
+    )
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    matched = re.search(r"\d+(?:\.\d+)?", text)
+    if matched is None:
+        return None
+    try:
+        value = float(matched.group())
+    except ValueError:
+        return None
+    if "新" in text and 10 < value <= 100:
+        # 「95新」「99成新」→ 9.5 / 9.9
+        value = value / 10
+    if not 0 <= value <= 10:
+        return None
+    return round(value, 2)
+
+
+def build_wechat_mp_listing_payload(
+    sku: ProductSku,
+    product: Product,
+    *,
+    price_cents: int,
+    stock: int,
+    title: str | None = None,
+    fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """小程序开放接口商品同步载荷（POST /open/products/sync）。
+
+    - ``externalId`` 为幂等键（SKU 编码），价格单位为分，``status=listed`` 即挂售上架
+    - 品牌必填：小程序按品牌名称匹配本店品牌，商品未维护品牌时直接失败
+    - 类目以 ``categoryLabel`` 自由文本下发，``categoryId`` 由适配器按名称解析
+    - 图片仅接受 https 公网地址，小程序侧会下载后转存到自己的存储
+    """
+    from app.models.entities import ProductBrand, ProductCategory
+
+    extra = dict(fields or {})
+    brand = db.session.get(ProductBrand, product.brand_id) if product.brand_id else None
+    brand_name = str(brand.name or "").strip() if brand is not None else ""
+    if not brand_name:
+        raise PublishingError("小程序挂售需要商品品牌（小程序按品牌名称精确匹配，请先完善商品品牌）")
+    price = int(price_cents or 0)
+    if price <= 0:
+        raise PublishingError("小程序挂售价格须大于 0")
+
+    payload: dict[str, Any] = {
+        "externalId": sku.sku_code,
+        "skuCode": sku.sku_code,
+        "title": str(title or product.title).strip()[:255] or product.title[:255],
+        "brandName": brand_name[:128],
+        "price": price,
+        "stock": max(0, int(stock)),
+        "status": "listed",
+    }
+    if product.category_id:
+        category = db.session.get(ProductCategory, product.category_id)
+        if category is not None and str(category.name or "").strip():
+            payload["categoryLabel"] = str(category.name).strip()[:128]
+    for target, value, limit in (
+        ("material", product.material, 128),
+        ("size", product.specification, 128),
+        ("defects", product.defects, 1000),
+    ):
+        text = str(value or "").strip()
+        if text:
+            payload[target] = text[:limit]
+
+    attrs = product.attributes if isinstance(product.attributes, dict) else {}
+    for target, key in (("accessories", "accessories"), ("careNote", "care_note")):
+        text = str(attrs.get(key) or "").strip()
+        if text:
+            payload[target] = text[:1000]
+    if isinstance(attrs.get("authenticated"), bool):
+        payload["authenticated"] = attrs["authenticated"]
+
+    condition = _wechat_mp_condition(product, extra.get("condition"))
+    if condition is not None:
+        payload["condition"] = condition
+
+    images = _wechat_mp_image_urls(product)
+    if images:
+        payload["cover"] = images[0]
+        # cover 是独立封面字段；商品图分组从 images 的 appearance 标签读取。
+        payload["images"] = [
+            {"src": url, "tag": "appearance" if index == 0 else "detail"}
+            for index, url in enumerate(images)
+        ]
+
+    return payload
+
+
 def _goods_sn_for_sku(sku: ProductSku, override: str | None = None) -> str:
     candidate = (override or sku.sku_code or f"ERP{sku.id}").strip()
     if len(candidate) < 5:
@@ -121,6 +259,8 @@ def _auto_fen95_brand_id(product_brand_id: int) -> int | None:
     brand = db.session.get(ProductBrand, product_brand_id)
     if brand is None or not brand.name:
         return None
+    if brand.fen95_brand_id is not None:
+        return brand.fen95_brand_id
     from app.services.fen95_base_data import guess_fen95_brand_ids
 
     matched = guess_fen95_brand_ids(brand.name)
@@ -644,13 +784,15 @@ def publish_platform_product(
     elif platform.code == "wechat_mp":
         payload_in = platform_payload if isinstance(platform_payload, dict) else {}
         title = str(payload_in.get("title") or product.title).strip()
-        remote_body = {
-            "externalId": sku.sku_code,
-            "title": title,
-            "price": str(listing.price),
-            "stock": available,
-        }
-        listing.title = title
+        remote_body = build_wechat_mp_listing_payload(
+            sku,
+            product,
+            price_cents=_yuan_to_cents(listing.price),
+            stock=available,
+            title=title,
+            fields=payload_in,
+        )
+        listing.title = remote_body["title"]
     elif platform.code == "ebay":
         ebay_fields = (platform_payload or {}).get("ebay") if isinstance(platform_payload, dict) else {}
         if not isinstance(ebay_fields, dict):

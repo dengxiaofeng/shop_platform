@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { DatePicker } from "@/components/ui/date-picker"
 import { api, apiForm } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -512,9 +513,9 @@ function profileFromFields(fields: RecognitionField[], defects: DefectCheck[] | 
   return { title, profile, summary }
 }
 
-async function recognizeProductImage(file: File) {
+async function recognizeProductImage(input: File | File[]) {
   const formData = new FormData()
-  formData.append("images", file)
+  for (const file of (Array.isArray(input) ? input : [input]).slice(0, 8)) formData.append("images", file)
   const response = await apiForm<RecognitionPayload>("/ai/product-recognition", formData)
   if (response.code !== 0 || !response.data) {
     throw new Error(response.message || "识别失败")
@@ -618,6 +619,7 @@ function StatusBadge({ status }: { status: ProcurementStatus }) {
 }
 
 export function ProcurementWorkspace() {
+  const procurementDialogTitleRef = useRef<HTMLHeadingElement>(null)
   const permissions = usePermissions()
   const confirm = useConfirm()
   const canCreate = permissions.includes("procurement.create")
@@ -660,6 +662,8 @@ export function ProcurementWorkspace() {
   const productCache = useRef(new Map<string, ProductOption>())
   const supplierCache = useRef(new Map<string, SupplierOption>())
   const primaryUploadSeq = useRef(0)
+  const recognitionSeq = useRef(0)
+  const recognitionTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [associations, setAssociations] = useState<CatalogAssociations | null>(null)
   const [associationLoading, setAssociationLoading] = useState(false)
   const associationKeyRef = useRef("")
@@ -752,7 +756,7 @@ export function ProcurementWorkspace() {
   useEffect(() => {
     if (!data) return
     const pages = Math.max(1, Math.ceil(data.total / (data.page_size || PAGE_SIZE)))
-    if (page > pages) setPage(pages)
+    if (page > pages) queueMicrotask(() => setPage(pages))
   }, [data, page])
 
   // 类目/品牌变化时自动关联 eBay 与 95分（250ms 去抖，连续选择只发最后一次请求）
@@ -919,10 +923,8 @@ export function ProcurementWorkspace() {
     }))
     setDetailImages((current) => [...current, ...created])
     for (const item of created) void uploadDetailImage(item.key, item.file)
-    // 上传后立即识别第一张，填充商品资料；已有识别结果或编辑中不重复识别
-    if (!editing && !recognizingImage && !createProfile && !createSummary && !createTitle.trim()) {
-      recognizeImage(accepted[0])
-    }
+    // 同一商品的主图和细节图一起识别，连续添加图片时合并为一次请求。
+    if (!editing) recognizeImage([...(createImage ? [createImage] : []), ...detailImages.map((item) => item.file), ...next], Boolean(createProfile), "detail")
   }
 
   async function uploadDetailImage(key: string, file: File) {
@@ -974,6 +976,8 @@ export function ProcurementWorkspace() {
   }
 
   function resetForm() {
+    recognitionSeq.current += 1
+    if (recognitionTimer.current) clearTimeout(recognitionTimer.current)
     setEditing(null)
     setEditProductLoaded(false)
     setForm({ ...emptyForm })
@@ -998,9 +1002,9 @@ export function ProcurementWorkspace() {
     clearDetailImages()
   }
 
-  async function fillFromRecognition(file: File, apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void) {
+  async function fillFromRecognition(files: File | File[], apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void) {
     try {
-      apply(await recognizeProductImage(file))
+      apply(await recognizeProductImage(files))
     } catch (error) {
       apply({
         title: null,
@@ -1012,53 +1016,59 @@ export function ProcurementWorkspace() {
     }
   }
 
-  function recognizeImage(file: File, keepExisting = false, source: "primary" | "detail" = "detail") {
+  function recognizeImage(files: File[], keepExisting = false, source: "primary" | "detail" = "detail") {
+    if (!files.length) return
+    const selectedFiles = files.slice(0, 8)
+    const seq = ++recognitionSeq.current
+    if (recognitionTimer.current) clearTimeout(recognitionTimer.current)
     setRecognizeSource(source)
     if (!keepExisting) {
       setCreateProfile(null)
       setCreateSummary("")
-      setCreateTitle(file.name.replace(/\.[^.]+$/, "").trim())
+      setCreateTitle(selectedFiles[0].name.replace(/\.[^.]+$/, "").trim())
     }
     setRecognizingImage(true)
-    void fillFromRecognition(file, (found) => {
+    recognitionTimer.current = setTimeout(() => void fillFromRecognition(selectedFiles, (found) => {
+      if (recognitionSeq.current !== seq) return
       setRecognizingImage(false)
       if (found.mode === "model") {
-        if (found.title) setCreateTitle(found.title)
+        if (found.title && !keepExisting) setCreateTitle(found.title)
         setCreateProfile(found.profile)
         setProductDraft((current) => ({
           ...current,
-          series: found.profile.series || current.series,
-          articleNo: found.profile.article_no || current.articleNo,
-          modelName: found.profile.model_name || current.modelName,
-          color: found.profile.color || current.color,
-          material: found.profile.material || current.material,
-          specification: visibleSpecification(found.profile) || current.specification,
-          conditionGrade: entryCondition(found.profile.condition_grade) || current.conditionGrade,
-          defects: found.profile.defects || current.defects,
-          description: found.profile.description || current.description,
+          series: keepExisting ? current.series || found.profile.series || "" : found.profile.series || current.series,
+          articleNo: keepExisting ? current.articleNo || found.profile.article_no || "" : found.profile.article_no || current.articleNo,
+          modelName: keepExisting ? current.modelName || found.profile.model_name || "" : found.profile.model_name || current.modelName,
+          color: keepExisting ? current.color || found.profile.color || "" : found.profile.color || current.color,
+          material: keepExisting ? current.material || found.profile.material || "" : found.profile.material || current.material,
+          specification: keepExisting ? current.specification || visibleSpecification(found.profile) || "" : visibleSpecification(found.profile) || current.specification,
+          conditionGrade: keepExisting ? current.conditionGrade || entryCondition(found.profile.condition_grade) || "" : entryCondition(found.profile.condition_grade) || current.conditionGrade,
+          defects: keepExisting ? current.defects || found.profile.defects || "" : found.profile.defects || current.defects,
+          description: keepExisting ? current.description || found.profile.description || "" : found.profile.description || current.description,
         }))
         void Promise.all([
           findCatalogId("/brands", found.profile.brand),
           findCategoryId([found.profile.category, found.title, found.profile.style, found.profile.structure]),
         ]).then(([brandId, categoryId]) => {
+          if (recognitionSeq.current !== seq) return
           setProductDraft((current) => ({
             ...current,
-            brandId: brandId || current.brandId,
-            categoryId: categoryId || current.categoryId,
+            brandId: keepExisting ? current.brandId || brandId : brandId || current.brandId,
+            categoryId: keepExisting ? current.categoryId || categoryId : categoryId || current.categoryId,
           }))
         })
-        setCreateSummary(found.summary || "已识别基本信息，请核对商品资料后再保存")
+        setCreateSummary(`已综合识别 ${selectedFiles.length} 张图片。${found.summary || "请核对商品资料后再保存"}`)
         return
       }
       setCreateSummary(found.error || "模型未启用，请手工填写商品名称")
-    })
+    }), 350)
   }
 
   function startRecognition(file: File, keepExisting = false) {
     setCreateImage(file)
     setCreatePreview(URL.createObjectURL(file))
     void uploadPrimaryImage(file)
-    recognizeImage(file, keepExisting, "primary")
+    if (!editing) recognizeImage([file, ...detailImages.map((item) => item.file)], keepExisting || Boolean(createProfile), "primary")
   }
 
   function setCreateProductImage(file: File | null, keepExisting = false) {
@@ -1798,9 +1808,9 @@ export function ProcurementWorkspace() {
       </section>
 
       <Dialog open={dialogOpen} onOpenChange={(open) => { setDialogOpen(open); if (!open) resetForm() }}>
-        <DialogContent className="max-w-3xl gap-0 p-0">
+        <DialogContent className="max-w-3xl gap-0 p-0" initialFocus={procurementDialogTitleRef}>
           <DialogHeader className="border-b p-5 pr-10 pb-4">
-            <DialogTitle>{editing ? "编辑采购单" : "新建采购单"}</DialogTitle>
+            <DialogTitle ref={procurementDialogTitleRef} tabIndex={-1}>{editing ? "编辑采购单" : "新建采购单"}</DialogTitle>
             <DialogDescription>
               按商品资料登记采购。上传图片后会填入可识别的字段。修改成本价会同步重算采购总额。
             </DialogDescription>
@@ -1930,7 +1940,7 @@ export function ProcurementWorkspace() {
                     ) : recognizeSource === "primary" && createSummary ? (
                       <p className="text-xs text-muted-foreground">{createSummary}</p>
                     ) : (
-                      <p className="text-sm text-muted-foreground">上传一张图片作为商品主图，或将下方细节图拖到这里。识别到的名称、品牌、类目和外观会填入下方资料。</p>
+                      <p className="text-sm text-muted-foreground">上传主图并添加细节图后，会综合前 8 张图片识别名称、品牌、类目和外观。</p>
                     )}
                     {createUploading ? (
                       <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />图片上传中…</p>
@@ -2017,7 +2027,7 @@ export function ProcurementWorkspace() {
                   <p className="text-xs text-muted-foreground">{createSummary}</p>
                 ) : null}
                 <p className="text-xs text-muted-foreground">
-                  上传后默认进入细节图（最多 11 张）。拖动缩略图可排序，拖到上方「商品图片」可设为主图；挂售到 eBay 时按顺序进入商品描述图片墙。
+                  上传后默认进入细节图（最多 11 张）。识别综合主图和前 7 张细节图；拖动缩略图可排序，拖到上方「商品图片」可设为主图。
                   {editing && editExistingImageCount > 0 ? `该商品已有 ${editExistingImageCount} 张图片。` : ""}
                 </p>
               </div>
@@ -2252,7 +2262,7 @@ export function ProcurementWorkspace() {
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="procurement-expected">预计到货</Label>
-                <Input id="procurement-expected" type="date" value={form.expectedAt} onChange={(event) => setForm((current) => ({ ...current, expectedAt: event.target.value }))} />
+                <DatePicker id="procurement-expected" value={form.expectedAt} onValueChange={(value) => setForm((current) => ({ ...current, expectedAt: value }))} />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="procurement-status">状态</Label>
@@ -2343,7 +2353,7 @@ export function ProcurementWorkspace() {
             <div className="grid gap-4 sm:grid-cols-3">
               <div className="space-y-2">
                 <Label htmlFor="batch-expected">预计到货</Label>
-                <Input id="batch-expected" type="date" value={batchHeader.expectedAt} onChange={(event) => setBatchHeader((current) => ({ ...current, expectedAt: event.target.value }))} />
+                <DatePicker id="batch-expected" value={batchHeader.expectedAt} onValueChange={(value) => setBatchHeader((current) => ({ ...current, expectedAt: value }))} />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="batch-status">状态</Label>

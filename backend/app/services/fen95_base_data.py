@@ -363,7 +363,11 @@ def list_rows(
         stmt = stmt.where(Fen95BaseData.biz_line == biz_line)
     keyword = (keyword or "").strip()
     if keyword:
-        stmt = stmt.where(Fen95BaseData.name.like(f"%{keyword}%"))
+        from sqlalchemy import or_
+        conditions = [Fen95BaseData.name.like(f"%{keyword}%")]
+        if keyword.isdecimal():
+            conditions.append(Fen95BaseData.remote_id == int(keyword))
+        stmt = stmt.where(or_(*conditions))
     stmt = stmt.order_by(Fen95BaseData.sort_order, Fen95BaseData.remote_id).limit(max(1, min(limit, 2000)))
     return [serialize_row(item) for item in db.session.scalars(stmt)]
 

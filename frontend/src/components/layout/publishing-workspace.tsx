@@ -199,10 +199,14 @@ const PLATFORM_HINT: Record<string, string> = {
   wechat_mp: "中文标题与 CNY 售价，同步至小程序店铺。",
   fen95: "自动带出商品 95分类目/品牌/成色（成色按类目业务线映射），价格自动调整为 9 结尾；需至少 2 张 https 图；挂售表单按类目自动加载商品属性（property_list，必填项需填写），可在商品属性 fen95_publish 覆盖其它字段。",
   ebay: "英文标题与描述、USD 售价；类目可在下方搜索选择（建议先到平台管理 → eBay 类目同步类目树并维护映射），必填属性会随类目自动加载。",
-  hongbulin: "中文标题与 CNY 售价，挂售稿保存后待平台同步。",
 }
 
-const SELL_PLATFORM_CODES = ["wechat_mp", "fen95", "ebay", "hongbulin"] as const
+// 挂售可选平台；红布林暂不开放挂售（平台管理入口保留）
+const SELL_PLATFORM_CODES = ["wechat_mp", "fen95", "ebay"] as const
+
+function isSellPlatformCode(code: string): boolean {
+  return (SELL_PLATFORM_CODES as readonly string[]).includes(code)
+}
 
 function draftKey(productId: number, accountId: number) {
   return `${productId}:${accountId}`
@@ -471,7 +475,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     () => parsePublishProductIds(searchParams, presetProductId),
     [searchParams, presetProductId],
   )
-  const presetPlatform = (searchParams.get("platform") || searchParams.get("platform_code") || "").trim()
+  const presetPlatformRaw = (searchParams.get("platform") || searchParams.get("platform_code") || "").trim()
+  // 已屏蔽的挂售平台（如红布林）不再作为预设选中
+  const presetPlatform = isSellPlatformCode(presetPlatformRaw) ? presetPlatformRaw : ""
   const isRecords = pathname === "/publishing/records"
   const [overview, setOverview] = useState<Overview | null>(null)
   const [products, setProducts] = useState<Products | null>(null)
@@ -629,7 +635,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
 
   const activePlatforms = useMemo(() => {
     if (!overview) return []
-    return overview.platforms.filter((platform) => SELL_PLATFORM_CODES.includes(platform.code as (typeof SELL_PLATFORM_CODES)[number]))
+    return overview.platforms.filter((platform) => isSellPlatformCode(platform.code))
   }, [overview])
 
   const presetPlatformName = useMemo(
@@ -2122,7 +2128,6 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                 <div className="mt-5 border-t pt-5 text-xs leading-relaxed text-muted-foreground">
                   <p>小程序 / 95分：走接口挂售；95分 自动使用商品类目、品牌与成色（按类目业务线映射），挂售表单按类目自动加载属性（必填项需填写），可在商品属性 fen95_publish 覆盖尺码/配件/货号/留言/还价/瑕疵等。</p>
                   <p className="mt-2">eBay：仅接受英文标题与描述；类目可在表单搜索选择（留空时按本地类目映射或店铺默认类目）；必填属性会随类目自动加载并在提交前校验。</p>
-                  <p className="mt-2">红布林：保存中文挂售稿，待人工或后续接口同步。</p>
                 </div>
                 <Button type="button" className="mt-4 w-full" disabled={!canSubmit || submitting} onClick={() => void submitPublishing()}>
                   {submitting ? "提交中…" : `提交 ${planCount || ""} 条挂售任务`}

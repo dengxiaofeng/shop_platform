@@ -317,6 +317,9 @@ function formatTime(value: string | null | undefined) {
   return date.toLocaleString("zh-CN", { hour12: false })
 }
 
+// 店铺账号页屏蔽的平台：红布林店铺不展示，数据与授权保留
+const HIDDEN_PLATFORM_CODES = new Set(["hongbulin"])
+
 export function PlatformWorkspace() {
   const permissions = usePermissions()
   const searchParams = useSearchParams()
@@ -376,8 +379,8 @@ export function PlatformWorkspace() {
           setError(platformResult.message || accountResult.message)
           return
         }
-        setPlatforms(platformResult.data.items)
-        setAccounts(accountResult.data.items)
+        setPlatforms(platformResult.data.items.filter((item) => !HIDDEN_PLATFORM_CODES.has(item.code)))
+        setAccounts(accountResult.data.items.filter((item) => !HIDDEN_PLATFORM_CODES.has(item.platform_code)))
         setError("")
       })
       .catch(() => setError("无法加载店铺账号。"))
