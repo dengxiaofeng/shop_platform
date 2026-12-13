@@ -9,6 +9,9 @@ import {
   Activity,
   PackageCheck,
   PackagePlus,
+  Clock3,
+  Boxes,
+  CalendarDays,
   RefreshCw,
   Send,
   ShoppingBag,
@@ -78,6 +81,7 @@ const eventIcons: Record<string, LucideIcon> = {
 export function DashboardOverview() {
   const [summary, setSummary] = useState<Summary | null>(null)
   const [trends, setTrends] = useState<Trends | null>(null)
+  const [days, setDays] = useState(14)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
 
@@ -85,7 +89,7 @@ export function DashboardOverview() {
     setLoading(true)
     return Promise.all([
       api<Summary>("/dashboard/summary"),
-      api<Trends>("/dashboard/trends?days=14"),
+      api<Trends>(`/dashboard/trends?days=${days}`),
     ])
       .then(([summaryResult, trendsResult]) => {
         if (summaryResult.code !== 0 || !summaryResult.data) {
@@ -98,7 +102,7 @@ export function DashboardOverview() {
       })
       .catch(() => setError("无法加载经营数据，请检查服务连接。"))
       .finally(() => setLoading(false))
-  }, [])
+  }, [days])
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0)
@@ -106,162 +110,87 @@ export function DashboardOverview() {
   }, [load])
 
   const metrics = summary?.metrics
+  const attention = metrics ? metrics.failed_tasks + metrics.pending_shipment + metrics.aftersales : null
+  const dateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date())
+  const tasks = [
+    { title: "待发货订单", count: metrics?.pending_shipment, detail: "已付款，等待履约", href: "/orders/pending-shipment", icon: Truck, color: "text-amber-700 dark:text-amber-400", bg: "bg-amber-50 dark:bg-amber-500/10" },
+    { title: "失败任务", count: metrics?.failed_tasks, detail: "检查异常并重新处理", href: "/tasks/failed", icon: TriangleAlert, color: "text-rose-700 dark:text-rose-400", bg: "bg-rose-50 dark:bg-rose-500/10" },
+    { title: "售后订单", count: metrics?.aftersales, detail: "跟进退款及售后", href: "/orders", icon: Activity, color: "text-sky-700 dark:text-sky-400", bg: "bg-sky-50 dark:bg-sky-500/10" },
+  ]
 
   return (
-    <div className="space-y-7">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+    <div className="mx-auto w-full max-w-[1600px] space-y-6 pb-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">工作台</h1>
-          <p className="mt-1.5 text-sm text-muted-foreground">查看经营概况，处理今天的运营事项。</p>
+          <div className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><CalendarDays className="size-3.5" />{dateLabel}</div>
+          <h1 className="text-2xl font-semibold tracking-tight md:text-3xl">数据总览</h1>
+          <p className="mt-1 text-sm text-muted-foreground">掌握今日经营表现与需要跟进的事项</p>
         </div>
         <Button type="button" variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-          <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-          刷新数据
+          <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />刷新数据
         </Button>
       </div>
 
-      {error ? (
-        <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-6 text-sm text-destructive">
-          {error}
-        </div>
-      ) : null}
+      {error && <div role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 px-5 py-4 text-sm text-destructive">{error}</div>}
 
-      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="经营指标">
-        <MetricCard
-          title="商品总数"
-          value={metrics ? String(metrics.products_total) : "—"}
-          detail={metrics ? `可售 ${metrics.products_available} · 刊登 ${metrics.listings_total}` : "商品库中的全部商品"}
-          icon={ShoppingBag}
-          href="/products"
-        />
-        <MetricCard
-          title="今日订单"
-          value={metrics ? String(metrics.orders_today) : "—"}
-          detail={metrics ? `累计订单 ${metrics.orders_total}` : "今天的订单数"}
-          icon={PackageCheck}
-          href="/orders"
-        />
-        <MetricCard
-          title="今日销售额"
-          value={metrics ? formatMoney(metrics.currency, metrics.sales_today) : "—"}
-          detail={metrics ? `待发货 ${metrics.pending_shipment} 单` : "已付款订单金额"}
-          icon={Activity}
-          href="/orders/pending-shipment"
-        />
-        <MetricCard
-          title="需要处理"
-          value={metrics ? String(metrics.failed_tasks + metrics.pending_shipment + metrics.aftersales) : "—"}
-          detail={metrics ? `失败任务 ${metrics.failed_tasks} · 待发货 ${metrics.pending_shipment} · 售后 ${metrics.aftersales}` : "失败任务与待办"}
-          icon={TriangleAlert}
-          href="/tasks/failed"
-          tone={metrics && metrics.failed_tasks > 0 ? "warn" : undefined}
-        />
+      <section aria-label="今日经营概况" className="grid overflow-hidden rounded-2xl bg-[#183b36] text-white shadow-sm lg:grid-cols-[1.45fr_1fr_1fr] dark:bg-[#183b36]">
+        <div className="relative overflow-hidden px-6 py-7 md:px-8 md:py-8">
+          <div className="pointer-events-none absolute -right-12 -top-24 size-64 rounded-full border border-white/10" />
+          <div className="pointer-events-none absolute -right-3 -top-12 size-48 rounded-full border border-white/10" />
+          <p className="text-sm text-white/65">今日销售额</p>
+          <p className="mt-3 text-4xl font-semibold tracking-tight tabular-nums md:text-5xl">{metrics ? formatMoney(metrics.currency, metrics.sales_today) : "—"}</p>
+          <p className="mt-5 text-xs text-white/55">已付款订单金额 · {summary ? `更新于 ${eventClock(summary.generated_at)}` : "正在获取数据"}</p>
+        </div>
+        <Link href="/orders" className="group flex flex-col justify-between border-t border-white/15 px-6 py-7 transition-colors hover:bg-white/5 lg:border-l lg:border-t-0 md:px-7">
+          <div className="flex items-start justify-between"><span className="text-sm text-white/65">今日订单</span><PackageCheck className="size-5 text-[#aed2bc]" /></div>
+          <div><p className="mt-5 text-4xl font-semibold tabular-nums">{metrics?.orders_today ?? "—"}<span className="ml-1 text-base font-normal text-white/55">单</span></p><p className="mt-2 flex items-center justify-between text-xs text-white/55">累计订单 {metrics?.orders_total ?? "—"}<ArrowRight className="size-4 transition-transform group-hover:translate-x-1" /></p></div>
+        </Link>
+        <Link href="/orders/pending-shipment" className="group flex flex-col justify-between border-t border-white/15 px-6 py-7 transition-colors hover:bg-white/5 lg:border-l lg:border-t-0 md:px-7">
+          <div className="flex items-start justify-between"><span className="text-sm text-white/65">待处理事项</span><Clock3 className="size-5 text-[#aed2bc]" /></div>
+          <div><p className="mt-5 text-4xl font-semibold tabular-nums">{attention ?? "—"}<span className="ml-1 text-base font-normal text-white/55">项</span></p><p className="mt-2 flex items-center justify-between text-xs text-white/55">发货、失败任务与售后<ArrowRight className="size-4 transition-transform group-hover:translate-x-1" /></p></div>
+        </Link>
       </section>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(300px,1fr)]">
-        <section className="min-w-0 rounded-xl border bg-card p-6 shadow-xs">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h2 className="text-lg font-semibold">经营趋势</h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                近 {trends?.days ?? 14} 天订单与销售额
-                {metrics && metrics.shelf_events_today > 0 ? ` · 今日上下架 ${metrics.shelf_events_today} 次` : ""}
-              </p>
+      <section aria-label="商品与任务指标" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <MetricCard title="商品总数" value={metrics?.products_total} detail="商品库中的全部商品" icon={ShoppingBag} href="/products" />
+        <MetricCard title="可售商品" value={metrics?.products_available} detail="当前可销售的商品" icon={PackageCheck} href="/products" />
+        <MetricCard title="平台刊登" value={metrics?.listings_total} detail="已建立的平台商品记录" icon={Boxes} href="/publishing" />
+        <MetricCard title="进行中任务" value={metrics?.running_tasks} detail="排队、执行或重试中" icon={RefreshCw} href="/tasks" />
+      </section>
+
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(340px,1fr)]">
+        <section className="min-w-0 rounded-2xl border bg-card p-5 shadow-xs md:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div><h2 className="text-base font-semibold">经营趋势</h2><p className="mt-1 text-xs text-muted-foreground">订单量与销售额的每日变化</p></div>
+            <div aria-label="趋势时间范围" className="flex rounded-lg bg-muted p-1">
+              {([7, 14, 30] as const).map((value) => <button key={value} type="button" aria-pressed={days === value} onClick={() => setDays(value)} className={cn("rounded-md px-2.5 py-1 text-xs transition-colors", days === value ? "bg-card font-medium text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground")}>{value}天</button>)}
             </div>
           </div>
-          <div className="mt-6">
-            {loading && !trends ? (
-              <div className="flex h-72 items-center justify-center rounded-lg border border-dashed bg-muted/30 text-sm text-muted-foreground">
-                正在加载趋势…
-              </div>
-            ) : (
-              <TrendChart series={trends?.series ?? []} />
-            )}
-          </div>
+          <div className="mt-6">{loading && !trends ? <div className="flex h-72 items-center justify-center text-sm text-muted-foreground">正在加载趋势…</div> : <TrendChart series={trends?.series ?? []} />}</div>
         </section>
 
-        <section className="self-start rounded-xl border bg-card p-6 shadow-xs">
-          <h2 className="text-lg font-semibold">快捷处理</h2>
-          <p className="mt-1 text-sm text-muted-foreground">常用运营流程</p>
-          <div className="mt-5 divide-y">
-            {[
-              { title: "采购建档", detail: "在采购管理中上传商品图并新建商品", icon: PackagePlus, href: "/products/procurement" },
-              { title: "订单发货", detail: "处理已付款的待发货订单", icon: ShoppingBag, href: "/orders/pending-shipment" },
-              { title: "发布商品", detail: "选择店铺并校验发布内容", icon: Send, href: "/publishing" },
-            ].map((item) => {
-              const Icon = item.icon
-              return (
-                <Link key={item.href} href={item.href} className="flex items-center gap-3 py-4 first:pt-0 last:pb-0 hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
-                  <span className="flex size-9 shrink-0 items-center justify-center rounded-md bg-muted"><Icon className="size-4" /></span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium">{item.title}</span>
-                    <span className="mt-0.5 block text-xs text-muted-foreground">{item.detail}</span>
-                  </span>
-                  <ArrowRight className="size-4 text-muted-foreground" />
-                </Link>
-              )
-            })}
+        <section className="rounded-2xl border bg-card p-5 shadow-xs md:p-6">
+          <div className="flex items-start justify-between"><div><h2 className="text-base font-semibold">待处理事项</h2><p className="mt-1 text-xs text-muted-foreground">优先处理影响履约的工作</p></div><span className="rounded-full bg-muted px-2.5 py-1 text-xs tabular-nums text-muted-foreground">共 {attention ?? "—"} 项</span></div>
+          <div className="mt-5 space-y-2">
+            {tasks.map((task) => { const Icon = task.icon; return <Link key={task.title} href={task.href} className="group flex items-center gap-3 rounded-xl border border-transparent bg-muted/45 px-3.5 py-3 transition-colors hover:border-border hover:bg-muted"><span className={cn("flex size-10 shrink-0 items-center justify-center rounded-lg", task.bg, task.color)}><Icon className="size-4.5" /></span><span className="min-w-0 flex-1"><span className="block text-sm font-medium">{task.title}</span><span className="mt-0.5 block text-xs text-muted-foreground">{task.detail}</span></span><span className="text-lg font-semibold tabular-nums">{task.count ?? "—"}</span><ArrowRight className="size-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5" /></Link> })}
           </div>
+          <p className="mt-5 border-t pt-4 text-xs text-muted-foreground">今日上下架 {metrics?.shelf_events_today ?? "—"} 次</p>
         </section>
       </div>
 
-      <section className="rounded-xl border bg-card shadow-xs">
-        <div className="flex items-center justify-between border-b px-6 py-4">
-          <div>
-            <h2 className="text-lg font-semibold">最近动态</h2>
-            <p className="mt-0.5 text-sm text-muted-foreground">上架、下架、订单同步与发货的链路记录</p>
-          </div>
-          <Link href="/system/traces" className="text-sm font-medium underline-offset-4 hover:underline">
-            接口追踪
-          </Link>
-        </div>
-        {loading && !summary ? (
-          <p className="p-8 text-center text-sm text-muted-foreground">正在加载动态…</p>
-        ) : !summary?.recent_events.length ? (
-          <p className="p-8 text-center text-sm text-muted-foreground">还没有业务动态。上下架商品或同步订单后会记录在这里。</p>
-        ) : (
-          <ol className="divide-y">
-            {summary.recent_events.map((event) => {
-              const Icon = eventIcons[event.action] ?? Activity
-              return (
-                <li key={event.id} className="flex items-center gap-3 px-6 py-3.5 text-sm">
-                  <span className={cn("flex size-8 shrink-0 items-center justify-center rounded-md bg-muted", event.status === "failed" && "bg-destructive/10 text-destructive")}>
-                    <Icon className="size-4" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate">
-                      <span className="font-medium">{event.action_label}</span>
-                      {event.message ? <span className="text-muted-foreground"> · {event.message}</span> : null}
-                    </p>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      {event.entity_no ? `${event.entity_type} · ${event.entity_no}` : event.entity_type}
-                      {event.status === "failed" ? ` · ${event.status_label}` : ""}
-                    </p>
-                  </div>
-                  <time dateTime={event.created_at || undefined} className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-                    {eventClock(event.created_at)}
-                  </time>
-                </li>
-              )
-            })}
-          </ol>
-        )}
-      </section>
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(340px,1fr)]">
+        <section className="min-w-0 overflow-hidden rounded-2xl border bg-card shadow-xs">
+          <div className="flex items-center justify-between border-b px-5 py-4 md:px-6"><div><h2 className="text-base font-semibold">最近动态</h2><p className="mt-1 text-xs text-muted-foreground">最近的业务操作与同步记录</p></div><Link href="/system/traces" className="text-xs font-medium text-muted-foreground hover:text-foreground">查看全部 <ArrowRight className="inline size-3" /></Link></div>
+          {loading && !summary ? <p className="p-8 text-center text-sm text-muted-foreground">正在加载动态…</p> : !summary?.recent_events.length ? <p className="p-8 text-center text-sm text-muted-foreground">暂无业务动态</p> : <ol className="divide-y divide-border/70">{summary.recent_events.map((event) => { const Icon = eventIcons[event.action] ?? Activity; return <li key={event.id} className="flex items-start gap-3 px-5 py-3.5 md:px-6"><span className={cn("mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground", event.status === "failed" && "bg-destructive/10 text-destructive")}><Icon className="size-4" /></span><div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{event.action_label}{event.status === "failed" && <span className="ml-2 text-xs text-destructive">{event.status_label}</span>}</p><p className="mt-0.5 truncate text-xs text-muted-foreground">{event.message || event.entity_no || event.entity_type}</p></div><time dateTime={event.created_at || undefined} className="shrink-0 pt-1 text-xs tabular-nums text-muted-foreground">{eventClock(event.created_at)}</time></li> })}</ol>}
+        </section>
+        <section className="self-start rounded-2xl border bg-card p-5 shadow-xs md:p-6"><h2 className="text-base font-semibold">快捷入口</h2><p className="mt-1 text-xs text-muted-foreground">继续日常运营流程</p><div className="mt-5 divide-y">{[{ title: "采购建档", detail: "录入并整理新商品", icon: PackagePlus, href: "/products/procurement" }, { title: "发布商品", detail: "选择店铺并校验内容", icon: Send, href: "/publishing" }, { title: "订单发货", detail: "处理已付款订单", icon: Truck, href: "/orders/pending-shipment" }].map((item) => { const Icon = item.icon; return <Link key={item.href} href={item.href} className="group flex items-center gap-3 py-4 first:pt-0 last:pb-0"><span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted"><Icon className="size-4" /></span><span className="min-w-0 flex-1"><span className="block text-sm font-medium">{item.title}</span><span className="mt-0.5 block text-xs text-muted-foreground">{item.detail}</span></span><ArrowRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-1" /></Link> })}</div></section>
+      </div>
     </div>
   )
 }
 
-function MetricCard({ title, value, detail, icon: Icon, href, tone }: { title: string; value: string; detail: string; icon: LucideIcon; href: string; tone?: "warn" }) {
-  return (
-    <Link href={href} className="rounded-xl border bg-card p-5 shadow-xs transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-medium">{title}</h2>
-        <Icon className={cn("size-4 text-muted-foreground", tone === "warn" && "text-amber-600")} />
-      </div>
-      <p className={cn("mt-5 text-2xl font-semibold tabular-nums", tone === "warn" && "text-amber-600")}>{value}</p>
-      <p className="mt-1 truncate text-xs text-muted-foreground">{detail}</p>
-    </Link>
-  )
+function MetricCard({ title, value, detail, icon: Icon, href }: { title: string; value?: number; detail: string; icon: LucideIcon; href: string }) {
+  return <Link href={href} className="group rounded-2xl border bg-card p-5 shadow-xs transition-colors hover:border-[#80aa95] hover:bg-accent/30 focus-visible:outline-2 focus-visible:outline-ring"><div className="flex items-start justify-between"><p className="text-sm text-muted-foreground">{title}</p><span className="flex size-8 items-center justify-center rounded-lg bg-[#eaf3ec] text-[#35745c] dark:bg-emerald-500/10 dark:text-emerald-300"><Icon className="size-4" /></span></div><p className="mt-2 text-3xl font-semibold tabular-nums">{value ?? "—"}</p><div className="mt-3 flex items-center justify-between gap-2 text-xs text-muted-foreground"><span>{detail}</span><ArrowRight className="size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5" /></div></Link>
 }
 
 function TrendChart({ series }: { series: DayPoint[] }) {
@@ -361,7 +290,7 @@ function TrendChart({ series }: { series: DayPoint[] }) {
         </svg>
         {!hasData ? (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            <p className="rounded-md bg-background/90 px-3 py-1.5 text-xs text-muted-foreground">近 14 天暂无订单数据</p>
+            <p className="rounded-md bg-background/90 px-3 py-1.5 text-xs text-muted-foreground">所选时段暂无订单数据</p>
           </div>
         ) : null}
       </div>
