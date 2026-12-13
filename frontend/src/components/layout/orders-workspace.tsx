@@ -464,7 +464,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
         <OrderSubNav pathname={pathname} summary={summary} />
 
         <div className="space-y-3 border-b bg-muted/15 px-5 py-4">
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_minmax(10rem,0.65fr)_auto] xl:items-end">
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_minmax(10rem,0.65fr)_auto] xl:items-start">
             <label className="space-y-1.5 text-sm">
               <span className="text-muted-foreground">关键词</span>
               <input
@@ -501,7 +501,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                 ]}
               />
             </div>
-            <div className="flex gap-2">
+            <div className="flex gap-2 xl:pt-[1.625rem]">
               <Button type="button" className="gap-1.5" onClick={applyFilters}>
                 <Search className="size-4" />
                 搜索
