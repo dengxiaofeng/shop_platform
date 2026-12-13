@@ -674,6 +674,7 @@ export function ProcurementWorkspace() {
   // 本地字段未覆盖的类目属性值（按 eBay 属性名存储，上架时写入 aspects）
   const [extraAspectValues, setExtraAspectValues] = useState<Record<string, string>>({})
   const attributeSeqRef = useRef(0)
+  const translatedAspectAttempts = useRef(new Set<string>())
 
   // 属性字段的可搜索候选：值来自类目关联出的 eBay 属性（含中文对照），最多展示 50 条
   const aspectValueLoaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
@@ -702,18 +703,42 @@ export function ProcurementWorkspace() {
     }
   }, [attributeFields])
 
-  // 随类目变化的动态属性候选：每个 eBay 属性一个 loader（本地过滤，最多 50 条）
+  // 展开属性下拉时按需补译该属性，并立即使用返回的中文选项。
   const dynamicAspectLoaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
     const loaders: Record<string, (query: string) => Promise<SearchableSelectOption[]>> = {}
     for (const row of catalogAttributes) {
       loaders[row.name] = async (query: string) => {
+        let values = row.values
+        const key = `${productDraft.categoryId}:${row.name}`
+        if (productDraft.categoryId && !translatedAspectAttempts.current.has(key) && (!row.name_zh || values.some((item) => !item.value_zh))) {
+          translatedAspectAttempts.current.add(key)
+          try {
+            const params = new URLSearchParams({ category_id: productDraft.categoryId, translate_aspect: row.name })
+            const result = await api<CatalogAttributes>(`/procurements/catalog-attributes?${params}`)
+            if (result.code === 0 && result.data) {
+              const translated = result.data.attributes.find((item) => item.name === row.name)
+              if (translated) {
+                values = translated.values
+                setCatalogAttributes((current) => current.map((item) => item.name === row.name ? translated : item))
+                const before = row.values.slice(0, 50).filter((item) => item.value_zh).length
+                const after = translated.values.slice(0, 50).filter((item) => item.value_zh).length
+                if (after > before && translated.values.slice(0, 50).some((item) => !item.value_zh)) {
+                  void api<CatalogAttributes>(`/procurements/catalog-attributes?${params}`).then((next) => {
+                    const completed = next.code === 0 ? next.data?.attributes.find((item) => item.name === row.name) : null
+                    if (completed) setCatalogAttributes((current) => current.map((item) => item.name === row.name ? completed : item))
+                  }).catch(() => {})
+                }
+              }
+            }
+          } catch { /* 翻译服务不可用时保留英文原值 */ }
+        }
         const text = query.trim()
         const lowered = text.toLowerCase()
         const matched = text
-          ? row.values.filter(
+          ? values.filter(
               (item) => item.value.toLowerCase().includes(lowered) || (item.value_zh || "").includes(text),
             )
-          : row.values
+          : values
         return matched.slice(0, 50).map((item) => ({
           value: item.value,
           label: item.value_zh ? `${item.value_zh}（${item.value}）` : item.value,
@@ -721,7 +746,7 @@ export function ProcurementWorkspace() {
       }
     }
     return loaders
-  }, [catalogAttributes])
+  }, [catalogAttributes, productDraft.categoryId])
 
   // 类目属性尚未映射的本地商品资料字段（作为补充项展示）
   const leftoverLocalFields = useMemo(() => {
@@ -998,6 +1023,7 @@ export function ProcurementWorkspace() {
     setCatalogAttributes([])
     setExtraAspectValues({})
     attributeSeqRef.current += 1
+    translatedAspectAttempts.current.clear()
     clearCreateImage()
     clearDetailImages()
   }
@@ -1347,6 +1373,7 @@ export function ProcurementWorkspace() {
     setAttributeFields({})
     setCatalogAttributes([])
     setExtraAspectValues({})
+    translatedAspectAttempts.current.clear()
   }
 
   function handleSupplierChange(value: string) {
@@ -2150,6 +2177,7 @@ export function ProcurementWorkspace() {
                             <SearchableSelect
                               id={`procurement-aspect-${row.name}`}
                               value={rawValue}
+                              selectedLabel={row.values.find((item) => item.value === rawValue)?.value_zh ? `${row.values.find((item) => item.value === rawValue)?.value_zh}（${rawValue}）` : undefined}
                               onValueChange={(value) => {
                                 if (localField) {
                                   setProductDraft((current) => ({ ...current, [localField]: value }) as typeof current)
