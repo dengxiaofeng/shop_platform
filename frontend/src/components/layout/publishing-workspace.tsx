@@ -999,11 +999,8 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           }
         } else {
           if (!draft.titleZh?.trim()) issues.push(`${label}：请填写中文挂售标 题`)
-          // 95分 挂售不使用商品详情（图文 HTML），改为校验类目必填属性
-          if (target.platform.code !== "fen95") {
-            const zhDesc = stripHtmlText(draft.descriptionZh?.trim() || "")
-            if (zhDesc.length < 10) issues.push(`${label}：中文详情至少 10 个字 符（可套用图文模版）`)
-          } else {
+          // 小程序 / 95分 挂售不使用商品详情（图文 HTML）；95分额外校验类目必填属性
+          if (target.platform.code === "fen95") {
             for (const row of (fen95PropertyMap[product.id]?.list ?? []).filter((item) => item.is_required === 1)) {
               if (!draft.fen95Properties?.[String(row.id)]?.trim()) {
                 issues.push(`${label}：请填写必填属性「${row.name}」`)
@@ -1222,10 +1219,10 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
             image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
           }
         }
+        // 小程序挂售不使用商品详情（图文 HTML）
         return {
           ...base,
           title: draft.titleZh.trim(),
-          description_html: draft.descriptionZh.trim() || undefined,
           image_urls: draft.listingImageUrls.length ? draft.listingImageUrls : undefined,
         }
       }),
@@ -2031,47 +2028,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                         </div>
                                       )}
                                     </div>
-                                    ) : (
-                                    <div className="space-y-1.5 sm:col-span-2">
-                                      <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <Label htmlFor={`${key}-desc-zh`}>商品详情（图文 HTML）</Label>
-                                        <div className="flex flex-wrap gap-2">
-                                          <Button
-                                            type="button"
-                                            size="sm"
-                                            variant="secondary"
-                                            disabled={templateLoadingKey === key}
-                                            onClick={() => void applyListingTemplate(product.id, accountId, "zh")}
-                                          >
-                                            {templateLoadingKey === key ? "生成中…" : "套用中文图文模版"}
-                                          </Button>
-                                          <Button
-                                            type="button"
-                                            size="sm"
-                                            variant="outline"
-                                            disabled={!draft.descriptionZh}
-                                            onClick={() => setDescriptionPreviewKey(descriptionPreviewKey === key ? null : key)}
-                                          >
-                                            {descriptionPreviewKey === key ? "收起预览" : "预览"}
-                                          </Button>
-                                        </div>
-                                      </div>
-                                      <textarea
-                                        id={`${key}-desc-zh`}
-                                        value={draft.descriptionZh}
-                                        onChange={(event) => updateDraft(product.id, accountId, { descriptionZh: event.target.value })}
-                                        rows={8}
-                                        placeholder="可套用模版，自动带上规格表与商品图…"
-                                        className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                      />
-                                      {descriptionPreviewKey === key && draft.descriptionZh ? (
-                                        <div
-                                          className="prose prose-sm max-w-none rounded-md border bg-white p-4 dark:bg-background"
-                                          dangerouslySetInnerHTML={{ __html: draft.descriptionZh }}
-                                        />
-                                      ) : null}
-                                    </div>
-                                    )}
+                                    ) : null}
                                     <div className="space-y-1.5">
                                       <div className="flex flex-wrap items-baseline justify-between gap-2">
                                         <Label htmlFor={`${key}-price-zh`}>售价 ({target.account.currency || "CNY"})</Label>
