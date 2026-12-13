@@ -244,13 +244,11 @@ function ProductPublishMenu({ productId, listings }: { productId: number; listin
     PUBLISH_PLATFORM_OPTIONS.some((platform) => platform.code === row.code),
   )
   const byCode = new Map(visibleListings?.map((row) => [row.code, row.status]) ?? [])
-  // 存在已下架的渠道时，按钮文案改为「重新挂售」
-  const hasInactive = visibleListings?.some((row) => row.status === "inactive") ?? false
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button type="button" variant="outline" size="sm" className="gap-1 pr-2" />}>
-        {hasInactive ? "重新挂售" : "挂售"}
+        挂售
         <ChevronDown className="size-3.5 opacity-60" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
@@ -295,7 +293,7 @@ function ProductChannelListings({ listings }: { listings?: ChannelListing[] }) {
       {rows.map((channel) => {
         const status = (channel.status ?? "none") as ChannelListingStatus
         const short = CHANNEL_SHORT_LABELS[channel.code] ?? channel.name
-        // 已下架的渠道无需提示待同步：重新挂售会使用最新资料
+        // 已下架的渠道无需提示待同步：再次挂售会使用最新资料
         const needsSync = Boolean(channel.needs_sync) && status !== "inactive"
         return (
           <span
