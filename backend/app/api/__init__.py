@@ -300,7 +300,7 @@ def _register_catalog(bp: Blueprint) -> None:
     from flask import current_app, request, send_file
     from pathlib import Path
     from urllib.parse import urlparse
-    from sqlalchemy import func, or_, select
+    from sqlalchemy import func, or_, select, update
 
     from app.common.auth import permission_required
     from app.extensions import db
@@ -1610,6 +1610,8 @@ def _register_catalog(bp: Blueprint) -> None:
             parent_row = db.session.get(ProductCategory, parent_id)
             if parent_row is None:
                 return fail("上级类目不存在", 42201, 422)
+            if parent_row.status != "enabled" and status == "enabled":
+                return fail("上级类目已停用，请先启用上级类目", 42201, 422)
         if db.session.scalar(select(ProductCategory).where(ProductCategory.code == code)):
             return fail("类目编码已存在", 42202, 422)
         category = ProductCategory(
@@ -1666,6 +1668,9 @@ def _register_catalog(bp: Blueprint) -> None:
         else:
             parent_id = None
 
+        if parent_row is not None and parent_row.status != "enabled" and status == "enabled":
+            return fail("上级类目已停用，请先启用上级类目", 42201, 422)
+
         if code != category.code:
             existing = db.session.scalar(
                 select(ProductCategory).where(ProductCategory.code == code, ProductCategory.id != category_id)
@@ -1678,6 +1683,14 @@ def _register_catalog(bp: Blueprint) -> None:
         category.parent_id = parent_id
         category.sort_order = sort_order
         category.status = status
+        if status == "disabled":
+            descendant_ids = _category_subtree_ids(category.id)[1:]
+            if descendant_ids:
+                db.session.execute(
+                    update(ProductCategory)
+                    .where(ProductCategory.id.in_(descendant_ids))
+                    .values(status="disabled")
+                )
         db.session.commit()
 
         parent_names = {parent_row.id: parent_row.name} if parent_row else {}
