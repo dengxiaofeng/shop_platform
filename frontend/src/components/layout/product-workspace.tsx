@@ -295,7 +295,8 @@ function ProductChannelListings({ listings }: { listings?: ChannelListing[] }) {
       {rows.map((channel) => {
         const status = (channel.status ?? "none") as ChannelListingStatus
         const short = CHANNEL_SHORT_LABELS[channel.code] ?? channel.name
-        const needsSync = Boolean(channel.needs_sync)
+        // 已下架的渠道无需提示待同步：重新挂售会使用最新资料
+        const needsSync = Boolean(channel.needs_sync) && status !== "inactive"
         return (
           <span
             key={channel.code}

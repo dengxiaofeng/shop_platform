@@ -72,3 +72,14 @@ def test_product_sync_snapshot_tracks_ebay_aspects():
     before = product_sync_snapshot(product, sku)
     product.attributes = {"ebay_publish": {"aspects": {"Brand": ["Prada"], "Style": ["Tote"]}}}
     assert product_sync_changes(before, product_sync_snapshot(product, sku)) == ["ebay_aspects"]
+
+
+def test_listing_offline_detects_unpublished_listings():
+    from app.services.publishing import listing_offline
+
+    assert listing_offline("inactive", "inactive")
+    assert listing_offline("delisted", "active")
+    assert listing_offline("active", "inactive")
+    assert not listing_offline("active", "active")
+    assert not listing_offline(None, "publishing")
+    assert not listing_offline("failed", "failed")

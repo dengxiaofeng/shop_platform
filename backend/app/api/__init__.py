@@ -445,7 +445,7 @@ def _register_catalog(bp: Blueprint) -> None:
 
     def _product_channel_listings(skus_by_product: dict[int, ProductSku]) -> tuple[dict[int, dict[str, dict]], dict[str, str]]:
         from app.models.entities import Platform, PlatformAccount, PlatformProduct
-        from app.services.publishing import sync_state_from_payload
+        from app.services.publishing import listing_offline, sync_state_from_payload
 
         product_ids = list(skus_by_product.keys())
         if not product_ids:
@@ -483,7 +483,7 @@ def _register_catalog(bp: Blueprint) -> None:
             if listing_id not in entry["listing_ids"]:
                 entry["listing_ids"].append(listing_id)
             sync_state = sync_state_from_payload(payload)
-            if sync_state is not None:
+            if sync_state is not None and not listing_offline(remote, desired):
                 entry["needs_sync"] = True
                 entry["sync_fields"] = sorted(
                     {str(field) for field in entry.get("sync_fields") or []} | set(sync_state.get("fields") or [])
@@ -2417,7 +2417,7 @@ def _register_publishing(bp: Blueprint) -> None:
 
         from app.models.entities import PlatformProductLog
         from app.services.product_media_storage import primary_images_by_product
-        from app.services.publishing import sync_state_from_payload
+        from app.services.publishing import listing_offline, sync_state_from_payload
 
         def _int_arg(name: str, default: int) -> int:
             try:
@@ -2533,7 +2533,7 @@ def _register_publishing(bp: Blueprint) -> None:
                 "published_at": published_at.isoformat() if published_at else None,
                 "delisted_at": delisted_at.isoformat() if delisted_at else None,
                 "last_error": last_errors.get(listing.id),
-                "needs_sync": sync_state is not None,
+                "needs_sync": sync_state is not None and not listing_offline(listing.remote_status, listing.desired_status),
                 "sync_fields": sync_state.get("fields") if sync_state else [],
                 "sync_marked_at": sync_state.get("marked_at") if sync_state else None,
                 "updated_at": listing.updated_at.isoformat() if listing.updated_at else None,

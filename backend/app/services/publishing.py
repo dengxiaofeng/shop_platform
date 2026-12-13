@@ -90,6 +90,12 @@ def listing_sync_state(listing: PlatformProduct) -> dict[str, Any] | None:
     return sync_state_from_payload(listing.payload)
 
 
+def listing_offline(remote_status: str | None, desired_status: str | None) -> bool:
+    """刊登已下架（或下架中）时无需提示待同步：重新挂售会使用最新商品资料。"""
+    offline = {"inactive", "delisted", "offline"}
+    return (remote_status or "").lower() in offline or (desired_status or "").lower() in offline
+
+
 def _sync_aspects_fingerprint(product: Product) -> str:
     attrs = product.attributes if isinstance(product.attributes, dict) else {}
     publish = attrs.get("ebay_publish") if isinstance(attrs.get("ebay_publish"), dict) else {}
@@ -157,6 +163,8 @@ def mark_product_listings_stale(
         if (listing.remote_status or "").lower() in _SYNC_SKIP_REMOTE:
             continue
         if (listing.desired_status or "").lower() in _SYNC_SKIP_DESIRED:
+            continue
+        if listing_offline(listing.remote_status, listing.desired_status):
             continue
         relevant = listing_sync_fields(platform_code, fields)
         if not relevant:
@@ -1085,6 +1093,10 @@ def unpublish_platform_product(listing_id: int, *, actor_id: int | None = None) 
         raise PublishingError(log.error or "下架失败")
     listing.desired_status = "inactive"
     listing.remote_status = "inactive"
+    payload_meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+    if payload_meta.pop(_SYNC_STATE_KEY, None) is not None:
+        # 已下架的刊登不再需要「待同步」标记，重新挂售会使用最新资料
+        listing.payload = payload_meta
     log.result = "succeeded"
     listing.last_synced_at = utcnow()
     _notify_listing(
