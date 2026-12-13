@@ -783,8 +783,8 @@ def register_procurement_routes(bp: Blueprint) -> None:
         if unit_cost is None:
             return fail("采购单价必须为非负数字", 42201, 422)
         currency = _valid_currency(payload.get("currency") or (sku.currency if sku is not None else None) or "CNY")
-        if currency is None:
-            return fail("币种无效", 42201, 422)
+        if currency not in {"CNY", "USD"}:
+            return fail("采购单仅支持 CNY 和 USD", 42201, 422)
         status = str(payload.get("status") or "ordered").strip()
         if status not in CREATE_STATUSES:
             return fail("采购单状态无效", 42201, 422)
@@ -1236,8 +1236,8 @@ def register_procurement_routes(bp: Blueprint) -> None:
 
         if "currency" in payload:
             currency = _valid_currency(payload.get("currency"))
-            if currency is None:
-                return fail("币种无效", 42201, 422)
+            if currency not in {"CNY", "USD"}:
+                return fail("采购单仅支持 CNY 和 USD", 42201, 422)
             if currency != order.currency:
                 changes["currency"] = currency
             order.currency = currency

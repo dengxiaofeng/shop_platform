@@ -1326,6 +1326,7 @@ export function ProcurementWorkspace() {
 
   async function openEdit(row: ProcurementRow) {
     const result = await api<ProductDetail>(`/products/${row.product_id}`)
+    const supportedCurrency = row.currency === "CNY" || row.currency === "USD"
     setEditing(row)
     setEditProductLoaded(result.code === 0 && Boolean(result.data))
     setForm({
@@ -1335,8 +1336,8 @@ export function ProcurementWorkspace() {
       supplierLabel: row.supplier_name,
       supplierContact: row.supplier_contact ?? "",
       quantity: String(row.quantity),
-      unitCost: row.unit_cost,
-      currency: row.currency,
+      unitCost: supportedCurrency ? row.unit_cost : "",
+      currency: supportedCurrency ? row.currency : "",
       expectedAt: row.expected_at?.slice(0, 10) ?? "",
       remark: row.remark ?? "",
       status: row.status === "draft" ? "draft" : "ordered",
@@ -1380,6 +1381,7 @@ export function ProcurementWorkspace() {
     setRemovedImageIds([])
     setEditExistingImageCount((product?.images?.length ?? 0) + (product?.detail_images?.length ?? 0))
     setDialogOpen(true)
+    if (!supportedCurrency) toast.info(`原币种为 ${row.currency}，请选择 CNY 或 USD 并重新填写成本价`)
   }
 
   // 切换类目时清空旧的类目属性提示与动态属性值（新类目的属性稍后由接口拉取）
@@ -1444,8 +1446,12 @@ export function ProcurementWorkspace() {
       return
     }
     const unitCost = Number(form.unitCost)
-    if (!Number.isFinite(unitCost) || unitCost < 0) {
+    if (!form.unitCost.trim() || !Number.isFinite(unitCost) || unitCost < 0) {
       toast.error("成本价必须为非负数字")
+      return
+    }
+    if (form.currency !== "CNY" && form.currency !== "USD") {
+      toast.error("请选择 CNY 或 USD 币种")
       return
     }
     if (productDraft.salePrice.trim() !== "" && (!Number.isFinite(Number(productDraft.salePrice)) || Number(productDraft.salePrice) < 0)) {
@@ -2297,7 +2303,7 @@ export function ProcurementWorkspace() {
                   highlight={false}
                   onValueChange={(value) => setForm((current) => ({ ...current, currency: value }))}
                   className="w-full"
-                  options={["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => ({ value: code, label: code }))}
+                  options={["CNY", "USD"].map((code) => ({ value: code, label: code }))}
                 />
               </div>
             </div>
