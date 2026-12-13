@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { ArrowLeft, ExternalLink, ImagePlus, Package, Pencil, X } from "lucide-react"
 import { toast } from "sonner"
 import { api, apiForm } from "@/lib/api"
+import { listingSyncFieldLabels } from "@/lib/listing-sync"
 import { readSession } from "@/lib/session"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
@@ -16,6 +17,7 @@ import { BAG_CATEGORY_ROOT_CODE } from "@/components/layout/category-search-sele
 
 type SourceImage = { url: string; label: string }
 type CatalogAttribute = { name: string; name_zh: string; local_field: string | null; local_field_label: string; values: { value: string; value_zh: string }[] }
+type ChannelListing = { code: string; name: string; status: string; needs_sync?: boolean; sync_fields?: string[] }
 const localAttributeFields = [
   { key: "series", label: "系列", productKey: "series" },
   { key: "articleNo", label: "货号", productKey: "article_no" },
@@ -38,6 +40,7 @@ type ProductDetail = {
   maintenance: unknown; inspection_details: unknown; inspected_at: string | null;
   skus: { code: string; cost_price: string; sale_price: string; currency: string }[];
   stock?: { on_hand: number; reserved: number; available: number };
+  channel_listings?: ChannelListing[];
   images: { id: number; is_primary: boolean }[]; detail_images: SourceImage[]; flaw_images: SourceImage[];
   created_at: string | null;
 }
@@ -425,6 +428,10 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
 
   const sku = product.skus[0]
   const status = product.platform_status === "unknown" ? "待确认" : product.platform_status === "offline" ? "已下架" : statusNames[product.lifecycle_status] || product.lifecycle_status
+  const syncPending = (product.channel_listings ?? []).filter((channel) => channel.needs_sync)
+  const syncFieldLabels = listingSyncFieldLabels(
+    Array.from(new Set(syncPending.flatMap((channel) => channel.sync_fields ?? []))),
+  )
   const mainPhoto = editing && primaryChoice?.kind === "new" ? primaryChoice.url : (editing && primaryChoice?.kind === "existing" ? imageUrls[primaryChoice.id] : "") || localImage
   const photo = selectedLocal || selectedRemote || mainPhoto
   const attributes = Array.isArray(product.details)
@@ -479,6 +486,10 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
       </div>
     </div>
     <div className="space-y-1"><p className="text-xs text-muted-foreground">商品库 / 商品详情</p><h1 className="text-2xl font-semibold tracking-tight">{product.title}</h1><p className="text-sm text-muted-foreground">商品编号 {product.product_no} · {sourceNames[product.origin] || product.origin}</p></div>
+    {syncPending.length > 0 && <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-100">
+      <p className="font-medium">商品资料已修改，以下渠道仍是旧资料：{syncPending.map((channel) => channel.name).join("、")}</p>
+      <p className="mt-1 text-xs">{syncFieldLabels ? `变更字段：${syncFieldLabels}。` : ""}小程序 / eBay 重新挂售即可覆盖；95分需先在挂售记录下架，再修改商品信息提交审核。</p>
+    </div>}
     <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
       <div className="space-y-5">
         <Section title="基础信息" description="商品识别与分类资料">

@@ -445,6 +445,7 @@ def _register_catalog(bp: Blueprint) -> None:
 
     def _product_channel_listings(skus_by_product: dict[int, ProductSku]) -> tuple[dict[int, dict[str, dict]], dict[str, str]]:
         from app.models.entities import Platform, PlatformAccount, PlatformProduct
+        from app.services.publishing import sync_state_from_payload
 
         product_ids = list(skus_by_product.keys())
         if not product_ids:
@@ -461,6 +462,7 @@ def _register_catalog(bp: Blueprint) -> None:
                 Platform.code,
                 PlatformProduct.remote_status,
                 PlatformProduct.desired_status,
+                PlatformProduct.payload,
             )
             .join(PlatformAccount, PlatformAccount.id == PlatformProduct.account_id)
             .join(Platform, Platform.id == PlatformAccount.platform_id)
@@ -470,7 +472,7 @@ def _register_catalog(bp: Blueprint) -> None:
             )
         ).all()
         by_product: dict[int, dict[str, dict]] = {product_id: {} for product_id in product_ids}
-        for sku_id, listing_id, code, remote, desired in listing_rows:
+        for sku_id, listing_id, code, remote, desired, payload in listing_rows:
             product_id = sku_to_product.get(sku_id)
             if product_id is None:
                 continue
@@ -480,6 +482,12 @@ def _register_catalog(bp: Blueprint) -> None:
                 entry["status"] = bucket
             if listing_id not in entry["listing_ids"]:
                 entry["listing_ids"].append(listing_id)
+            sync_state = sync_state_from_payload(payload)
+            if sync_state is not None:
+                entry["needs_sync"] = True
+                entry["sync_fields"] = sorted(
+                    {str(field) for field in entry.get("sync_fields") or []} | set(sync_state.get("fields") or [])
+                )
         return by_product, platform_names
 
     def _serialize_product_channel_listings(
@@ -500,6 +508,8 @@ def _register_catalog(bp: Blueprint) -> None:
                     "status": status,
                     "listing_ids": listing_ids,
                     "can_unpublish": status in {"active", "pending", "failed"} and bool(listing_ids),
+                    "needs_sync": bool(meta.get("needs_sync")),
+                    "sync_fields": meta.get("sync_fields") or [],
                 }
             )
         return rows
@@ -873,6 +883,11 @@ def _register_catalog(bp: Blueprint) -> None:
             read_upload_image,
             read_upload_images,
         )
+        from app.services.publishing import (
+            mark_product_listings_stale,
+            product_sync_changes,
+            product_sync_snapshot,
+        )
         from app.services.tracing import record_event
 
         product = db.session.get(Product, product_id)
@@ -880,6 +895,10 @@ def _register_catalog(bp: Blueprint) -> None:
             return fail("商品不存在", 40400, 404)
         if product.archived_at is not None or product.lifecycle_status == "archived":
             return fail("商品已归档，不能编辑", 42201, 422)
+        sku = db.session.scalar(
+            select(ProductSku).where(ProductSku.product_id == product_id).order_by(ProductSku.id).limit(1)
+        )
+        sync_before = product_sync_snapshot(product, sku)
 
         upload = None
         detail_uploads: list[Any] = []
@@ -1018,9 +1037,6 @@ def _register_catalog(bp: Blueprint) -> None:
             updated_fields.append(key)
         product.attributes = attributes
 
-        sku = db.session.scalar(
-            select(ProductSku).where(ProductSku.product_id == product_id).order_by(ProductSku.id).limit(1)
-        )
         for key, label in (("cost_price", "采购价"), ("sale_price", "售价")):
             if key not in body or body.get(key) in (None, ""):
                 continue
@@ -1057,6 +1073,19 @@ def _register_catalog(bp: Blueprint) -> None:
                 db.session.rollback()
                 return fail(str(exc), 42201, 422)
             updated_fields.append("images")
+        # 商品资料实际变化后，把已上架渠道标记为「待同步」，由人工确认后重新挂售覆盖远端
+        sync_changed = product_sync_changes(
+            sync_before,
+            product_sync_snapshot(product, sku),
+            extra={"images"} if image_changed else None,
+        )
+        if sync_changed:
+            mark_product_listings_stale(
+                product.id,
+                sync_changed,
+                actor_id=getattr(g, "current_user_id", None),
+                commit=False,
+            )
         product.updated_by = getattr(g, "current_user_id", None)
         record_event(
             "product", product.id, "product.update",
@@ -1128,6 +1157,9 @@ def _register_catalog(bp: Blueprint) -> None:
             stock["on_hand"] += row["on_hand"]
             stock["reserved"] += row["reserved"]
             stock["available"] += row["available"]
+        channel_by, channel_names = (
+            _product_channel_listings({product.id: primary_sku}) if primary_sku is not None else ({}, {})
+        )
         return ok({
             "id": product.id, "product_no": product.product_no, "title": product.title,
             "brand_id": product.brand_id, "category_id": product.category_id,
@@ -1157,6 +1189,7 @@ def _register_catalog(bp: Blueprint) -> None:
             "inspection_details": source_detail.get("inspection_details"),
             "inspected_at": source_detail.get("inspected_at"),
             "stock": stock,
+            "channel_listings": _serialize_product_channel_listings(product.id, channel_by, channel_names),
             "skus": [{"id": sku.id, "code": sku.sku_code, "cost_price": str(sku.cost_price),
                       "sale_price": str(sku.sale_price), "currency": sku.currency,
                       **sku_stock.get(sku.id, empty_stock())} for sku in skus],
@@ -2384,6 +2417,7 @@ def _register_publishing(bp: Blueprint) -> None:
 
         from app.models.entities import PlatformProductLog
         from app.services.product_media_storage import primary_images_by_product
+        from app.services.publishing import sync_state_from_payload
 
         def _int_arg(name: str, default: int) -> int:
             try:
@@ -2475,6 +2509,7 @@ def _register_publishing(bp: Blueprint) -> None:
         items = []
         for listing, product, account, platform in rows:
             payload = listing.payload if isinstance(listing.payload, dict) else {}
+            sync_state = sync_state_from_payload(payload)
             times = action_times.get(listing.id, {})
             publish_times = [ts for key in ("publish", "republish") if (ts := times.get(key))]
             published_at = max(publish_times) if publish_times else None
@@ -2498,6 +2533,9 @@ def _register_publishing(bp: Blueprint) -> None:
                 "published_at": published_at.isoformat() if published_at else None,
                 "delisted_at": delisted_at.isoformat() if delisted_at else None,
                 "last_error": last_errors.get(listing.id),
+                "needs_sync": sync_state is not None,
+                "sync_fields": sync_state.get("fields") if sync_state else [],
+                "sync_marked_at": sync_state.get("marked_at") if sync_state else None,
                 "updated_at": listing.updated_at.isoformat() if listing.updated_at else None,
             }
             if platform.code == "ebay":

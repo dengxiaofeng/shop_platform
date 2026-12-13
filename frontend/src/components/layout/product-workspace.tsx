@@ -23,6 +23,7 @@ import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { cn } from "@/lib/utils"
 import { productListPages } from "@/config/navigation"
 import { api } from "@/lib/api"
+import { listingSyncHint } from "@/lib/listing-sync"
 import { publishingBatchHref } from "@/lib/publishing-nav"
 import { readSession } from "@/lib/session"
 
@@ -34,6 +35,8 @@ type ChannelListing = {
   status: ChannelListingStatus
   listing_ids?: number[]
   can_unpublish?: boolean
+  needs_sync?: boolean
+  sync_fields?: string[]
 }
 type ProductRow = {
   id: number
@@ -284,22 +287,27 @@ function ProductChannelListings({ listings }: { listings?: ChannelListing[] }) {
         code,
         name: CHANNEL_SHORT_LABELS[code] ?? code,
         status: "none" as const,
+        needs_sync: false,
+        sync_fields: [] as string[],
       }))
   return (
     <div className="flex max-w-44 flex-wrap gap-1.5">
       {rows.map((channel) => {
         const status = (channel.status ?? "none") as ChannelListingStatus
         const short = CHANNEL_SHORT_LABELS[channel.code] ?? channel.name
+        const needsSync = Boolean(channel.needs_sync)
         return (
           <span
             key={channel.code}
-            title={`${channel.name}：${channelStatusTitle[status]}`}
+            title={`${channel.name}：${channelStatusTitle[status]}${needsSync ? `；${listingSyncHint(channel.sync_fields, channel.code)}` : ""}`}
             className={cn(
               "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] font-medium leading-none",
               channelStatusClass[status],
+              needsSync && "ring-1 ring-amber-400/70",
             )}
           >
             {short}
+            {needsSync ? <span className="ml-1 text-amber-700 dark:text-amber-300">待同步</span> : null}
           </span>
         )
       })}

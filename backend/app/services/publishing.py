@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -36,6 +37,146 @@ def _listing_sku_product(listing: PlatformProduct) -> tuple[ProductSku | None, P
     sku = db.session.get(ProductSku, listing.sku_id)
     product = db.session.get(Product, sku.product_id) if sku is not None else None
     return sku, product
+
+
+# 商品资料变更后，按平台筛出真正会影响刊登内容的字段，避免无关编辑产生「待同步」噪音。
+LISTING_SYNC_FIELDS: dict[str, frozenset[str]] = {
+    "wechat_mp": frozenset(
+        {"title", "brand_id", "category_id", "condition_grade", "material", "specification", "defects", "sale_price"}
+    ),
+    "ebay": frozenset(
+        {
+            "title",
+            "description",
+            "brand_id",
+            "category_id",
+            "condition_grade",
+            "material",
+            "specification",
+            "sale_price",
+            "images",
+            "ebay_aspects",
+        }
+    ),
+    "fen95": frozenset({"title", "brand_id", "category_id", "condition_grade", "sale_price"}),
+    "hongbulin": frozenset({"title", "sale_price"}),
+}
+_DEFAULT_LISTING_SYNC_FIELDS = frozenset({"title", "brand_id", "category_id", "condition_grade", "sale_price"})
+_SYNC_STATE_KEY = "sync_state"
+_SYNC_SKIP_REMOTE = frozenset({"failed", "sold", "draft"})
+# 排队中的发布任务会用提交时的最新商品资料生成载荷，无需提示待同步
+_SYNC_SKIP_DESIRED = frozenset({"failed", "draft", "publishing"})
+
+
+def listing_sync_fields(platform_code: str | None, changed_fields: Any) -> list[str]:
+    """按平台筛出需要同步的变更字段（未知平台用默认集合）。"""
+    relevant = LISTING_SYNC_FIELDS.get(str(platform_code or "").strip(), _DEFAULT_LISTING_SYNC_FIELDS)
+    changed = {str(field).strip() for field in changed_fields or () if str(field).strip()}
+    return sorted(changed & relevant)
+
+
+def sync_state_from_payload(payload: Any) -> dict[str, Any] | None:
+    """读取刊登 payload 中的待同步标记；没有标记或已清除时返回 None。"""
+    if not isinstance(payload, dict):
+        return None
+    state = payload.get(_SYNC_STATE_KEY)
+    if not isinstance(state, dict) or not state.get("pending"):
+        return None
+    fields = [str(field) for field in state.get("fields") or [] if str(field).strip()]
+    return {"pending": True, "fields": fields, "marked_at": state.get("marked_at")}
+
+
+def listing_sync_state(listing: PlatformProduct) -> dict[str, Any] | None:
+    return sync_state_from_payload(listing.payload)
+
+
+def _sync_aspects_fingerprint(product: Product) -> str:
+    attrs = product.attributes if isinstance(product.attributes, dict) else {}
+    publish = attrs.get("ebay_publish") if isinstance(attrs.get("ebay_publish"), dict) else {}
+    aspects = publish.get("aspects") if isinstance(publish.get("aspects"), dict) else {}
+    try:
+        return json.dumps(aspects, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(aspects)
+
+
+def product_sync_snapshot(product: Product, sku: ProductSku | None = None) -> dict[str, Any]:
+    """商品上架相关字段快照，用于编辑前后对比出真实发生变化的字段。"""
+    if sku is None:
+        sku = db.session.scalar(
+            select(ProductSku).where(ProductSku.product_id == product.id).order_by(ProductSku.id).limit(1)
+        )
+    return {
+        "title": str(product.title or "").strip(),
+        "brand_id": product.brand_id,
+        "category_id": product.category_id,
+        "condition_grade": product.condition_grade,
+        "material": product.material,
+        "specification": product.specification,
+        "defects": product.defects,
+        "description": product.description,
+        "ebay_aspects": _sync_aspects_fingerprint(product),
+        "sale_price": str(sku.sale_price) if sku is not None else None,
+    }
+
+
+def product_sync_changes(before: dict[str, Any], after: dict[str, Any], *, extra: Any = None) -> list[str]:
+    """比较编辑前后快照，返回变化字段；extra 用于图片等快照之外检测到的变更。"""
+    changed = {key for key in after if before.get(key) != after.get(key)}
+    changed |= {str(field).strip() for field in extra or () if str(field).strip()}
+    return sorted(changed)
+
+
+def mark_product_listings_stale(
+    product_id: int,
+    changed_fields: Any,
+    *,
+    actor_id: int | None = None,
+    commit: bool = True,
+) -> int:
+    """商品资料修改后，把该商品在各渠道的刊登标记为「待同步」。
+
+    只写标记、不覆盖远端；失败/已售/草稿状态的刊登跳过。标记会保留到该刊登
+    重新成功发布（重新挂售）或 95分「修改商品信息」成功后自动清除。
+    """
+    fields = {str(field).strip() for field in changed_fields or () if str(field).strip()}
+    if not fields:
+        return 0
+    sku_ids = list(db.session.scalars(select(ProductSku.id).where(ProductSku.product_id == product_id)).all())
+    if not sku_ids:
+        return 0
+    rows = db.session.execute(
+        select(PlatformProduct, Platform.code)
+        .join(PlatformAccount, PlatformAccount.id == PlatformProduct.account_id)
+        .join(Platform, Platform.id == PlatformAccount.platform_id)
+        .where(PlatformProduct.sku_id.in_(sku_ids))
+    ).all()
+    marked = 0
+    marked_at = utcnow().isoformat()
+    for listing, platform_code in rows:
+        if (listing.remote_status or "").lower() in _SYNC_SKIP_REMOTE:
+            continue
+        if (listing.desired_status or "").lower() in _SYNC_SKIP_DESIRED:
+            continue
+        relevant = listing_sync_fields(platform_code, fields)
+        if not relevant:
+            continue
+        payload = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+        previous = sync_state_from_payload(payload)
+        merged = set(relevant)
+        if previous is not None:
+            merged |= set(previous.get("fields") or [])
+        payload[_SYNC_STATE_KEY] = {
+            "pending": True,
+            "fields": sorted(merged),
+            "marked_at": marked_at,
+            "actor_id": actor_id,
+        }
+        listing.payload = payload
+        marked += 1
+    if marked and commit:
+        db.session.commit()
+    return marked
 
 
 def _notify_listing(
@@ -1065,9 +1206,10 @@ def update_platform_product_info(
         db.session.commit()
         raise PublishingError(log.error or "修改商品信息失败")
 
-    # 提交成功：刷新挂售快照，商品重新进入内审（pending → publishing）
+    # 提交成功：刷新挂售快照，商品重新进入内审（pending → publishing），并清除「待同步」标记
     meta["fen95"] = {**fen95_fields, "goods_sn": update_payload["goods_sn"], "price": update_payload.get("price")}
     meta["fen95_update_snapshot"] = update_payload
+    meta.pop(_SYNC_STATE_KEY, None)
     listing.payload = meta
     listing.title = str(update_payload.get("title") or listing.title or "")[:255]
     listing.price = Decimal(str(update_payload.get("price") or listing.price or 0))

@@ -24,6 +24,11 @@ from app.services.product_media_storage import (
     revert_stored_image,
     store_upload_image,
 )
+from app.services.publishing import (
+    mark_product_listings_stale,
+    product_sync_changes,
+    product_sync_snapshot,
+)
 
 from flask import Blueprint, g, request
 from sqlalchemy import func, or_, select
@@ -1283,6 +1288,9 @@ def register_procurement_routes(bp: Blueprint) -> None:
         order.updated_by = _actor_id()
         written_images: list[StoredProductImage] = []
         deleted_image_keys: list[str] = []
+        sync_product = db.session.get(Product, order.product_id)
+        sync_sku = db.session.get(ProductSku, order.sku_id) if order.sku_id else None
+        sync_before = product_sync_snapshot(sync_product, sync_sku) if sync_product is not None else None
         try:
             written_images, deleted_image_keys = _sync_procurement_product(
                 order,
@@ -1293,6 +1301,21 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 image_keys=image_keys,
                 remove_ids=remove_image_ids,
             )
+            if sync_before is not None and sync_product is not None:
+                images_changed = bool(image or detail_images or image_key or image_keys or remove_image_ids)
+                sync_changed = product_sync_changes(
+                    sync_before,
+                    product_sync_snapshot(sync_product, sync_sku),
+                    extra={"images"} if images_changed else None,
+                )
+                if sync_changed:
+                    # 采购单编辑也会写回商品库，同样标记已上架渠道待同步
+                    mark_product_listings_stale(
+                        sync_product.id,
+                        sync_changed,
+                        actor_id=_actor_id(),
+                        commit=False,
+                    )
             if (
                 changes
                 or payload.get("title")

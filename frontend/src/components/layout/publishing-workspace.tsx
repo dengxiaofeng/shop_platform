@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, Languages, Search, Store } from "lucide-react"
 import { toast } from "sonner"
 import { api } from "@/lib/api"
+import { listingSyncHint } from "@/lib/listing-sync"
 import { stripHtmlText, type ListingTemplatePayload } from "@/lib/listing-template"
 import { parsePublishProductIds } from "@/lib/publishing-nav"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
@@ -63,6 +64,9 @@ type Listing = {
   published_at?: string | null
   delisted_at?: string | null
   last_error?: string | null
+  needs_sync?: boolean
+  sync_fields?: string[]
+  sync_marked_at?: string | null
   updated_at: string | null
 }
 type Listings = {
@@ -1456,6 +1460,14 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                           <span className={cn((item.remote_status === "failed" || item.desired_status === "failed") && "text-destructive")}>
                             {statusLabels[item.remote_status] || item.remote_status}
                           </span>
+                          {item.needs_sync ? (
+                            <span
+                              title={listingSyncHint(item.sync_fields, item.platform_code)}
+                              className="inline-flex w-fit items-center rounded-md border border-amber-200/80 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium leading-none text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-100"
+                            >
+                              待同步
+                            </span>
+                          ) : null}
                           {(item.remote_status === "failed" || item.desired_status === "failed") && item.last_error ? (
                             <p className="max-w-[200px] truncate text-xs text-destructive" title={item.last_error}>
                               {item.last_error}
