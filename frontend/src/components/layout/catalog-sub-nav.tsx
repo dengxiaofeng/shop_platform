@@ -14,8 +14,6 @@ const linkClass = (active: boolean) =>
 
 const productListTabs: { href: string; label: string; permission?: string }[] = [
   { href: "/products", label: "全部商品" },
-  { href: "/products/selling", label: "已挂售" },
-  { href: "/products/offline", label: "已下架" },
 ]
 
 export function CatalogSubNav({ pathname }: { pathname: string }) {
