@@ -622,6 +622,7 @@ function StatusBadge({ status }: { status: ProcurementStatus }) {
 
 export function ProcurementWorkspace() {
   const procurementDialogTitleRef = useRef<HTMLHeadingElement>(null)
+  const batchDialogTitleRef = useRef<HTMLHeadingElement>(null)
   const permissions = usePermissions()
   const confirm = useConfirm()
   const canCreate = permissions.includes("procurement.create")
@@ -2347,9 +2348,9 @@ export function ProcurementWorkspace() {
       </Dialog>
 
       <Dialog open={batchOpen} onOpenChange={setBatchOpen}>
-        <DialogContent className="max-w-3xl gap-0 p-0">
+        <DialogContent className="max-w-3xl gap-0 p-0" initialFocus={batchDialogTitleRef}>
           <DialogHeader className="border-b p-5 pr-10 pb-4">
-            <DialogTitle>批量采购</DialogTitle>
+            <DialogTitle ref={batchDialogTitleRef} tabIndex={-1}>批量采购</DialogTitle>
             <DialogDescription>
               请先选择类目，再上传商品图。一张图对应一件商品；新建草稿商品将归入所选类目。
             </DialogDescription>
