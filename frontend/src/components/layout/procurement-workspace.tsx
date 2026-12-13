@@ -1224,13 +1224,16 @@ export function ProcurementWorkspace() {
 
   function handleBatchProductChange(key: string, value: string) {
     const option = productCache.current.get(value)
+    const supportedCurrency = option?.currency === "CNY" || option?.currency === "USD"
     updateBatchLine(key, {
       productId: value,
       productLabel: option?.title ?? "",
-      unitCost: option && Number(option.cost_price) > 0 ? option.cost_price : "0",
+      unitCost: option && supportedCurrency && Number(option.cost_price) > 0 ? option.cost_price : "0",
     })
-    if (option?.currency) {
+    if (supportedCurrency && option?.currency) {
       setBatchHeader((current) => ({ ...current, currency: option.currency }))
+    } else if (option?.currency) {
+      toast.info("该商品成本币种不在批量采购范围内，请填写 CNY 或 USD 单价")
     }
   }
 
@@ -2424,7 +2427,7 @@ export function ProcurementWorkspace() {
                   highlight={false}
                   onValueChange={(value) => setBatchHeader((current) => ({ ...current, currency: value }))}
                   className="w-full"
-                  options={["CNY", "HKD", "JPY", "USD", "EUR", "GBP"].map((code) => ({ value: code, label: code }))}
+                  options={["CNY", "USD"].map((code) => ({ value: code, label: code }))}
                 />
               </div>
             </div>
