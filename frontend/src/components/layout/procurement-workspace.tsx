@@ -1098,7 +1098,12 @@ export function ProcurementWorkspace() {
     const seq = ++recognitionSeq.current
     // 当前类目的动态属性（已映射本地字段的属性由基础字段覆盖，其余作为 extra_aspects 识别）
     const aspectRows = catalogAttributes.filter((row) => !row.local_field)
-    const aspectPayload = aspectRows.map((row) => ({ name: row.name, name_zh: row.name_zh }))
+    // 随请求带上 eBay 可选值，模型按枚举返回，识别结果能直接对应属性下拉选项
+    const aspectPayload = aspectRows.map((row) => ({
+      name: row.name,
+      name_zh: row.name_zh,
+      values: row.values.map((item) => ({ value: item.value, value_zh: item.value_zh })),
+    }))
     if (recognitionTimer.current) clearTimeout(recognitionTimer.current)
     setRecognizeSource(source)
     if (!keepExisting) {
@@ -2301,6 +2306,8 @@ export function ProcurementWorkspace() {
                       {catalogAttributes.map((row) => {
                         const localField = (row.local_field as LocalAspectField["field"] | null) || null
                         const rawValue = localField ? productDraft[localField] : extraAspectValues[row.name] || ""
+                        // 识别值不一定是 eBay 英文枚举（如本地字段的中文值），匹配不上时直接展示原值
+                        const matchedValue = row.values.find((item) => item.value === rawValue)
                         return (
                           <div key={row.name} className="space-y-2">
                             <Label htmlFor={`procurement-aspect-${row.name}`}>
@@ -2313,7 +2320,13 @@ export function ProcurementWorkspace() {
                             <SearchableSelect
                               id={`procurement-aspect-${row.name}`}
                               value={rawValue}
-                              selectedLabel={row.values.find((item) => item.value === rawValue)?.value_zh ? `${row.values.find((item) => item.value === rawValue)?.value_zh}（${rawValue}）` : undefined}
+                              selectedLabel={
+                                matchedValue
+                                  ? matchedValue.value_zh
+                                    ? `${matchedValue.value_zh}（${matchedValue.value}）`
+                                    : matchedValue.value
+                                  : rawValue || undefined
+                              }
                               onValueChange={(value) => {
                                 if (localField) {
                                   setProductDraft((current) => ({ ...current, [localField]: value }) as typeof current)

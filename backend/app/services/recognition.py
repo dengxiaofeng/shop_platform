@@ -524,15 +524,68 @@ def _defect_text(defects: list[dict[str, Any]]) -> str | None:
     return "；".join(observed)[:1000]
 
 
+def _normalize_aspect_meta(aspects: list[Any] | None) -> list[dict[str, Any]]:
+    """把前端传来的类目属性整理成 {name, name_zh, values} 列表。
+
+    values 支持字符串或 {value, value_zh} 两种写法（后者用于把模型输出对齐到
+eBay 属性可选值），并限制条数避免提示词过长。
+    """
+    meta: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in aspects or []:
+        if isinstance(item, str):
+            name, name_zh, raw_values = item.strip()[:64], "", []
+        elif isinstance(item, dict):
+            name = str(item.get("name") or "").strip()[:64]
+            name_zh = str(item.get("name_zh") or "").strip()[:64]
+            raw_values = item.get("values") if isinstance(item.get("values"), list) else []
+        else:
+            continue
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        values: list[dict[str, str]] = []
+        for entry in raw_values[:200]:
+            if isinstance(entry, dict):
+                value = str(entry.get("value") or "").strip()[:128]
+                value_zh = str(entry.get("value_zh") or "").strip()[:128]
+            else:
+                value, value_zh = str(entry).strip()[:128], ""
+            if value:
+                values.append({"value": value, "value_zh": value_zh})
+        meta.append({"name": name, "name_zh": name_zh, "values": values})
+    return meta
+
+
+def _snap_aspect_value(text: str, values: list[dict[str, str]]) -> str:
+    """把模型给出的自由文本对齐到 eBay 属性可选值；无法对齐时保留原文。"""
+    if not values:
+        return text
+    lowered = text.lower()
+    for entry in values:
+        if entry["value"].lower() == lowered:
+            return entry["value"]
+    for entry in values:
+        value_zh = str(entry.get("value_zh") or "")
+        if value_zh and value_zh == text:
+            return entry["value"]
+    for entry in values:
+        value = entry["value"]
+        if lowered and (lowered in value.lower() or value.lower() in lowered):
+            return value
+    return text
+
+
 def parse_recognition_payload(
     text: str,
     evidence_image_id: int | None = None,
-    aspect_names: list[str] | None = None,
+    aspects: list[Any] | None = None,
 ) -> dict[str, Any]:
     """把模型返回的 JSON 整理成可审核字段。不确定的值记为空，不补造商品信息。
 
-    aspect_names 非空时为当前类目的动态属性：只保留模型返回的对应键值，
-    UNKNOWN 或缺省不写入。
+    aspects 非空时为当前类目的动态属性（支持名称字符串或带可选值的对象）：
+    只保留模型返回的对应键值，键名大小写不敏感并兼容中文属性名，
+    有可选值时把模型输出对齐到 eBay 枚举值；UNKNOWN 或缺省不写入。
     """
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -590,11 +643,23 @@ def parse_recognition_payload(
             "evidence_image_id": evidence_image_id,
         }
     extra_raw = payload.get("extra_aspects") if isinstance(payload.get("extra_aspects"), dict) else {}
+    extra_lookup = {
+        str(key).strip().lower(): value for key, value in extra_raw.items() if str(key).strip()
+    }
     extra_aspects: dict[str, str] = {}
-    for name in aspect_names or []:
-        text_value = _clip_text(extra_raw.get(name), 128)
-        if text_value and text_value.upper() != "UNKNOWN":
-            extra_aspects[name] = text_value
+    for aspect in _normalize_aspect_meta(aspects):
+        name = aspect["name"]
+        candidates = [extra_raw.get(name), extra_lookup.get(name.lower())]
+        if aspect["name_zh"]:
+            candidates.append(extra_lookup.get(aspect["name_zh"].lower()))
+        text_value = None
+        for candidate in candidates:
+            text_value = _clip_text(candidate, 128)
+            if text_value:
+                break
+        if not text_value or text_value.upper() == "UNKNOWN":
+            continue
+        extra_aspects[name] = _snap_aspect_value(text_value, aspect["values"])
     return {
         "fields": fields,
         "extra_aspects": extra_aspects,
@@ -720,24 +785,24 @@ def recognize_with_model(
         "只要图片证据足以支持某一品牌，就必须给出品牌名，不要因过度谨慎而一律返回 UNKNOWN；"
         "仅当完全无品牌线索时才返回 UNKNOWN。"
     )
-    aspect_names: list[str] = []
-    for item in aspects or []:
-        name = str(item.get("name") or "").strip()[:64]
-        if not name or name in aspect_names:
-            continue
-        aspect_names.append(name)
-    if aspect_names:
+    aspect_meta = _normalize_aspect_meta(aspects)
+    if aspect_meta:
         labels = []
-        for item in aspects or []:
-            name = str(item.get("name") or "").strip()[:64]
-            if name in aspect_names:
-                label = str(item.get("name_zh") or "").strip()[:64]
-                labels.append(f"{name}（{label}）" if label else name)
+        for item in aspect_meta:
+            label = f"{item['name']}（{item['name_zh']}）" if item["name_zh"] else item["name"]
+            if item["values"]:
+                allowed = "、".join(
+                    entry["value"] + (f"（{entry['value_zh']}）" if entry.get("value_zh") else "")
+                    for entry in item["values"]
+                )
+                label += f"，可选值：{allowed}"
+            labels.append(label)
         instruction += (
-            " 当前平台类目还要求以下属性，请同时从图片中提取："
-            + "、".join(labels)
-            + "。在返回 JSON 中增加 extra_aspects 对象，键必须使用给出的英文属性名原样，"
-            "值为提取到的简短英文或数字，无法确定时为 UNKNOWN。"
+            " 当前平台类目还要求以下属性，请逐项从图片中提取："
+            + "；".join(labels)
+            + "。在返回 JSON 中增加 extra_aspects 对象，键必须使用给出的英文属性名原样；"
+            "有可选值的属性，值必须优先从给出的可选值中选择（用英文原值）；"
+            "确实无法从图片判断时才返回 UNKNOWN，不要无故留空。"
         )
     content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
     for image in images[:8]:
@@ -771,7 +836,7 @@ def recognize_with_model(
         raise ValueError("模型没有返回识别内容") from exc
     if isinstance(message, list):
         message = "".join(str(part.get("text") or "") for part in message if isinstance(part, dict))
-    normalized = parse_recognition_payload(str(message), images[0].id if images else None, aspect_names)
+    normalized = parse_recognition_payload(str(message), images[0].id if images else None, aspect_meta)
     usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
     raw = {
         "mode": "model",

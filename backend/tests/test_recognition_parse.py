@@ -101,7 +101,7 @@ def test_parse_recognition_payload_keeps_only_requested_extra_aspects():
     }"""
     parsed = parse_recognition_payload(
         text,
-        aspect_names=["Bag Width", "Handle Style", "Outer Material", "Made In"],
+        aspects=["Bag Width", "Handle Style", "Outer Material", "Made In"],
     )
     # 只保留当前类目存在的属性，UNKNOWN 与空值不写入
     assert parsed["extra_aspects"] == {"Bag Width": "25 cm", "Handle Style": "Top Handle"}
@@ -110,3 +110,45 @@ def test_parse_recognition_payload_keeps_only_requested_extra_aspects():
 def test_parse_recognition_payload_drops_aspects_when_category_missing():
     parsed = parse_recognition_payload('{"title":"香奈儿","extra_aspects":{"Bag Width":"25 cm"}}')
     assert parsed["extra_aspects"] == {}
+
+
+def test_parse_recognition_payload_snaps_values_to_ebay_options():
+    text = """{
+      "extra_aspects": {
+        "Closure": "抽绳",
+        "Pattern": "绗缝",
+        "Department": "women",
+        "Bag Width": "约 30 厘米"
+      }
+    }"""
+    aspects = [
+        {"name": "Closure", "name_zh": "闭合方式", "values": [
+            {"value": "Drawstring", "value_zh": "抽绳"},
+            {"value": "Zipper", "value_zh": "拉链"},
+        ]},
+        {"name": "Pattern", "name_zh": "图案", "values": [
+            {"value": "Quilted", "value_zh": "绗缝"},
+            {"value": "Solid", "value_zh": "纯色"},
+        ]},
+        {"name": "Department", "name_zh": "适用人群", "values": [
+            {"value": "Women", "value_zh": "女士"},
+            {"value": "Men", "value_zh": "男士"},
+        ]},
+        {"name": "Bag Width", "name_zh": "包宽度", "values": []},
+    ]
+    parsed = parse_recognition_payload(text, aspects=aspects)
+    # 中文/大小写/自由文本都对齐到 eBay 枚举值，无可选值时保留原文
+    assert parsed["extra_aspects"] == {
+        "Closure": "Drawstring",
+        "Pattern": "Quilted",
+        "Department": "Women",
+        "Bag Width": "约 30 厘米",
+    }
+
+
+def test_parse_recognition_payload_accepts_chinese_aspect_keys():
+    parsed = parse_recognition_payload(
+        '{"extra_aspects":{"闭合方式":"Drawstring"}}',
+        aspects=[{"name": "Closure", "name_zh": "闭合方式", "values": []}],
+    )
+    assert parsed["extra_aspects"] == {"Closure": "Drawstring"}
