@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+
 from app.celery_app import celery
 from app.tasks.context import push_app_context
+
+logger = logging.getLogger(__name__)
 
 
 @celery.task(name="app.tasks.publish_listings", bind=True)
@@ -37,6 +41,10 @@ def _publish_listings(items, actor_id=None) -> dict:
             _mark_listing_failed(item, str(exc))
             results.append({"index": index, "ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001 - 单条失败不影响整批
+            # 记录完整堆栈到 worker 日志，便于定位底层异常（数据库里只保留摘要）
+            logger.exception(
+                "挂售任务单条失败 account=%s sku=%s", item.get("account_id"), item.get("sku_id")
+            )
             db.session.rollback()
             _mark_listing_failed(item, f"挂售异常：{str(exc)[:300]}")
             results.append({"index": index, "ok": False, "error": f"挂售异常：{str(exc)[:300]}"})

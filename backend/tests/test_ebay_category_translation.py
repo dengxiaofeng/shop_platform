@@ -53,7 +53,7 @@ def test_translate_paths_dedupes_and_retries_without_response_format():
     payload = {"choices": [{"message": {"content": '{"translations": ["古董 > 五金 > 铰链"]}'}}]}
     calls: list[dict] = []
 
-    def fake_post(_settings, body):
+    def fake_post(_settings, body, **_kwargs):
         calls.append(dict(body))
         if "response_format" in body:
             raise ValueError("模型接口返回 400：response_format 不支持")

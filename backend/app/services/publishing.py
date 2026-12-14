@@ -1003,6 +1003,8 @@ def publish_platform_product(
         listing.remote_status = "failed"
         log.result = "failed"
         log.error = str(result.get("message") or "发布失败")[:1000]
+        # 先提交失败结果再发通知：通知写入异常不能把已记录的失败状态一起回滚
+        db.session.commit()
         _notify_listing(
             "listing.publish_failed",
             f"{platform.name}上架失败：{product.title}",
@@ -1012,7 +1014,6 @@ def publish_platform_product(
             product=product,
             extra={"reason": log.error},
         )
-        db.session.commit()
         raise PublishingError(log.error or "发布失败")
 
     external_id = str(result.get("external_id") or "").strip() or None
@@ -1031,6 +1032,9 @@ def publish_platform_product(
     listing.last_synced_at = utcnow()
     log.result = "succeeded"
     listing.remote_stock = available
+    # 先提交刊登结果再发通知：通知写入异常不能把已成功的刊登一起回滚（曾导致
+    # eBay 已发布但本地记录停在 failed、丢失刊登 ID）
+    db.session.commit()
     _notify_listing(
         "listing.published",
         f"{platform.name}上架成功：{product.title}",
@@ -1040,7 +1044,6 @@ def publish_platform_product(
         product=product,
         extra={"external_listing_id": external_id},
     )
-    db.session.commit()
     try:
         from app.services.inventory import push_sku_stock
 

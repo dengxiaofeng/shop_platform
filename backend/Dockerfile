@@ -13,4 +13,5 @@ RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} ${PIP_TRUSTED_HOST:+--trusted
 COPY . .
 
 EXPOSE 5000
-CMD ["gunicorn", "-b", "0.0.0.0:5000", "--workers", "2", "wsgi:app"]
+# timeout 120s：AI 模型（翻译/识别）单次调用可超过默认 30s，避免 worker 被误杀
+CMD ["gunicorn", "-b", "0.0.0.0:5000", "--workers", "2", "--timeout", "120", "--graceful-timeout", "30", "wsgi:app"]

@@ -156,6 +156,8 @@ def _request_ebay_matches(chain_names: list[str], marketplace_id: str) -> list[d
         "model": settings["name"],
         "temperature": 0.1,
         "max_tokens": settings["max_tokens"],
+        # 推理型模型（如 qwen3.x）默认输出思考过程，匹配场景关闭以控制耗时
+        "enable_thinking": False,
         "messages": [
             {"role": "system", "content": _MAPPING_PROMPT},
             {
@@ -167,13 +169,20 @@ def _request_ebay_matches(chain_names: list[str], marketplace_id: str) -> list[d
         ],
         "response_format": {"type": "json_object"},
     }
+    # AI 类目匹配是增强步骤：限定 45s 内完成或失败（调用方降级为提示），避免拖死 gunicorn worker
     try:
-        response = _post_chat(settings, body)
+        response = _post_chat(settings, body, timeout=45, max_attempts=1)
     except ValueError as exc:
         if "400" not in str(exc):
             raise
         body.pop("response_format", None)
-        response = _post_chat(settings, body)
+        try:
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
+        except ValueError as retry_exc:
+            if "400" not in str(retry_exc) or "enable_thinking" not in body:
+                raise
+            body.pop("enable_thinking", None)
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
     try:
         message = response["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:

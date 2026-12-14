@@ -133,21 +133,33 @@ def _balance_divs(html_doc: str) -> str:
 def compact_ebay_description(html_doc: str, limit: int = EBAY_DESCRIPTION_HTML_LIMIT) -> str:
     """把描述 HTML 压缩到 eBay Inventory API 上限（4000 字符）。
 
-    裁剪优先级：条款区 → 成色等级图例 → 逐张移除图片（从尾部）→ 品牌横幅 → 硬截断。
-    图片尽量保留（买家在描述区能看到商品图墙）。
+    裁剪优先级：条款区 → 成色等级图例 → 成色状态小表 → 品牌横幅 → 最后逐张移除图片（从尾部）→ 硬截断。
+    图片墙是买家查看细节的主要入口，尽量完整保留（此前从尾部删图导致只显示 3 张）。
     """
     doc = str(html_doc or "").strip()
     if len(doc) <= limit:
         return doc
     # 1) 移除条款区（eBay listing 本身展示物流/支付政策，冗余度最高）
-    doc = _drop_h2_blocks(doc, ("Read Before Order", "Payment & Shipping", "下单须知", "支付与物流"))
+    # 标题在 HTML 中经过实体转义（Payment &amp; Shipping），两种写法都要匹配
+    doc = _drop_h2_blocks(
+        doc,
+        ("Read Before Order", "Payment &amp; Shipping", "Payment & Shipping", "下单须知", "支付与物流"),
+    )
     if len(doc) <= limit:
         return _balance_divs(doc)
     # 2) 移除成色等级图例（买家只需看当前等级）
     doc = _drop_h2_blocks(doc, ("Condition Rank", "成色等级说明"))
     if len(doc) <= limit:
         return _balance_divs(doc)
-    # 3) 按预算逐张移除图片（从最后一张开始）
+    # 3) 移除成色状态小表（规格表已有 Condition 行）
+    doc = _drop_h2_blocks(doc, ("Condition Status", "成色状态"))
+    if len(doc) <= limit:
+        return _balance_divs(doc)
+    # 4) 移除品牌横幅（其中主图与图片墙首图重复）
+    doc = re.sub(r"<header\b.*?</header>", "", doc, flags=re.DOTALL | re.IGNORECASE)
+    if len(doc) <= limit:
+        return _balance_divs(doc)
+    # 5) 兜底：逐张移除图片（从最后一张开始），保证不超过上限
     while len(doc) > limit:
         imgs = list(_IMG_TAG_RE.finditer(doc))
         if not imgs:
@@ -156,11 +168,7 @@ def compact_ebay_description(html_doc: str, limit: int = EBAY_DESCRIPTION_HTML_L
         doc = doc[: last.start()] + doc[last.end():]
     if len(doc) <= limit:
         return _balance_divs(doc)
-    # 4) 移除品牌横幅
-    doc = re.sub(r"<header\b.*?</header>", "", doc, flags=re.DOTALL | re.IGNORECASE)
-    if len(doc) <= limit:
-        return _balance_divs(doc)
-    # 5) 兜底：硬截断，避免切断标签
+    # 6) 兜底：硬截断，避免切断标签
     cut = doc[: limit - 8]
     last_lt = cut.rfind("<")
     if last_lt > cut.rfind(">"):
@@ -177,6 +185,11 @@ def _ascii_listing_text(*candidates: Any) -> str:
     return ""
 
 
+def _translated_en(text: str, translations: dict[str, str] | None) -> str:
+    translated = str((translations or {}).get(text) or "").strip()
+    return translated if translated and not contains_cjk(translated) else ""
+
+
 def _resolve_en_text(candidates: tuple[Any, ...], translations: dict[str, str] | None) -> str:
     """英文取值：优先非中文候选（原逻辑），全部为中文时使用 AI 译文。"""
     plain = _ascii_listing_text(*candidates)
@@ -186,7 +199,7 @@ def _resolve_en_text(candidates: tuple[Any, ...], translations: dict[str, str] |
         for item in candidates:
             text = str(item or "").strip()
             if text and contains_cjk(text):
-                translated = translations.get(text)
+                translated = _translated_en(text, translations)
                 if translated:
                     return translated
                 return ""
@@ -220,7 +233,7 @@ def _english_listing_heading(
             return ""
         if not contains_cjk(text):
             return text
-        return (translations or {}).get(text, "")
+        return _translated_en(text, translations)
 
     # 优先使用商品名称（含中文时用 AI 译文），避免出现品牌+编号样式
     title_en = tr(product.title)
@@ -295,7 +308,7 @@ def _paragraphs(
                 return ""
             if not contains_cjk(text):
                 return text
-            return (translations or {}).get(text, "")
+            return _translated_en(text, translations)
 
         description_en = tr(product.description)
         condition_en = ""
@@ -421,7 +434,7 @@ def build_listing_description_template(
         if sources:
             try:
                 translations = translate_texts(sources)
-            except (ValueError, OSError) as exc:
+            except Exception as exc:  # noqa: BLE001 - AI 翻译失败时回退为省略中文，HTML 仍需返回
                 translation_error = " ".join(str(exc).split())[:180]
     specs = _spec_rows(product, lang=lang_key, translations=translations)
     en = lang_key == "en"
@@ -432,7 +445,7 @@ def build_listing_description_template(
             return ""
         if not contains_cjk(text):
             return text
-        return (translations or {}).get(text, "")
+        return _translated_en(text, translations)
 
     attrs = product.attributes if isinstance(product.attributes, dict) else {}
     listing_en_attrs = attrs.get("listing_en") if isinstance(attrs.get("listing_en"), dict) else {}
@@ -446,7 +459,7 @@ def build_listing_description_template(
 
     # 规格表：编号 + 现有规格 + 配件 + 商品描述（参照目标页的规格明细表）
     table_rows: list[tuple[str, str]] = []
-    item_no = val(product.product_no, product.article_no)
+    item_no = _resolve_en_text((product.product_no, product.article_no), translations) if en else val(product.product_no, product.article_no)
     if item_no:
         table_rows.append(("Item No" if en else "编号", item_no))
     table_rows.extend(specs)
@@ -509,8 +522,9 @@ def build_listing_description_template(
         f"<tr><th>{code}</th><td>{rank_cell(en_desc if en else zh_desc)}</td></tr>"
         for code, _css, zh_desc, en_desc in _CONDITION_RANKS
     )
+    # 图片墙不带 alt：标题会重复 N 次挤占 4000 字符预算，导致细节图被裁掉
     gallery_html = "".join(
-        f"<img src='{html.escape(url)}' alt='{heading}' "
+        f"<img src='{html.escape(url)}' "
         f"style='max-width:100%;height:auto;display:block;margin:0 0 10px'/>"
         for url in urls
     )
@@ -519,12 +533,34 @@ def build_listing_description_template(
     notice_html = "".join(f"<li>{html.escape(item)}</li>" for item in notice_items)
     title_style = "font-size:22px;margin:20px 0"
     section_style = "font-size:18px;margin:28px 0 12px"
+    if en:
+        hero_image = (
+            f"<td width='42%' style='padding:14px 14px 14px 0;vertical-align:middle'>"
+            f"<img src='{html.escape(urls[0], quote=True)}' alt='Curated luxury bag' "
+            f"style='display:block;width:100%;height:auto;border:0'/></td>"
+            if urls else ""
+        )
+        header_html = (
+            "<header style='background:#35170f;color:#f8e6c7;margin-bottom:8px'>"
+            "<table role='presentation' style='width:100%;border-collapse:collapse'><tbody><tr>"
+            "<td style='padding:30px 24px;vertical-align:middle'>"
+            "<div style='font-family:Georgia,serif;font-size:18px;letter-spacing:2px'>THE THREE</div>"
+            "<div style='font-family:Georgia,serif;font-size:36px;line-height:1.12;"
+            "font-weight:bold;margin:18px 0 12px'>Curated Luxury Bags</div>"
+            "<div style='font-family:Georgia,serif;font-size:18px;line-height:1.35'>"
+            "Find the one made for you</div>"
+            "</td>" + hero_image + "</tr></tbody></table></header>"
+        )
+    else:
+        header_html = (
+            "<header style='text-align:center;padding:24px 10px;background:#f7f5f4;margin-bottom:8px'>"
+            "<span style='font-size:26px;letter-spacing:3px;font-weight:bold;color:#333;text-transform:uppercase'>"
+            f"{html.escape(brand_label)}</span></header>"
+        )
     document = (
         f"<div id='wrapper' style='font-family:Arial,Helvetica,sans-serif;font-size:14px;"
         f"line-height:1.7;color:#222'>"
-        f"<header style='text-align:center;padding:24px 10px;background:#f7f5f4;margin-bottom:8px'>"
-        f"<span style='font-size:26px;letter-spacing:3px;font-weight:bold;color:#333;text-transform:uppercase'>"
-        f"{html.escape(brand_label)}</span></header>"
+        f"{header_html}"
         f"<h2 id='watch_name' style='{title_style}'>{heading}</h2>"
         f"<table class='detail' style='border-collapse:collapse'><tbody>{table_html}</tbody></table>"
         f"<h2 style='{section_style}'>{'Condition Status' if en else '成色状态'}</h2>"

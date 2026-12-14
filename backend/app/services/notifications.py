@@ -126,6 +126,8 @@ def notify(
             )
         return len(recipients)
     except Exception:  # noqa: BLE001 - 通知失败不能阻断业务事务
+        # 通知写入失败时回滚，避免脏 session 污染调用方的事务（曾导致挂售成功后整单被判失败）
+        db.session.rollback()
         current_app.logger.warning("站内通知写入失败：%s", notice_type, exc_info=True)
         return 0
 

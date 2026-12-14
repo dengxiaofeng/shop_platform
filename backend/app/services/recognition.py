@@ -760,7 +760,13 @@ def model_runtime() -> tuple[str, str]:
     return "mock", "recognition-v0"
 
 
-def _post_chat(settings: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+def _post_chat(
+    settings: dict[str, Any],
+    body: dict[str, Any],
+    *,
+    timeout: float = 90,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
     url = f"{settings['base_url']}/chat/completions"
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     headers = {
@@ -768,12 +774,12 @@ def _post_chat(settings: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]
         "Content-Type": "application/json",
     }
     # 视觉识别请求耗时长，网络层偶发 TLS 断连（如 SSL EOF）或网关 5xx，自动退避重试
-    attempts = 3
+    attempts = max(1, max_attempts)
     raw: bytes | None = None
     for attempt in range(attempts):
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=90) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read(2_000_000)
             break
         except urllib.error.HTTPError as exc:

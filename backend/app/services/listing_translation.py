@@ -49,19 +49,29 @@ def translate_texts(texts: list[str]) -> dict[str, str]:
         "model": settings["name"],
         "temperature": 0.1,
         "max_tokens": settings["max_tokens"],
+        # 推理型模型（如 qwen3.x）默认输出思考过程，翻译场景关闭以控制耗时
+        "enable_thinking": False,
         "messages": [
             {"role": "system", "content": TRANSLATION_SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps({"texts": unique}, ensure_ascii=False)},
         ],
         "response_format": {"type": "json_object"},
     }
+    # 翻译是挂售模版的增强步骤：限定 45s 内完成或失败，由调用方回退为不含翻译的 HTML，
+    # 避免拖死 gunicorn worker（默认 30s）导致整个接口 500
     try:
-        response = _post_chat(settings, body)
+        response = _post_chat(settings, body, timeout=45, max_attempts=1)
     except ValueError as exc:
         if "400" not in str(exc):
             raise
         body.pop("response_format", None)
-        response = _post_chat(settings, body)
+        try:
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
+        except ValueError as retry_exc:
+            if "400" not in str(retry_exc) or "enable_thinking" not in body:
+                raise
+            body.pop("enable_thinking", None)
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
     translations = _extract_translations(response, len(unique))
     return {
         source: target

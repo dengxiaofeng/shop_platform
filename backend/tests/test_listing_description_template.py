@@ -51,9 +51,10 @@ def test_compact_ebay_description_keeps_images_when_budget_allows():
 
     compacted = compact_ebay_description(html_doc)
     assert len(compacted) <= EBAY_DESCRIPTION_HTML_LIMIT
-    # 条款优先被裁，图片墙完整保留
+    # 条款优先被裁（含 &amp; 转义标题），图片墙完整保留
     assert compacted.count("<img") == 12
     assert "Read Before Order" not in compacted
+    assert "Payment &amp; Shipping" not in compacted
     assert "Picture" in compacted
     assert compacted.count("<div") == compacted.count("</div>")
 
@@ -124,6 +125,11 @@ def test_build_template_includes_specs_and_images():
 
     assert "<img" in data["html"]
     assert "https://cdn.example.com/a.jpg" in data["html"]
+    assert "THE THREE" in data["html"]
+    assert "Curated Luxury Bags" in data["html"]
+    assert "alt='Curated luxury bag'" in data["html"]
+    # 头部主图不得裁剪（object-fit:cover 会把图截断）
+    assert "object-fit:cover" not in data["html"]
     assert "Brand" in data["html"] or "Condition" in data["html"]
     assert len(data["plain_text"]) >= 20
 
@@ -235,3 +241,22 @@ def test_build_template_en_translation_failure_falls_back():
     assert "Color" in data["en_fields_omitted"]
     assert data["ai_translated"] == []
     assert data["translation_error"] != ""
+
+
+def test_build_template_en_rejects_chinese_translation_and_item_number():
+    product = _cjk_product()
+    product.product_no = "中文编号"
+    with patch(
+        "app.services.listing_description_template.collect_listing_image_urls",
+        return_value=["https://cdn.example.com/a.jpg"],
+    ), patch(
+        "app.services.listing_description_template._brand_name",
+        return_value="CHANEL",
+    ), patch(
+        "app.services.listing_translation.translate_texts",
+        return_value={"米色": "米色 Beige", "中文编号": "Item 123"},
+    ):
+        data = build_listing_description_template(product, lang="en", translate=True)
+
+    assert not re.search(r"[\u4e00-\u9fff]", data["html"])
+    assert "Item 123" in data["html"]

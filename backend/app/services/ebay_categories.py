@@ -285,19 +285,28 @@ def _translate_paths_to_zh(paths: list[str]) -> dict[str, str]:
         "model": settings["name"],
         "temperature": 0.1,
         "max_tokens": settings["max_tokens"],
+        # 推理型模型（如 qwen3.x）默认输出思考过程，翻译场景关闭以控制耗时
+        "enable_thinking": False,
         "messages": [
             {"role": "system", "content": _TRANSLATION_SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps({"paths": unique}, ensure_ascii=False)},
         ],
         "response_format": {"type": "json_object"},
     }
+    # 类目路径翻译是增强步骤：限定 45s 内完成或失败（调用方降级），避免拖死 gunicorn worker
     try:
-        response = _post_chat(settings, body)
+        response = _post_chat(settings, body, timeout=45, max_attempts=1)
     except ValueError as exc:
         if "400" not in str(exc):
             raise
         body.pop("response_format", None)
-        response = _post_chat(settings, body)
+        try:
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
+        except ValueError as retry_exc:
+            if "400" not in str(retry_exc) or "enable_thinking" not in body:
+                raise
+            body.pop("enable_thinking", None)
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
     translations = _extract_translations(response, len(unique))
     return {source: target for source, target in zip(unique, translations) if target}
 
@@ -558,6 +567,8 @@ def _translate_aspects_to_zh(names: list[str], values: list[str]) -> tuple[dict[
         "model": settings["name"],
         "temperature": 0.1,
         "max_tokens": settings["max_tokens"],
+        # 推理型模型（如 qwen3.x）默认输出思考过程，翻译场景关闭以控制耗时
+        "enable_thinking": False,
         "messages": [
             {"role": "system", "content": _ASPECT_TRANSLATION_PROMPT},
             {
@@ -567,13 +578,21 @@ def _translate_aspects_to_zh(names: list[str], values: list[str]) -> tuple[dict[
         ],
         "response_format": {"type": "json_object"},
     }
+    # 补译是类目表单的增强步骤：限定 45s 内完成或失败（调用方降级为仅英文），
+    # 避免拖死 gunicorn worker（默认 30s）导致整个接口 500
     try:
-        response = _post_chat(settings, body)
+        response = _post_chat(settings, body, timeout=45, max_attempts=1)
     except ValueError as exc:
         if "400" not in str(exc):
             raise
         body.pop("response_format", None)
-        response = _post_chat(settings, body)
+        try:
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
+        except ValueError as retry_exc:
+            if "400" not in str(retry_exc) or "enable_thinking" not in body:
+                raise
+            body.pop("enable_thinking", None)
+            response = _post_chat(settings, body, timeout=45, max_attempts=1)
     name_rows, value_rows = _extract_aspect_translations(response, len(unique_names), len(unique_values))
     return (
         {source: target for source, target in zip(unique_names, name_rows) if target},
