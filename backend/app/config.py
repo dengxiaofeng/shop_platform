@@ -44,7 +44,7 @@ class Config:
         _PRODUCT_MEDIA.get("local_root") or _APP.get("product_media_root") or BACKEND_ROOT / "media" / "product-images"
     )
     _pm_driver = str(_PRODUCT_MEDIA.get("driver") or "local").strip().lower()
-    PRODUCT_MEDIA_DRIVER = _pm_driver if _pm_driver in {"local", "cos", "both"} else "local"
+    PRODUCT_MEDIA_DRIVER = _pm_driver if _pm_driver in {"local", "cos", "minio", "both"} else "local"
     PRODUCT_MEDIA = _PRODUCT_MEDIA
     COS_SECRET_ID = str(_COS_MEDIA.get("secret_id", "")).strip()
     COS_SECRET_KEY = str(_COS_MEDIA.get("secret_key", "")).strip()

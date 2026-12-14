@@ -19,6 +19,7 @@ from app.services.product_image_update import (
 )
 from app.services.product_media_storage import (
     StoredProductImage,
+    local_public_image_url,
     parse_upload_object_key,
     public_image_url,
     revert_stored_image,
@@ -669,7 +670,8 @@ def register_procurement_routes(bp: Blueprint) -> None:
         return ok(
             {
                 "key": stored.object_key,
-                "url": public_image_url(stored.object_key),
+                # 草稿图给绝对直链（MinIO 公开地址 / 站点直链）；未配置时退回同源相对路径
+                "url": public_image_url(stored.object_key) or local_public_image_url(stored.object_key, absolute=False),
                 "mime": mime,
                 "size": len(data),
             }

@@ -14,6 +14,7 @@ from app.services.product_media_storage import (
     StoredProductImage,
     default_storage_driver,
     is_cos_object_key,
+    is_minio_object_key,
     local_file_path,
     parse_upload_object_key,
     revert_stored_image,
@@ -95,9 +96,13 @@ def store_primary_image(
     suffix: str,
 ) -> StoredProductImage:
     stored = store_product_image(product.id, payload, mime, suffix)
-    if default_storage_driver() == "cos" and not is_cos_object_key(stored.object_key):
+    driver = default_storage_driver()
+    if driver == "cos" and not is_cos_object_key(stored.object_key):
         revert_stored_image(stored)
         raise ValueError("图片未上传到 COS，请重启后端并确认 config.yml 中 COS 桶配置正确")
+    if driver == "minio" and not is_minio_object_key(stored.object_key):
+        revert_stored_image(stored)
+        raise ValueError("图片未上传到 MinIO，请重启后端并确认 config.yml 中 MinIO 配置正确")
     existing_primary = db.session.scalar(
         select(ProductImage.id).where(
             ProductImage.product_id == product.id, ProductImage.is_primary.is_(True)
