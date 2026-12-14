@@ -165,6 +165,13 @@ function productHasUnpublishOptions(item: ProductRow) {
   )
 }
 
+/** 仍挂在渠道上（在售/挂售中）的平台名：删除前必须先下架 */
+function productListedChannels(item: ProductRow) {
+  return (item.channel_listings ?? [])
+    .filter((row) => row.status === "active" || row.status === "pending")
+    .map((row) => row.name || CHANNEL_SHORT_LABELS[row.code] || row.code)
+}
+
 function ProductUnpublishMenu({
   item,
   acting,
@@ -542,6 +549,12 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
   }
 
   async function handleArchiveProduct(item: ProductRow) {
+    // 已上架（在售/挂售中）的商品不能直接删除，需先下架
+    const listedChannels = productListedChannels(item)
+    if (listedChannels.length) {
+      toast.error(`商品已在 ${listedChannels.join("、")} 上架，请先下架后再删除`)
+      return
+    }
     const confirmed = await confirm({
       title: "删除商品",
       description: `确定删除商品「${item.title}」？删除后商品进入已归档；若来自采购管理，关联采购单会保留。`,
@@ -688,13 +701,18 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
                           />
                         ) : null}
                         {canEdit ? <Button size="sm" variant="ghost" render={<Link href={`/products/${item.id}`} />}>编辑</Button> : null}
-                        {canArchive && item.platform_status === "offline" ? (
+                        {canArchive && item.lifecycle_status !== "sold" && item.lifecycle_status !== "archived" ? (
                           <Button
                             type="button"
                             size="sm"
                             variant="ghost"
                             className="text-destructive hover:text-destructive"
                             disabled={actingProductId === item.id}
+                            title={
+                              productListedChannels(item).length
+                                ? `已在 ${productListedChannels(item).join("、")} 上架，请先下架后再删除`
+                                : "删除商品"
+                            }
                             onClick={() => void handleArchiveProduct(item)}
                           >
                             删除

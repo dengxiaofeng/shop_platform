@@ -817,21 +817,48 @@ def _register_catalog(bp: Blueprint) -> None:
     @bp.delete("/products/<int:product_id>")
     @permission_required("product.archive")
     def archive_product(product_id: int):
-        """删除商品（归档）：仅限已下架商品；采购单等关联记录保留。"""
+        """删除商品（归档）：已上架（在售/挂售中）的商品需先下架；采购单等关联记录保留。"""
+        from sqlalchemy import and_, or_
+
         from app.common.time import utcnow
-        from app.models.entities import ProcurementOrder
+        from app.models.entities import Platform, PlatformAccount, PlatformProduct, ProcurementOrder, ProductSku
         from app.services.tracing import record_event
 
         product = db.session.get(Product, product_id)
         if product is None:
             return fail("商品不存在", 40400, 404)
+        if product.archived_at is not None:
+            return ok({"id": product.id, "archived": True}, message="商品已删除")
         if product.lifecycle_status == "sold":
             return fail("已售商品不能删除", 42201, 422)
         attributes = dict(product.attributes or {})
         if attributes.get("platform_status") == "selling":
             return fail("商品仍在售，请先下架再删除", 42201, 422)
-        if product.archived_at is not None:
-            return ok({"id": product.id, "archived": True}, message="商品已删除")
+        # 挂售记录在售/挂售中也视为已上架：与挂售记录删除的拦截口径保持一致
+        sku_ids = db.session.scalars(select(ProductSku.id).where(ProductSku.product_id == product_id)).all()
+        if sku_ids:
+            listed_platforms = db.session.execute(
+                select(Platform.name)
+                .join(PlatformAccount, PlatformAccount.platform_id == Platform.id)
+                .join(PlatformProduct, PlatformProduct.account_id == PlatformAccount.id)
+                .where(
+                    PlatformProduct.sku_id.in_(sku_ids),
+                    or_(
+                        PlatformProduct.desired_status == "publishing",
+                        and_(
+                            func.lower(func.coalesce(PlatformProduct.desired_status, "")) != "inactive",
+                            func.lower(func.coalesce(PlatformProduct.remote_status, "")).in_(("active", "pending", "listed")),
+                        ),
+                    ),
+                )
+                .distinct()
+            ).scalars().all()
+            if listed_platforms:
+                return fail(
+                    f"商品已在 {'、'.join(listed_platforms)} 上架，请先下架后再删除",
+                    42201,
+                    422,
+                )
         procurement_orders = db.session.scalar(
             select(func.count(ProcurementOrder.id)).where(ProcurementOrder.product_id == product_id)
         ) or 0
