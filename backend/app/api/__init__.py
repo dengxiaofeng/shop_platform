@@ -1107,6 +1107,57 @@ def _register_catalog(bp: Blueprint) -> None:
                 pass
         return ok({"id": product.id, "title": product.title, "fields": updated_fields}, message="商品已更新")
 
+    @bp.post("/products/<int:product_id>/republish")
+    @permission_required("product.update")
+    def republish_product_listings(product_id: int):
+        """保存资料后重新上架：对已上架渠道用最新商品资料重新发布。
+
+        eBay / 小程序 / 红布林 支持原地重新发布并覆盖远端资料；
+        95分挂售需先在挂售记录下架，再通过「修改商品信息」提交审核，此处跳过。
+        """
+        from app.models.entities import Platform, PlatformAccount, PlatformProduct
+        from app.services.publishing import PublishingError, publish_platform_product
+
+        product = db.session.get(Product, product_id)
+        if product is None:
+            return fail("商品不存在", 40400, 404)
+        sku_ids = list(db.session.scalars(select(ProductSku.id).where(ProductSku.product_id == product_id)).all())
+        if not sku_ids:
+            return fail("商品缺少 SKU，无法重新上架", 42201, 422)
+        rows = db.session.execute(
+            select(PlatformProduct, Platform.code, Platform.name)
+            .join(PlatformAccount, PlatformAccount.id == PlatformProduct.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(PlatformProduct.sku_id.in_(sku_ids))
+            .order_by(PlatformProduct.id)
+        ).all()
+        results = []
+        for listing, code, platform_name in rows:
+            if _listing_display_status(listing.remote_status, listing.desired_status) != "active":
+                continue
+            if code == "fen95":
+                results.append({
+                    "listing_id": listing.id, "platform": code, "platform_name": platform_name,
+                    "ok": False, "skipped": True,
+                    "error": "95分需先在挂售记录下架，再修改商品信息提交审核",
+                })
+                continue
+            try:
+                publish_platform_product(listing.account_id, listing.sku_id, price=listing.price)
+                results.append({
+                    "listing_id": listing.id, "platform": code, "platform_name": platform_name,
+                    "ok": True, "skipped": False, "error": None,
+                })
+            except (PublishingError, ValueError, TypeError) as exc:
+                results.append({
+                    "listing_id": listing.id, "platform": code, "platform_name": platform_name,
+                    "ok": False, "skipped": False, "error": str(exc)[:300],
+                })
+        succeeded = sum(1 for row in results if row["ok"])
+        failed = sum(1 for row in results if not row["ok"] and not row["skipped"])
+        skipped = sum(1 for row in results if row["skipped"])
+        return ok({"results": results, "succeeded": succeeded, "failed": failed, "skipped": skipped})
+
     @bp.get("/products/<int:product_id>")
     @permission_required("menu.products", "procurement.update", mode="any")
     def product_detail(product_id: int):
@@ -4026,6 +4077,38 @@ def _register_orders(bp: Blueprint) -> None:
             {"id": platform.id, "name": platform.name}
             for platform in db.session.scalars(select(Platform).order_by(Platform.name)).all()
         ]
+        # 顶部平台卡片：按平台汇总订单数与金额（多币种分开累计），口径与 tabs 计数一致（全量）
+        platform_stats: dict[str, dict] = {}
+        for code, name, currency, count, amount in db.session.execute(
+            select(
+                Platform.code,
+                Platform.name,
+                func.coalesce(Order.currency, "CNY"),
+                func.count(Order.id),
+                func.coalesce(func.sum(Order.amount), 0),
+            )
+            .select_from(join_from)
+            .group_by(Platform.id, Platform.code, Platform.name, func.coalesce(Order.currency, "CNY"))
+        ).all():
+            entry = platform_stats.setdefault(code, {"code": code, "name": name, "total": 0, "amounts": {}})
+            entry["total"] += int(count or 0)
+            entry["amounts"][currency] = float(entry["amounts"].get(currency, 0)) + float(amount or 0)
+        platform_order = {"ebay": 0, "fen95": 1, "wechat_mp": 2, "hongbulin": 3}
+        platform_summary = [
+            {
+                "code": entry["code"],
+                "name": entry["name"],
+                "total": entry["total"],
+                "amounts": [
+                    {"currency": currency, "total": f"{total:.2f}"}
+                    for currency, total in sorted(entry["amounts"].items())
+                ],
+            }
+            for entry in sorted(
+                platform_stats.values(),
+                key=lambda item: (platform_order.get(item["code"], 9), item["name"]),
+            )
+        ]
         return ok(
             {
                 "items": [
@@ -4043,6 +4126,7 @@ def _register_orders(bp: Blueprint) -> None:
                 "page_size": page_size,
                 "amount_total": str(amount_total),
                 "summary": summary,
+                "platform_summary": platform_summary,
                 "filters": {"platforms": platform_filters},
             }
         )

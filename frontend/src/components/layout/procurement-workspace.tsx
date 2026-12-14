@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ImagePlus, Loader2, PackageCheck, PackageSearch, Plus, Search, Trash2 } from "lucide-react"
+import { ImagePlus, Loader2, PackageCheck, PackageSearch, Plus, Search, Sparkles, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { BrandSearchSelect } from "@/components/layout/brand-search-select"
@@ -652,6 +652,8 @@ export function ProcurementWorkspace() {
   const [editExistingImageCount, setEditExistingImageCount] = useState(0)
   const [existingImages, setExistingImages] = useState<ExistingImage[]>([])
   const [removedImageIds, setRemovedImageIds] = useState<number[]>([])
+  // 已有主图被删除后不再展示旧缩略图（保存采购单时才真正删除）
+  const [primaryRemoved, setPrimaryRemoved] = useState(false)
   const [createTitle, setCreateTitle] = useState("")
   const [productDraft, setProductDraft] = useState<ProductDraft>(emptyProductDraft())
   const [createProfile, setCreateProfile] = useState<ProductProfile | null>(null)
@@ -680,7 +682,8 @@ export function ProcurementWorkspace() {
   // 本地字段未覆盖的类目属性值（按 eBay 属性名存储，上架时写入 aspects）
   const [extraAspectValues, setExtraAspectValues] = useState<Record<string, string>>({})
   const attributeSeqRef = useRef(0)
-  const translatedAspectAttempts = useRef(new Set<string>())
+  // 每次打开弹窗给每个属性预留 2 批自动补译额度（后端单批 30 个值），未翻完的列表下次弹窗继续
+  const aspectTranslateBudget = useRef(new Map<string, number>())
 
   // 属性字段的可搜索候选：值来自类目关联出的 eBay 属性（含中文对照），最多展示 50 条
   const aspectValueLoaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
@@ -716,8 +719,11 @@ export function ProcurementWorkspace() {
       loaders[row.name] = async (query: string) => {
         let values = row.values
         const key = `${productDraft.categoryId}:${row.name}`
-        if (productDraft.categoryId && !translatedAspectAttempts.current.has(key) && (!row.name_zh || values.some((item) => !item.value_zh))) {
-          translatedAspectAttempts.current.add(key)
+        const missingZh = !row.name_zh || values.some((item) => !item.value_zh)
+        const budget = aspectTranslateBudget.current.get(key) ?? 2
+        // 翻译失败的属性下次展开会重试；本次未翻完的值随下次展开或下次弹窗继续补
+        if (productDraft.categoryId && missingZh && budget > 0) {
+          aspectTranslateBudget.current.set(key, budget - 1)
           try {
             const params = new URLSearchParams({ category_id: productDraft.categoryId, translate_aspect: row.name })
             const result = await api<CatalogAttributes>(`/procurements/catalog-attributes?${params}`)
@@ -725,15 +731,7 @@ export function ProcurementWorkspace() {
               const translated = result.data.attributes.find((item) => item.name === row.name)
               if (translated) {
                 values = translated.values
-                setCatalogAttributes((current) => current.map((item) => item.name === row.name ? translated : item))
-                const before = row.values.slice(0, 50).filter((item) => item.value_zh).length
-                const after = translated.values.slice(0, 50).filter((item) => item.value_zh).length
-                if (after > before && translated.values.slice(0, 50).some((item) => !item.value_zh)) {
-                  void api<CatalogAttributes>(`/procurements/catalog-attributes?${params}`).then((next) => {
-                    const completed = next.code === 0 ? next.data?.attributes.find((item) => item.name === row.name) : null
-                    if (completed) setCatalogAttributes((current) => current.map((item) => item.name === row.name ? completed : item))
-                  }).catch(() => {})
-                }
+                setCatalogAttributes((current) => current.map((item) => (item.name === row.name ? translated : item)))
               }
             }
           } catch { /* 翻译服务不可用时保留英文原值 */ }
@@ -1028,6 +1026,7 @@ export function ProcurementWorkspace() {
   }
 
   function removeExistingImage(id: number) {
+    if (existingImages.find((image) => image.id === id)?.isPrimary) setPrimaryRemoved(true)
     setExistingImages((current) => current.filter((item) => item.id !== id))
     setRemovedImageIds((current) => (current.includes(id) ? current : [...current, id]))
     setEditExistingImageCount((count) => Math.max(0, count - 1))
@@ -1047,6 +1046,7 @@ export function ProcurementWorkspace() {
     setRecognizeSource(null)
     setExistingImages([])
     setRemovedImageIds([])
+    setPrimaryRemoved(false)
     setAssociations(null)
     setAssociationLoading(false)
     associationKeyRef.current = ""
@@ -1056,7 +1056,7 @@ export function ProcurementWorkspace() {
     setCatalogAttributes([])
     setExtraAspectValues({})
     attributeSeqRef.current += 1
-    translatedAspectAttempts.current.clear()
+    aspectTranslateBudget.current.clear()
     clearCreateImage()
     clearDetailImages()
   }
@@ -1064,12 +1064,13 @@ export function ProcurementWorkspace() {
   async function fillFromRecognition(files: File | File[], apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void) {
     try {
       apply(await recognizeProductImage(files))
-    } catch (error) {
+    } catch {
+      // 接口错误可能含网络/证书等技术细节，不向前端暴露，只给出可操作提示
       apply({
         title: null,
         profile: emptyProfile(),
         summary: "",
-        error: error instanceof Error ? error.message : "识别失败，请手工填写",
+        error: "识别失败，请手动填写商品信息",
         mode: "error",
       })
     }
@@ -1119,7 +1120,7 @@ export function ProcurementWorkspace() {
         setCreateSummary(`已综合识别 ${selectedFiles.length} 张图片。${found.summary || "请核对商品资料后再保存"}`)
         return
       }
-      setCreateSummary(found.error || "模型未启用，请手工填写商品名称")
+      setCreateSummary(found.mode === "mock" ? "模型未启用，请手工填写商品名称" : "识别失败，请手动填写商品信息")
     }), 350)
   }
 
@@ -1228,7 +1229,11 @@ export function ProcurementWorkspace() {
                 summary: found.summary || "已识别基本信息",
               }
             }
-            return { ...item, recognizing: false, summary: found.error || "请手工填写名称" }
+            return {
+              ...item,
+              recognizing: false,
+              summary: found.mode === "mock" ? "模型未启用，请手动填写商品信息" : "识别失败，请手动填写商品信息",
+            }
           }))
         })
       }
@@ -1359,6 +1364,7 @@ export function ProcurementWorkspace() {
 
   async function openEdit(row: ProcurementRow) {
     const result = await api<ProductDetail>(`/products/${row.product_id}`)
+    aspectTranslateBudget.current.clear()
     const supportedCurrency = row.currency === "CNY" || row.currency === "USD"
     setEditing(row)
     setEditProductLoaded(result.code === 0 && Boolean(result.data))
@@ -1412,6 +1418,7 @@ export function ProcurementWorkspace() {
       (product?.images ?? []).map((image) => ({ id: image.id, url: image.url ?? null, isPrimary: image.is_primary }))
     )
     setRemovedImageIds([])
+    setPrimaryRemoved(false)
     setEditExistingImageCount((product?.images?.length ?? 0) + (product?.detail_images?.length ?? 0))
     setDialogOpen(true)
     if (!supportedCurrency) toast.info(`原币种为 ${row.currency}，请选择 CNY 或 USD 并重新填写成本价`)
@@ -1423,7 +1430,7 @@ export function ProcurementWorkspace() {
     setAttributeFields({})
     setCatalogAttributes([])
     setExtraAspectValues({})
-    translatedAspectAttempts.current.clear()
+    aspectTranslateBudget.current.clear()
   }
 
   function handleSupplierChange(value: string) {
@@ -1454,7 +1461,6 @@ export function ProcurementWorkspace() {
           allowCustom
           emptyText="无匹配值，输入后回车保留"
         />
-        {attributeNote ? null : <FieldPlatformHint link={attributeFields[meta.field]} />}
       </div>
     )
   }
@@ -1684,6 +1690,9 @@ export function ProcurementWorkspace() {
     Boolean(createPreview) ||
     detailImages.length > 0 ||
     Boolean(editing && (editing.has_image || editExistingImageCount > 0))
+  // 编辑态已有图片直接并入主图/细节图区域展示，不再单列「已有图片」
+  const existingPrimaryImage = existingImages.find((image) => image.isPrimary)
+  const existingDetailImages = existingImages.filter((image) => !image.isPrimary)
 
   return (
     <div className="space-y-4">
@@ -1978,7 +1987,7 @@ export function ProcurementWorkspace() {
                 <Label>商品图片</Label>
                 <div className="flex items-center gap-3">
                   <label
-                    className={`flex size-20 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40 ${primaryDragOver ? "border-primary ring-2 ring-primary/40" : ""}`}
+                    className={`relative flex size-20 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed bg-muted/20 hover:bg-muted/40 ${primaryDragOver ? "border-primary ring-2 ring-primary/40" : ""}`}
                     onDragOver={(event) => {
                       event.preventDefault()
                       event.dataTransfer.dropEffect = "move"
@@ -2000,11 +2009,25 @@ export function ProcurementWorkspace() {
                     {createPreview ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img src={createPreview} alt="" className="size-full object-cover" />
-                    ) : editing?.has_image ? (
-                      <ProductThumbnail id={editing.product_id} hasImage imageUrl={editing.image_url} className="size-full" />
+                    ) : existingPrimaryImage || (editing?.has_image && !primaryRemoved) ? (
+                      <ProductThumbnail id={editing?.product_id ?? 0} hasImage imageUrl={editing?.image_url ?? null} className="size-full" />
                     ) : (
                       <ImagePlus className="size-5 text-muted-foreground" />
                     )}
+                    {!createPreview && existingPrimaryImage ? (
+                      <button
+                        type="button"
+                        aria-label="删除已有主图"
+                        className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white"
+                        onClick={(event) => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          removeExistingImage(existingPrimaryImage.id)
+                        }}
+                      >
+                        ×
+                      </button>
+                    ) : null}
                     <input
                       type="file"
                       accept="image/jpeg,image/png,image/webp"
@@ -2020,9 +2043,7 @@ export function ProcurementWorkspace() {
                       <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />正在识别商品信息</p>
                     ) : recognizeSource === "primary" && createSummary ? (
                       <p className="text-xs text-muted-foreground">{createSummary}</p>
-                    ) : (
-                      <p className="text-sm text-muted-foreground">上传主图并添加细节图后，会综合前 8 张图片识别名称、品牌、类目和外观。</p>
-                    )}
+                    ) : null}
                     {createUploading ? (
                       <p className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />图片上传中…</p>
                     ) : createUploadError ? (
@@ -2042,8 +2063,45 @@ export function ProcurementWorkspace() {
                   {recognizeSource === "detail" && recognizingImage ? (
                     <span className="flex items-center gap-1 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />正在识别商品信息</span>
                   ) : null}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="ml-auto gap-1.5"
+                    disabled={recognizingImage || (!createImage && detailImages.length === 0)}
+                    onClick={() => {
+                      // 手动触发综合识别：主图 + 已上传的细节图一起提交
+                      const files = [...(createImage ? [createImage] : []), ...detailImages.map((item) => item.file)]
+                      if (!files.length) {
+                        toast.error("请先上传商品图或细节图")
+                        return
+                      }
+                      recognizeImage(files, Boolean(createProfile) || Boolean(editing), "detail")
+                    }}
+                  >
+                    {recognizeSource === "detail" && recognizingImage ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
+                    AI 识别
+                  </Button>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
+                  {existingDetailImages.map((image, index) => (
+                    <div key={`existing-${image.id}`} className="group relative size-20 overflow-hidden rounded-lg border" title={`已有细节图 ${index + 1}`}>
+                      {image.url ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={image.url} alt="" className="size-full object-cover" />
+                      ) : (
+                        <span className="flex size-full items-center justify-center px-1 text-center text-[10px] leading-tight text-muted-foreground">无预览</span>
+                      )}
+                      <button
+                        type="button"
+                        aria-label="删除已有细节图"
+                        className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white"
+                        onClick={() => removeExistingImage(image.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
                   {detailImages.map((item, index) => (
                     <div
                       key={item.key}
@@ -2107,42 +2165,7 @@ export function ProcurementWorkspace() {
                 {recognizeSource === "detail" && createSummary ? (
                   <p className="text-xs text-muted-foreground">{createSummary}</p>
                 ) : null}
-                <p className="text-xs text-muted-foreground">
-                  上传后默认进入细节图（最多 11 张）。识别综合主图和前 7 张细节图；拖动缩略图可排序，拖到上方「商品图片」可设为主图。
-                  {editing && editExistingImageCount > 0 ? `该商品已有 ${editExistingImageCount} 张图片。` : ""}
-                </p>
               </div>
-            {editing && existingImages.length > 0 ? (
-              <div className="space-y-2">
-                <Label>已有图片</Label>
-                <div className="flex flex-wrap items-center gap-3">
-                  {existingImages.map((image) => (
-                    <div key={image.id} className="group relative size-20 overflow-hidden rounded-lg border" title={image.isPrimary ? "商品主图" : "商品细节图"}>
-                      {image.url ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={image.url} alt="" className="size-full object-cover" />
-                      ) : (
-                        <span className="flex size-full items-center justify-center px-1 text-center text-[10px] leading-tight text-muted-foreground">无预览</span>
-                      )}
-                      {image.isPrimary ? (
-                        <span className="absolute left-0.5 top-0.5 rounded bg-black/60 px-1 text-[10px] leading-4 text-white">主图</span>
-                      ) : null}
-                      <button
-                        type="button"
-                        aria-label="删除已有图片"
-                        className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white"
-                        onClick={() => removeExistingImage(image.id)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  ))}
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  点击图片右上角 × 删除，保存采购单后生效；删除主图且未上传新主图时，系统会自动指定剩余图片中的一张为主图。
-                </p>
-              </div>
-            ) : null}
               </>
             ) : null}
                   {productDraft.categoryId ? (
@@ -2245,7 +2268,6 @@ export function ProcurementWorkspace() {
                               allowCustom
                               emptyText="无匹配值，输入后回车保留"
                             />
-                            <AspectValueHint row={row} value={rawValue} />
                           </div>
                         )
                       })}
@@ -2273,7 +2295,6 @@ export function ProcurementWorkspace() {
                         ...CONDITION_OPTIONS.map((grade) => ({ value: grade, label: grade })),
                       ]}
                     />
-                    {attributeNote ? null : <FieldPlatformHint link={attributeFields.conditionGrade} />}
                   </div>
                   <div className="space-y-2 sm:col-span-2">
                     <Label htmlFor="procurement-defects">瑕疵说明</Label>
@@ -2538,7 +2559,8 @@ export function ProcurementWorkspace() {
               />
               <div className="space-y-2">
                 {batchLines.map((line, index) => (
-                  <div key={line.key} className="grid gap-2 rounded-lg border p-3 sm:grid-cols-[72px_minmax(0,1fr)_88px_120px_36px] sm:items-end">
+                  <div key={line.key} className="space-y-2 rounded-lg border p-3">
+                    <div className="grid gap-2 sm:grid-cols-[72px_minmax(0,1fr)_88px_120px_36px] sm:items-end">
                     <div className="relative flex size-[72px] items-center justify-center overflow-hidden rounded-md border bg-muted/30">
                       {line.imagePreview ? (
                         // eslint-disable-next-line @next/next/no-img-element
@@ -2555,21 +2577,14 @@ export function ProcurementWorkspace() {
                       ) : null}
                     </div>
                     <div className="space-y-1">
-                      <span className="text-xs text-muted-foreground">商品 {index + 1}</span>
+                      <span className="flex items-center text-sm font-medium leading-none text-muted-foreground">商品 {index + 1}</span>
                       {line.imageFile && !line.productId ? (
-                        <>
-                          <Input
-                            aria-label={`商品 ${index + 1} 名称`}
-                            value={line.title}
-                            onChange={(event) => updateBatchLine(line.key, { title: event.target.value })}
-                            placeholder="商品名称"
-                          />
-                          {line.recognizing ? (
-                            <p className="flex items-center gap-1 text-xs text-muted-foreground"><Loader2 className="size-3 animate-spin" />正在识别</p>
-                          ) : line.summary ? (
-                            <p className="truncate text-xs text-muted-foreground">{line.summary}</p>
-                          ) : null}
-                        </>
+                        <Input
+                          aria-label={`商品 ${index + 1} 名称`}
+                          value={line.title}
+                          onChange={(event) => updateBatchLine(line.key, { title: event.target.value })}
+                          placeholder="商品名称"
+                        />
                       ) : (
                         <SearchableSelect
                           value={line.productId}
@@ -2620,6 +2635,12 @@ export function ProcurementWorkspace() {
                     >
                       <Trash2 className="size-4" />
                     </Button>
+                    </div>
+                    {line.imageFile && !line.productId && (line.recognizing || line.summary) ? (
+                      <p className="flex items-center gap-1 truncate text-xs text-muted-foreground">
+                        {line.recognizing ? (<><Loader2 className="size-3 animate-spin" />正在识别</>) : line.summary}
+                      </p>
+                    ) : null}
                   </div>
                 ))}
               </div>

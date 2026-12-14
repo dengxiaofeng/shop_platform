@@ -11,7 +11,6 @@ import { Button } from "@/components/ui/button"
 import { DatePicker } from "@/components/ui/date-picker"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
-import { findPage } from "@/config/navigation"
 import { api } from "@/lib/api"
 import { readSession } from "@/lib/session"
 import { cn } from "@/lib/utils"
@@ -62,6 +61,13 @@ type OrderRow = {
 
 type PlatformOption = { id: number; name: string }
 
+type PlatformStat = {
+  code: string
+  name: string
+  total: number
+  amounts: { currency: string; total: string }[]
+}
+
 type OrderList = {
   items: OrderRow[]
   total: number
@@ -69,6 +75,7 @@ type OrderList = {
   page_size: number
   amount_total: string
   summary: OrderSummary
+  platform_summary?: PlatformStat[]
   filters?: { platforms: PlatformOption[] }
 }
 
@@ -77,6 +84,8 @@ type OrderList = {
 const orderListCache = new Map<string, OrderList>()
 // 各状态计数与 tab 无关，单独缓存：切换 tab 时 tab 栏沿用上次计数，不会先闪空再出现
 let orderSummaryCache: OrderSummary | null = null
+// 平台卡片统计同样是全量口径，与筛选/tab 无关，独立缓存避免切页闪烁
+let orderPlatformSummaryCache: PlatformStat[] | null = null
 
 type OrderFilters = {
   keyword: string
@@ -265,9 +274,7 @@ function datePresetRange(preset: "today" | "7d" | "30d" | "month"): Pick<OrderFi
 
 export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const permissions = usePermissions()
-  const pageMeta = findPage(pathname)
   const view = orderViewByPath[pathname] ?? "all"
-  const title = pageMeta?.item.title ?? "订单"
 
   const [filters, setFilters] = useState<OrderFilters>(emptyFilters)
   const [applied, setApplied] = useState<OrderFilters>(emptyFilters)
@@ -332,6 +339,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
           const next = result.data as OrderList
           orderListCache.set(cacheKey, next)
           orderSummaryCache = next.summary
+          if (next.platform_summary) orderPlatformSummaryCache = next.platform_summary
           setData(next)
           setError("")
         })
@@ -345,6 +353,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
     // 订单状态变化会影响所有范围与 tab 计数，清空缓存后强制刷新当前范围
     orderListCache.clear()
     orderSummaryCache = null
+    orderPlatformSummaryCache = null
     return load({ force: true })
   }, [load])
 
@@ -375,6 +384,14 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
     setPage(1)
   }
 
+  // 顶部平台卡片：点选平台直接应用筛选，再次点击取消
+  function togglePlatform(code: string) {
+    const next = { ...filters, platformCode: filters.platformCode === code ? "" : code }
+    setFilters(next)
+    setApplied(next)
+    setPage(1)
+  }
+
   const loadDetail = useCallback((id: number) => {
     setDetailLoading(true)
     return api<OrderDetail>(`/orders/${id}`)
@@ -396,6 +413,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   }, [detailId, loadDetail])
 
   const summary = data?.summary ?? orderSummaryCache
+  const platformStats = data?.platform_summary ?? orderPlatformSummaryCache ?? []
   const listTotalPages = useMemo(() => {
     const total = data?.total ?? 0
     const size = data?.page_size ?? pageSize
@@ -497,8 +515,30 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   return (
     <div className="min-w-0 space-y-4">
       <section className="min-w-0 overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
-          <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+        <div className={cn("flex flex-wrap items-center gap-3 border-b px-5 py-4", platformStats.length ? "justify-between" : "justify-end")}>
+          {platformStats.length > 0 && (
+            <div className="flex flex-wrap gap-3">
+              {platformStats.map((item) => (
+                <button
+                  key={item.code}
+                  type="button"
+                  onClick={() => togglePlatform(item.code)}
+                  className={cn(
+                    "min-w-36 rounded-lg border bg-background px-4 py-2.5 text-left transition-colors hover:border-foreground/30",
+                    filters.platformCode === item.code && "border-primary bg-primary/5",
+                  )}
+                >
+                  <span className="flex items-center justify-between gap-6 text-xs text-muted-foreground">
+                    <span>{item.name}</span>
+                    <span className="tabular-nums">{item.total} 笔</span>
+                  </span>
+                  <span className="mt-1 block text-sm font-semibold tabular-nums">
+                    {item.amounts.length ? item.amounts.map((row) => formatMoney(row.currency, row.total)).join(" · ") : "—"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <Button type="button" variant="outline" className="gap-2" disabled={syncing} onClick={handleSync}>
             {syncing ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
             同步平台订单

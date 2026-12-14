@@ -298,7 +298,7 @@ def create_product_from_fields(
         model_name=_clip_text(fields.get("model_name"), 128),
         color=_clip_text(fields.get("color"), 64),
         material=_clip_text(fields.get("material"), 128),
-        specification=_clip_text(fields.get("specification") or fields.get("size_mark") or fields.get("structure"), 255),
+        specification=_clip_text(fields.get("specification") or fields.get("size_mark"), 255),
         condition_grade=_condition_grade(fields.get("condition_grade")),
         defects=_clip_text(fields.get("defects"), 1000),
         description=_clip_text(fields.get("description"), 1000),
@@ -614,32 +614,41 @@ def model_runtime() -> tuple[str, str]:
 def _post_chat(settings: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     url = f"{settings['base_url']}/chat/completions"
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={
-            "Authorization": f"Bearer {settings['api_key']}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=90) as response:
-            raw = response.read(2_000_000)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read(500).decode("utf-8", errors="replace")
-        raise ValueError(f"模型接口返回 {exc.code}：{detail[:180]}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", None) or exc
-        detail = " ".join(str(reason).split())
-        secret = settings.get("api_key") or ""
-        if secret:
-            detail = detail.replace(secret, "")
-        detail = detail[:160]
-        message = "模型识别超时或无法连接"
-        if detail:
-            message = f"{message}：{detail}"
-        raise ValueError(message) from exc
+    headers = {
+        "Authorization": f"Bearer {settings['api_key']}",
+        "Content-Type": "application/json",
+    }
+    # 视觉识别请求耗时长，网络层偶发 TLS 断连（如 SSL EOF）或网关 5xx，自动退避重试
+    attempts = 3
+    raw: bytes | None = None
+    for attempt in range(attempts):
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                raw = response.read(2_000_000)
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(500).decode("utf-8", errors="replace")
+            if exc.code >= 500 and attempt < attempts - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise ValueError(f"模型接口返回 {exc.code}：{detail[:180]}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < attempts - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            reason = getattr(exc, "reason", None) or exc
+            detail = " ".join(str(reason).split())
+            secret = settings.get("api_key") or ""
+            if secret:
+                detail = detail.replace(secret, "")
+            detail = detail[:160]
+            message = f"模型识别超时或无法连接（已重试 {attempts - 1} 次）"
+            if detail:
+                message = f"{message}：{detail}"
+            raise ValueError(message) from exc
+    if raw is None:
+        raise ValueError("模型识别超时或无法连接")
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
@@ -758,8 +767,8 @@ def apply_product_profile(product: Product, profile: dict[str, Any] | None) -> N
             setattr(product, code, value)
     size_mark = _clip_text(profile.get("size_mark"), 64)
     structure = _clip_text(profile.get("structure"), 255)
-    if not product.specification:
-        product.specification = size_mark or structure
+    if not product.specification and size_mark:
+        product.specification = size_mark
     appearance = {
         code: text
         for code in ("secondary_color", "pattern", "style", "structure", "size_mark")

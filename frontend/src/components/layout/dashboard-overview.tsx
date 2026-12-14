@@ -119,7 +119,7 @@ export function DashboardOverview() {
   ]
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-6 pb-8">
+    <div className="w-full min-w-0 space-y-6 pb-8">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><CalendarDays className="size-3.5" />{dateLabel}</div>
