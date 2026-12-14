@@ -84,6 +84,7 @@ type ProductDetail = {
   product_no: string
   brand: string | null
   category?: string | null
+  category_id?: number | null
   series?: string | null
   color?: string | null
   material?: string | null
@@ -271,6 +272,7 @@ function productFromDetail(detail: ProductDetail): Product {
     product_no: detail.product_no,
     brand: detail.brand,
     category: detail.category ?? null,
+    category_id: detail.category_id ?? null,
     series: detail.series ?? null,
     color: detail.color ?? null,
     material: detail.material ?? null,
