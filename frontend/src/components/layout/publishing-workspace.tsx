@@ -43,6 +43,10 @@ type Product = {
   description?: string | null
   /** 已保存的 95分属性值（键为属性 id），挂售时作为默认值带出 */
   fen95_properties?: Record<string, string>
+  /** 已保存的 eBay 类目属性（键为属性名，值为数组），挂售时作为默认值带出 */
+  ebay_aspects?: Record<string, string[]>
+  article_no?: string | null
+  model_name?: string | null
 }
 type Products = { items: Product[]; total: number; page: number; page_size: number }
 type Listing = {
@@ -86,6 +90,8 @@ type ProductDetail = {
   category?: string | null
   category_id?: number | null
   series?: string | null
+  article_no?: string | null
+  model_name?: string | null
   color?: string | null
   material?: string | null
   specification?: string | null
@@ -95,6 +101,7 @@ type ProductDetail = {
   images?: { id: number }[]
   skus?: { id: number; sale_price: string; cost_price: string; code?: string }[]
   fen95_properties?: Record<string, string>
+  ebay_aspects?: Record<string, string[]>
 }
 
 type ListingDraft = {
@@ -136,6 +143,8 @@ type EbayAspectRow = {
   values: string[]
   values_zh?: Record<string, string> | null
   synced_at: string | null
+  /** 属性对应的本地商品字段（系列/货号/型号/颜色/材质/规格/成色），用于挂售时预填 */
+  local_field?: string | null
 }
 
 type EbayAspectMeta = {
@@ -232,9 +241,62 @@ function emptyListingDraft(product: Product, partial?: Partial<ListingDraft>): L
     fen95Properties: { ...(product.fen95_properties ?? {}) },
     ebayCategoryId: "",
     ebayCategoryLabel: "",
-    ebayAspects: {},
+    ebayAspects: savedEbayAspects(product),
     ...partial,
   }
+}
+
+/** 已保存的 eBay 类目属性（{属性名: [值]}）→ 草稿的 {属性名: 值}，挂售时默认带出 */
+function savedEbayAspects(product: Product): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const [name, values] of Object.entries(product.ebay_aspects ?? {})) {
+    const text = (
+      Array.isArray(values)
+        ? values.map((value) => String(value ?? "").trim()).find(Boolean)
+        : String(values ?? "").trim()
+    ) || ""
+    if (name.trim() && text) result[name] = text
+  }
+  return result
+}
+
+/** 本地商品字段 → 类目属性预填值（字段由后端按当前类目属性动态分配） */
+function aspectLocalFieldValue(product: Product, field: string | null | undefined): string {
+  switch (field) {
+    case "articleNo":
+      return (product.article_no || "").trim()
+    case "modelName":
+      return (product.model_name || "").trim()
+    case "series":
+      return (product.series || "").trim()
+    case "color":
+      return (product.color || "").trim()
+    case "material":
+      return (product.material || "").trim()
+    case "specification":
+      return (product.specification || "").trim()
+    case "conditionGrade":
+      return (product.condition || "").trim()
+    default:
+      return ""
+  }
+}
+
+/** 本地字段值匹配到 eBay 属性可选值：英文精确 → 中文对应 → 包含取最短；无枚举时按原文 */
+function matchAspectValue(row: EbayAspectRow, raw: string): string {
+  const text = raw.trim()
+  if (!text) return ""
+  const options = Array.isArray(row.values) ? row.values : []
+  if (!options.length) return text
+  const lowered = text.toLowerCase()
+  const exact = options.find((option) => option.toLowerCase() === lowered)
+  if (exact) return exact
+  const valuesZh = row.values_zh && typeof row.values_zh === "object" ? row.values_zh : {}
+  const byZh = options.find((option) => (valuesZh[option] || "").trim() === text)
+  if (byZh) return byZh
+  const contained = options.filter((option) => option.toLowerCase().includes(lowered))
+  if (contained.length) return contained.reduce((best, option) => (option.length < best.length ? option : best))
+  return ""
 }
 
 function hasCjk(text: string) {
@@ -274,6 +336,8 @@ function productFromDetail(detail: ProductDetail): Product {
     category: detail.category ?? null,
     category_id: detail.category_id ?? null,
     series: detail.series ?? null,
+    article_no: detail.article_no ?? null,
+    model_name: detail.model_name ?? null,
     color: detail.color ?? null,
     material: detail.material ?? null,
     specification: detail.specification ?? null,
@@ -285,6 +349,7 @@ function productFromDetail(detail: ProductDetail): Product {
     sale_price: sku?.sale_price ?? null,
     lifecycle_status: detail.lifecycle_status,
     fen95_properties: detail.fen95_properties ?? {},
+    ebay_aspects: detail.ebay_aspects ?? {},
   }
 }
 
@@ -914,7 +979,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               fen95Properties: { ...(product.fen95_properties ?? {}) },
               ebayCategoryId: "",
               ebayCategoryLabel: "",
-              ebayAspects: {},
+              ebayAspects: savedEbayAspects(product),
             }
             changed = true
             continue
@@ -961,6 +1026,70 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       }
     }
   }, [accountMap, chosen, selectedAccounts])
+
+  const aspectPrefillRef = useRef<Set<string>>(new Set())
+
+  // 类目属性加载完成后，用本地商品字段（品牌/颜色/材质/规格等）预填仍为空的属性；每个草稿+类目只预填一次
+  useEffect(() => {
+    if (isRecords) return
+    const updates: Array<[string, Record<string, string>]> = []
+    for (const product of chosen) {
+      for (const accountId of selectedAccounts) {
+        const target = accountMap.get(accountId)
+        if (!target || !isEbayPlatform(target.platform.code)) continue
+        const key = draftKey(product.id, accountId)
+        const row = drafts[key]
+        const categoryId = row?.ebayCategoryId?.trim()
+        if (!row || !categoryId) continue
+        const meta = ebayAspectMap[`${accountId}:${categoryId}`]
+        if (!meta || meta.loading || !meta.list.length) continue
+        // 中文候选值到位后再补一轮，提高本地中文值的匹配率
+        const prefillKey = `${key}:${categoryId}:${aspectsNeedTranslation(meta.list) ? "en" : "zh"}`
+        if (aspectPrefillRef.current.has(prefillKey)) continue
+        aspectPrefillRef.current.add(prefillKey)
+        const filled: Record<string, string> = {}
+        const saved = savedEbayAspects(product)
+        for (const aspectRow of meta.list) {
+          if ((row.ebayAspects?.[aspectRow.name] || "").trim()) continue
+          // 采购/商品编辑时保存的属性值优先，其次用本地商品字段预填
+          const fromSaved = saved[aspectRow.name]
+          if (fromSaved) {
+            filled[aspectRow.name] = fromSaved
+            continue
+          }
+          const raw =
+            aspectRow.name.trim().toLowerCase() === "brand"
+              ? (row.brandEn || product.brand || "").trim()
+              : aspectLocalFieldValue(product, aspectRow.local_field)
+          if (!raw) continue
+          const matched = matchAspectValue(aspectRow, raw)
+          if (matched) filled[aspectRow.name] = matched
+        }
+        if (Object.keys(filled).length) updates.push([key, filled])
+      }
+    }
+    if (!updates.length) return
+    setDrafts((current) => {
+      let changed = false
+      const next = { ...current }
+      for (const [key, filled] of updates) {
+        const row = next[key]
+        if (!row) continue
+        const aspects = { ...(row.ebayAspects || {}) }
+        let touched = false
+        for (const [name, value] of Object.entries(filled)) {
+          if ((aspects[name] || "").trim()) continue
+          aspects[name] = value
+          touched = true
+        }
+        if (touched) {
+          next[key] = { ...row, ebayAspects: aspects }
+          changed = true
+        }
+      }
+      return changed ? next : current
+    })
+  }, [accountMap, chosen, drafts, ebayAspectMap, isRecords, selectedAccounts])
 
   const listingIssues = useMemo(() => {
     const issues: string[] = []
@@ -1867,9 +1996,21 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                       <EbayCategorySearchSelect
                                         value={draft.ebayCategoryId}
                                         selectedLabel={draft.ebayCategoryLabel}
-                                        onSelect={(next, label) =>
-                                          updateDraft(product.id, accountId, { ebayCategoryId: next, ebayCategoryLabel: label })
-                                        }
+                                        onSelect={(next, label) => {
+                                          const switched = next !== draft.ebayCategoryId
+                                          if (switched) {
+                                            // 换类目后允许对新类目重新预填
+                                            for (const refKey of aspectPrefillRef.current) {
+                                              if (refKey.startsWith(`${key}:`)) aspectPrefillRef.current.delete(refKey)
+                                            }
+                                          }
+                                          updateDraft(product.id, accountId, {
+                                            ebayCategoryId: next,
+                                            ebayCategoryLabel: label,
+                                            // 类目属性随叶子类目变化，切换后清空旧值并重新预填
+                                            ...(switched ? { ebayAspects: {} } : {}),
+                                          })
+                                        }}
                                       />
                                       <p className="text-xs text-muted-foreground">
                                         {draft.ebayCategoryId

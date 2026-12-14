@@ -632,6 +632,7 @@ def _register_catalog(bp: Blueprint) -> None:
             attributes = product.attributes or {}
             source_record = attributes.get("source_record") if isinstance(attributes.get("source_record"), dict) else {}
             fen95_publish = attributes.get("fen95_publish") if isinstance(attributes.get("fen95_publish"), dict) else {}
+            ebay_publish = attributes.get("ebay_publish") if isinstance(attributes.get("ebay_publish"), dict) else {}
             platform_status = attributes.get("platform_status")
             platform_sku = attributes.get("platform_sku") or source_record.get("sku")
             sku = skus.get(product.id)
@@ -642,6 +643,7 @@ def _register_catalog(bp: Blueprint) -> None:
                 "brand": brand_name, "category": category_name, "category_id": product.category_id,
                 "series": product.series, "color": product.color, "material": product.material,
                 "specification": product.specification,
+                "article_no": product.article_no, "model_name": product.model_name,
                 "condition": product.condition_grade or attributes.get("condition_text"),
                 "lifecycle_status": product.lifecycle_status,
                 "review_status": product.review_status,
@@ -655,6 +657,7 @@ def _register_catalog(bp: Blueprint) -> None:
                 "sku_code": sku.sku_code if sku is not None else None,
                 "source_sku": platform_sku if isinstance(platform_sku, str) and platform_sku.strip() else None,
                 "fen95_properties": fen95_publish.get("properties") if isinstance(fen95_publish.get("properties"), dict) else {},
+                "ebay_aspects": ebay_publish.get("aspects") if isinstance(ebay_publish.get("aspects"), dict) else {},
                 "cost_price": str(sku.cost_price) if sku is not None else None,
                 "sale_price": str(sku.sale_price) if sku is not None else None,
                 "currency": sku.currency if sku is not None else None,
@@ -2970,11 +2973,23 @@ def _register_publishing(bp: Blueprint) -> None:
     @bp.get("/platforms/ebay/categories/aspects")
     @permission_required("menu.platforms", "publishing.publish", mode="any")
     def ebay_category_aspects():
+        from app.services.catalog_associations import _assign_dynamic_aspects
         from app.services.ebay_categories import (
             EbayCategoryError,
             cached_category_aspects,
             get_category_aspects,
         )
+
+        def with_local_fields(items: list[dict]) -> list[dict]:
+            """标记类目属性对应的本地商品字段（系列/货号/颜色等），挂售表单据此预填。"""
+            if not items:
+                return items
+            try:
+                assigned = _assign_dynamic_aspects(items)
+            except Exception:  # noqa: BLE001 - 属性结构异常时不阻断属性加载
+                return items
+            fields = {str(aspect.get("name") or ""): field for field, aspect in assigned.items()}
+            return [{**item, "local_field": fields.get(str(item.get("name") or ""))} for item in items]
 
         account = _ebay_enabled_account(request.args.get("account_id", type=int))
         category_id = (request.args.get("category_id") or "").strip()
@@ -2989,22 +3004,26 @@ def _register_publishing(bp: Blueprint) -> None:
                 {
                     "marketplace_id": marketplace_id,
                     "category_id": category_id,
-                    "items": cached_category_aspects(
-                        marketplace_id,
-                        category_id,
-                        with_translation=with_translation,
-                        aspect_name=aspect_name,
+                    "items": with_local_fields(
+                        cached_category_aspects(
+                            marketplace_id,
+                            category_id,
+                            with_translation=with_translation,
+                            aspect_name=aspect_name,
+                        )
                     ),
                 }
             )
         try:
-            rows = get_category_aspects(
-                account,
-                category_id,
-                marketplace_id=request.args.get("marketplace_id"),
-                refresh=refresh,
-                with_translation=with_translation,
-                aspect_name=aspect_name,
+            rows = with_local_fields(
+                get_category_aspects(
+                    account,
+                    category_id,
+                    marketplace_id=request.args.get("marketplace_id"),
+                    refresh=refresh,
+                    with_translation=with_translation,
+                    aspect_name=aspect_name,
+                )
             )
         except EbayCategoryError as exc:
             return fail(str(exc), 42201, 422)
