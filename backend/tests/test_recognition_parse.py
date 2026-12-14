@@ -87,3 +87,26 @@ def test_parse_recognition_payload_does_not_invent_a_title():
     assert parsed["fields"]["condition_grade"]["value"] is None
     assert parsed["authenticity"] == "UNKNOWN"
     assert all(item["status"] == "未检查" for item in parsed["defects"])
+
+
+def test_parse_recognition_payload_keeps_only_requested_extra_aspects():
+    text = """{
+      "title": "Gucci Marmont 手袋",
+      "extra_aspects": {
+        "Bag Width": "25 cm",
+        "Handle Style": "Top Handle",
+        "Outer Material": "UNKNOWN",
+        "Made In": ""
+      }
+    }"""
+    parsed = parse_recognition_payload(
+        text,
+        aspect_names=["Bag Width", "Handle Style", "Outer Material", "Made In"],
+    )
+    # 只保留当前类目存在的属性，UNKNOWN 与空值不写入
+    assert parsed["extra_aspects"] == {"Bag Width": "25 cm", "Handle Style": "Top Handle"}
+
+
+def test_parse_recognition_payload_drops_aspects_when_category_missing():
+    parsed = parse_recognition_payload('{"title":"香奈儿","extra_aspects":{"Bag Width":"25 cm"}}')
+    assert parsed["extra_aspects"] == {}

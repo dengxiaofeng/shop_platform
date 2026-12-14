@@ -3353,6 +3353,8 @@ def _register_publishing(bp: Blueprint) -> None:
 
 
 def _register_ai(bp: Blueprint) -> None:
+    import json
+
     from flask import current_app, g, request, send_file
     from sqlalchemy import select
 
@@ -3382,10 +3384,20 @@ def _register_ai(bp: Blueprint) -> None:
         if len(files) > MAX_IMAGES:
             return fail("每组最多 20 张图片", 42201, 422)
         user_id = getattr(g, "current_user_id", None)
+        # 前端按当前类目传入动态属性（eBay 属性名），让模型一并提取
+        aspects: list[dict[str, str]] = []
+        raw_aspects = request.form.get("aspects")
+        if raw_aspects:
+            try:
+                parsed_aspects = json.loads(raw_aspects)
+            except json.JSONDecodeError:
+                parsed_aspects = None
+            if isinstance(parsed_aspects, list):
+                aspects = [item for item in parsed_aspects if isinstance(item, dict)]
         try:
             task = create_task_with_job(user_id)
             images = store_task_images(task.id, files)
-            result = run_recognition_task(task, images, user_id)
+            result = run_recognition_task(task, images, user_id, aspects)
             db.session.commit()
         except ValueError as exc:
             db.session.rollback()

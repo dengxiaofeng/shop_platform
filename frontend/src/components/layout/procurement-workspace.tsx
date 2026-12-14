@@ -153,6 +153,8 @@ type RecognitionPayload = {
   error: string | null
   fields: RecognitionField[]
   defects: DefectCheck[]
+  /** 类目动态属性的识别值：键为 eBay 属性名 */
+  extra_aspects?: Record<string, string>
 }
 
 const conditionLabels: Record<string, string> = {
@@ -514,14 +516,24 @@ function profileFromFields(fields: RecognitionField[], defects: DefectCheck[] | 
   return { title, profile, summary }
 }
 
-async function recognizeProductImage(input: File | File[]) {
+async function recognizeProductImage(
+  input: File | File[],
+  aspects: { name: string; name_zh?: string }[] = [],
+) {
   const formData = new FormData()
   for (const file of (Array.isArray(input) ? input : [input]).slice(0, 8)) formData.append("images", file)
+  // 当前类目的动态属性随图一起提交，模型按属性名返回 extra_aspects
+  if (aspects.length) formData.append("aspects", JSON.stringify(aspects.slice(0, 60)))
   const response = await apiForm<RecognitionPayload>("/ai/product-recognition", formData)
   if (response.code !== 0 || !response.data) {
     throw new Error(response.message || "识别失败")
   }
-  return { ...profileFromFields(response.data.fields, response.data.defects || null), error: response.data.error, mode: response.data.provider_mode }
+  return {
+    ...profileFromFields(response.data.fields, response.data.defects || null),
+    error: response.data.error,
+    mode: response.data.provider_mode,
+    extraAspects: response.data.extra_aspects ?? {},
+  }
 }
 
 // 先上传拿对象键，采购单提交时只带 image_key / image_keys，不再把图片挂在提交请求里
@@ -1061,9 +1073,13 @@ export function ProcurementWorkspace() {
     clearDetailImages()
   }
 
-  async function fillFromRecognition(files: File | File[], apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void) {
+  async function fillFromRecognition(
+    files: File | File[],
+    apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void,
+    aspects: { name: string; name_zh?: string }[] = [],
+  ) {
     try {
-      apply(await recognizeProductImage(files))
+      apply(await recognizeProductImage(files, aspects))
     } catch {
       // 接口错误可能含网络/证书等技术细节，不向前端暴露，只给出可操作提示
       apply({
@@ -1072,6 +1088,7 @@ export function ProcurementWorkspace() {
         summary: "",
         error: "识别失败，请手动填写商品信息",
         mode: "error",
+        extraAspects: {},
       })
     }
   }
@@ -1080,6 +1097,9 @@ export function ProcurementWorkspace() {
     if (!files.length) return
     const selectedFiles = files.slice(0, 8)
     const seq = ++recognitionSeq.current
+    // 当前类目的动态属性（已映射本地字段的属性由基础字段覆盖，其余作为 extra_aspects 识别）
+    const aspectRows = catalogAttributes.filter((row) => !row.local_field)
+    const aspectPayload = aspectRows.map((row) => ({ name: row.name, name_zh: row.name_zh }))
     if (recognitionTimer.current) clearTimeout(recognitionTimer.current)
     setRecognizeSource(source)
     if (!keepExisting) {
@@ -1106,6 +1126,22 @@ export function ProcurementWorkspace() {
           defects: keepExisting ? current.defects || found.profile.defects || "" : found.profile.defects || current.defects,
           description: keepExisting ? current.description || found.profile.description || "" : found.profile.description || current.description,
         }))
+        // 回填类目动态属性的识别值：只接受当前类目存在的属性，编辑态不覆盖已有值
+        const extraAspects = found.extraAspects ?? {}
+        if (Object.keys(extraAspects).length) {
+          const allowed = new Set(aspectRows.map((row) => row.name))
+          setExtraAspectValues((current) => {
+            const next = { ...current }
+            for (const [name, value] of Object.entries(extraAspects)) {
+              if (!allowed.has(name)) continue
+              const text = value.trim()
+              if (!text) continue
+              if (keepExisting && next[name]) continue
+              next[name] = text
+            }
+            return next
+          })
+        }
         void Promise.all([
           findCatalogId("/brands", found.profile.brand),
           findCategoryId([found.profile.category, found.title, found.profile.style, found.profile.structure]),
@@ -1121,7 +1157,7 @@ export function ProcurementWorkspace() {
         return
       }
       setCreateSummary(found.mode === "mock" ? "模型未启用，请手工填写商品名称" : "识别失败，请手动填写商品信息")
-    }), 350)
+    }, aspectPayload), 350)
   }
 
   function startRecognition(file: File, keepExisting = false) {
@@ -1129,6 +1165,28 @@ export function ProcurementWorkspace() {
     setCreatePreview(URL.createObjectURL(file))
     void uploadPrimaryImage(file)
     if (!editing) recognizeImage([file, ...detailImages.map((item) => item.file)], keepExisting || Boolean(createProfile), "primary")
+  }
+
+  // 识别用图：商品图（主图）+ 细节图一起提交；编辑态合并已有商品图与本次新上传的图
+  async function collectRecognitionFiles(): Promise<File[]> {
+    const files: File[] = []
+    if (createImage) files.push(createImage)
+    files.push(...detailImages.map((item) => item.file))
+    for (const image of existingImages) {
+      if (files.length >= 8) break
+      if (createImage && image.isPrimary) continue
+      if (!image.url) continue
+      try {
+        const response = await fetch(image.url)
+        if (!response.ok) continue
+        const blob = await response.blob()
+        if (!blob.type.startsWith("image/")) continue
+        files.push(new File([blob], `existing-${image.id}.jpg`, { type: blob.type || "image/jpeg" }))
+      } catch {
+        // 单张下载失败时跳过，其余图片继续识别
+      }
+    }
+    return files.slice(0, 8)
   }
 
   function setCreateProductImage(file: File | null, keepExisting = false) {
@@ -2068,15 +2126,17 @@ export function ProcurementWorkspace() {
                     variant="outline"
                     size="sm"
                     className="ml-auto gap-1.5"
-                    disabled={recognizingImage || (!createImage && detailImages.length === 0)}
+                    disabled={recognizingImage || (!createImage && detailImages.length === 0 && existingImages.length === 0)}
                     onClick={() => {
-                      // 手动触发综合识别：主图 + 已上传的细节图一起提交
-                      const files = [...(createImage ? [createImage] : []), ...detailImages.map((item) => item.file)]
-                      if (!files.length) {
-                        toast.error("请先上传商品图或细节图")
-                        return
-                      }
-                      recognizeImage(files, Boolean(createProfile) || Boolean(editing), "detail")
+                      // 手动触发综合识别：主图 + 已上传的细节图一起提交；编辑态没有新图时用已有商品图
+                      void (async () => {
+                        const files = await collectRecognitionFiles()
+                        if (!files.length) {
+                          toast.error("请先上传商品图或细节图")
+                          return
+                        }
+                        recognizeImage(files, Boolean(createProfile) || Boolean(editing), "detail")
+                      })()
                     }}
                   >
                     {recognizeSource === "detail" && recognizingImage ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}

@@ -507,8 +507,16 @@ def _defect_text(defects: list[dict[str, Any]]) -> str | None:
     return "；".join(observed)[:1000]
 
 
-def parse_recognition_payload(text: str, evidence_image_id: int | None = None) -> dict[str, Any]:
-    """把模型返回的 JSON 整理成可审核字段。不确定的值记为空，不补造商品信息。"""
+def parse_recognition_payload(
+    text: str,
+    evidence_image_id: int | None = None,
+    aspect_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """把模型返回的 JSON 整理成可审核字段。不确定的值记为空，不补造商品信息。
+
+    aspect_names 非空时为当前类目的动态属性：只保留模型返回的对应键值，
+    UNKNOWN 或缺省不写入。
+    """
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
@@ -564,8 +572,15 @@ def parse_recognition_payload(text: str, evidence_image_id: int | None = None) -
             "review_required": True,
             "evidence_image_id": evidence_image_id,
         }
+    extra_raw = payload.get("extra_aspects") if isinstance(payload.get("extra_aspects"), dict) else {}
+    extra_aspects: dict[str, str] = {}
+    for name in aspect_names or []:
+        text_value = _clip_text(extra_raw.get(name), 128)
+        if text_value and text_value.upper() != "UNKNOWN":
+            extra_aspects[name] = text_value
     return {
         "fields": fields,
+        "extra_aspects": extra_aspects,
         "defects": defects,
         "authenticity": "UNKNOWN",
         "image_quality": "good",
@@ -658,7 +673,11 @@ def _post_chat(settings: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]
     return parsed
 
 
-def recognize_with_model(settings: dict[str, Any], images: list[AiRecognitionImage]) -> tuple[dict[str, Any], dict[str, Any]]:
+def recognize_with_model(
+    settings: dict[str, Any],
+    images: list[AiRecognitionImage],
+    aspects: list[dict[str, str]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     if not settings["base_url"] or not settings["api_key"]:
         raise ValueError("模型已启用，但未配置 API 地址或密钥")
     if not settings["vision"]:
@@ -671,6 +690,25 @@ def recognize_with_model(settings: dict[str, Any], images: list[AiRecognitionIma
     instruction = "这些图片属于同一件商品。只根据可见内容识别，无法确定的字段返回 UNKNOWN。"
     if category_names:
         instruction += " 商品类目必须从以下已有类目中选择最具体的一项，不要自造名称：" + "、".join(category_names) + "。"
+    aspect_names: list[str] = []
+    for item in aspects or []:
+        name = str(item.get("name") or "").strip()[:64]
+        if not name or name in aspect_names:
+            continue
+        aspect_names.append(name)
+    if aspect_names:
+        labels = []
+        for item in aspects or []:
+            name = str(item.get("name") or "").strip()[:64]
+            if name in aspect_names:
+                label = str(item.get("name_zh") or "").strip()[:64]
+                labels.append(f"{name}（{label}）" if label else name)
+        instruction += (
+            " 当前平台类目还要求以下属性，请同时从图片中提取："
+            + "、".join(labels)
+            + "。在返回 JSON 中增加 extra_aspects 对象，键必须使用给出的英文属性名原样，"
+            "值为提取到的简短英文或数字，无法确定时为 UNKNOWN。"
+        )
     content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
     for image in images[:8]:
         payload = (recognition_media_root() / image.object_key).read_bytes()
@@ -703,7 +741,7 @@ def recognize_with_model(settings: dict[str, Any], images: list[AiRecognitionIma
         raise ValueError("模型没有返回识别内容") from exc
     if isinstance(message, list):
         message = "".join(str(part.get("text") or "") for part in message if isinstance(part, dict))
-    normalized = parse_recognition_payload(str(message), images[0].id if images else None)
+    normalized = parse_recognition_payload(str(message), images[0].id if images else None, aspect_names)
     usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
     raw = {
         "mode": "model",
@@ -792,7 +830,12 @@ def apply_product_profile(product: Product, profile: dict[str, Any] | None) -> N
     product.attributes = attributes
 
 
-def run_recognition_task(task: AiRecognitionTask, images: list[AiRecognitionImage], user_id: int | None) -> AiRecognitionResult:
+def run_recognition_task(
+    task: AiRecognitionTask,
+    images: list[AiRecognitionImage],
+    user_id: int | None,
+    aspects: list[dict[str, str]] | None = None,
+) -> AiRecognitionResult:
     task.status = "running"
     db.session.flush()
     settings = load_model_settings()
@@ -800,7 +843,7 @@ def run_recognition_task(task: AiRecognitionTask, images: list[AiRecognitionImag
     error = None
     if settings["enabled"]:
         try:
-            normalized, raw = recognize_with_model(settings, images)
+            normalized, raw = recognize_with_model(settings, images, aspects)
             provider, model_name = settings["provider"], settings["name"]
             status = "succeeded"
         except ValueError as exc:
@@ -938,6 +981,7 @@ def serialize_result(result: AiRecognitionResult) -> dict[str, Any]:
             for field in fields
         ],
         "defects": normalized.get("defects") or [],
+        "extra_aspects": normalized.get("extra_aspects") or {},
         "similar_products": normalized.get("similar_products") or [],
         "confirmed_product_id": result.confirmed_product_id,
     }
