@@ -483,7 +483,8 @@ const emptyProfile = (): ProductProfile => ({
 })
 
 function visibleSpecification(profile: ProductProfile) {
-  return profile.size_mark || profile.structure || ""
+  // 结构描述（如「软身结构，配皮穿链肩带」）不是尺寸，规格只取图片中明确可见的尺寸标识
+  return profile.size_mark || ""
 }
 
 function knownText(value: unknown) {
@@ -515,9 +516,16 @@ function profileFromFields(fields: RecognitionField[], defects: DefectCheck[] | 
   return { title, profile, summary }
 }
 
+type RecognitionAspectInput = {
+  name: string
+  name_zh?: string
+  local_field?: string | null
+  values?: { value: string; value_zh?: string }[]
+}
+
 async function recognizeProductImage(
   input: File | File[],
-  aspects: { name: string; name_zh?: string }[] = [],
+  aspects: RecognitionAspectInput[] = [],
 ) {
   const formData = new FormData()
   for (const file of (Array.isArray(input) ? input : [input]).slice(0, 8)) formData.append("images", file)
@@ -1075,7 +1083,7 @@ export function ProcurementWorkspace() {
   async function fillFromRecognition(
     files: File | File[],
     apply: (found: Awaited<ReturnType<typeof recognizeProductImage>>) => void,
-    aspects: { name: string; name_zh?: string }[] = [],
+    aspects: RecognitionAspectInput[] = [],
   ) {
     try {
       apply(await recognizeProductImage(files, aspects))
@@ -1096,12 +1104,14 @@ export function ProcurementWorkspace() {
     if (!files.length) return
     const selectedFiles = files.slice(0, 8)
     const seq = ++recognitionSeq.current
-    // 当前类目的动态属性（已映射本地字段的属性由基础字段覆盖，其余作为 extra_aspects 识别）
-    const aspectRows = catalogAttributes.filter((row) => !row.local_field)
+    // 当前类目的全部动态属性随图提交：无本地字段映射的进 extra_aspects，
+    // 有映射的（如 Size→规格、Model→型号）按枚举识别后回填到对应商品字段
+    const aspectRows = catalogAttributes
     // 随请求带上 eBay 可选值，模型按枚举返回，识别结果能直接对应属性下拉选项
-    const aspectPayload = aspectRows.map((row) => ({
+    const aspectPayload: RecognitionAspectInput[] = aspectRows.map((row) => ({
       name: row.name,
       name_zh: row.name_zh,
+      local_field: row.local_field,
       values: row.values.map((item) => ({ value: item.value, value_zh: item.value_zh })),
     }))
     if (recognitionTimer.current) clearTimeout(recognitionTimer.current)
@@ -1133,18 +1143,41 @@ export function ProcurementWorkspace() {
         // 回填类目动态属性的识别值：只接受当前类目存在的属性，编辑态不覆盖已有值
         const extraAspects = found.extraAspects ?? {}
         if (Object.keys(extraAspects).length) {
+          const localFieldByName = new Map(
+            aspectRows
+              .filter((row) => row.local_field)
+              .map((row) => [row.name, row.local_field as LocalAspectField["field"]]),
+          )
           const allowed = new Set(aspectRows.map((row) => row.name))
-          setExtraAspectValues((current) => {
-            const next = { ...current }
-            for (const [name, value] of Object.entries(extraAspects)) {
-              if (!allowed.has(name)) continue
-              const text = value.trim()
-              if (!text) continue
-              if (keepExisting && next[name]) continue
-              next[name] = text
-            }
-            return next
-          })
+          const accepted: Record<string, string> = {}
+          for (const [name, value] of Object.entries(extraAspects)) {
+            const text = value.trim()
+            if (!allowed.has(name) || !text) continue
+            accepted[name] = text
+          }
+          if (Object.keys(accepted).length) {
+            setExtraAspectValues((current) => {
+              const next = { ...current }
+              for (const [name, text] of Object.entries(accepted)) {
+                // 有本地字段映射的属性只写回商品字段，避免与下拉取值重复
+                if (localFieldByName.has(name)) continue
+                if (keepExisting && next[name]) continue
+                next[name] = text
+              }
+              return next
+            })
+            // 有本地字段映射的属性写回商品草稿（如 Size→规格、Product Line→系列）
+            setProductDraft((current) => {
+              let next = current
+              for (const [name, text] of Object.entries(accepted)) {
+                const field = localFieldByName.get(name)
+                if (!field) continue
+                if (keepExisting && next[field]) continue
+                next = { ...next, [field]: text }
+              }
+              return next
+            })
+          }
         }
         void Promise.all([
           findBrandId(found.profile.brand),
