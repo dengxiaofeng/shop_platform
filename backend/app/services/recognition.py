@@ -141,7 +141,12 @@ def _json_scalar(value: Any) -> Any:
     return value
 
 
-def _resolve_brand_id(name: str | None) -> int | None:
+def resolve_brand_id(name: str | None) -> int | None:
+    """按品牌字典解析品牌 ID。
+
+    字典名称是「英文|中文」组合（如 CHANEL|香奈儿），模型只会返回单一写法，
+    因此先精确匹配，再按 brand_aliases 拆出的别名段匹配（含括号缩写与同义词）。
+    """
     if not name:
         return None
     normalized = name.strip().lower()
@@ -155,7 +160,19 @@ def _resolve_brand_id(name: str | None) -> int | None:
     brand = db.session.scalar(
         select(ProductBrand).where(ProductBrand.name == name.strip())
     )
-    return brand.id if brand else None
+    if brand:
+        return brand.id
+    from app.services.fen95_base_data import brand_aliases
+
+    target_aliases = brand_aliases(name)
+    if not target_aliases:
+        return None
+    for candidate in db.session.scalars(
+        select(ProductBrand).where(ProductBrand.status == "enabled")
+    ).all():
+        if brand_aliases(candidate.name) & target_aliases:
+            return candidate.id
+    return None
 
 
 def _resolve_category_id(category_id: int | None, category_name: str | None, *hints: str | None) -> int | None:
@@ -276,7 +293,7 @@ def create_product_from_fields(
     )
     if submit_review and not category_id:
         raise ValueError("提交审核前请选择类目")
-    brand_id = fields.get("brand_id") or _resolve_brand_id(_clip_text(fields.get("brand"), 128))
+    brand_id = fields.get("brand_id") or resolve_brand_id(_clip_text(fields.get("brand"), 128))
 
     stamp = date.today().strftime("%Y%m%d")
     product_no = None
@@ -687,9 +704,22 @@ def recognize_with_model(
         .where(ProductCategory.status == "enabled")
         .order_by(ProductCategory.name)
     ).all()
+    brand_names = db.session.scalars(
+        select(ProductBrand.name)
+        .where(ProductBrand.status == "enabled")
+        .order_by(ProductBrand.name)
+    ).all()
     instruction = "这些图片属于同一件商品。只根据可见内容识别，无法确定的字段返回 UNKNOWN。"
     if category_names:
         instruction += " 商品类目必须从以下已有类目中选择最具体的一项，不要自造名称：" + "、".join(category_names) + "。"
+    if brand_names:
+        instruction += " 品牌优先从以下已有品牌中选择，沿用字典名称（「英文|中文」）：" + "、".join(brand_names) + "。"
+    instruction += (
+        " 判断品牌可结合可见 Logo、五金刻字、拉链头与铭牌标识，以及品牌的经典设计元素"
+        "（如 Delvaux 的 D 形扣、Gucci 马衔扣、Chanel 双 C 扣、Hermès H 扣、Bottega Veneta 编织工艺）；"
+        "只要图片证据足以支持某一品牌，就必须给出品牌名，不要因过度谨慎而一律返回 UNKNOWN；"
+        "仅当完全无品牌线索时才返回 UNKNOWN。"
+    )
     aspect_names: list[str] = []
     for item in aspects or []:
         name = str(item.get("name") or "").strip()[:64]
@@ -767,7 +797,7 @@ def apply_product_profile(product: Product, profile: dict[str, Any] | None) -> N
     if brand_id and db.session.get(ProductBrand, brand_id):
         product.brand_id = brand_id
     elif brand_name:
-        matched_brand = _resolve_brand_id(brand_name)
+        matched_brand = resolve_brand_id(brand_name)
         if matched_brand:
             product.brand_id = matched_brand
         else:

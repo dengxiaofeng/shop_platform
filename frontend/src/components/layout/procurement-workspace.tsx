@@ -270,14 +270,13 @@ function entryCondition(value: string | null) {
   return recognitionConditionToEntry[value] || ""
 }
 
-async function findCatalogId(path: "/brands" | "/categories", name: string | null) {
+// 品牌字典名称为「英文|中文」组合，识别结果多为单一写法，后端按别名段解析
+async function findBrandId(name: string | null) {
   if (!name) return ""
-  const params = new URLSearchParams({ q: name })
-  const response = await api<{ items: { id: number; name: string }[] }>(`${path}?${params}`)
-  if (response.code !== 0 || !response.data) return ""
-  const normalized = name.trim().toLowerCase()
-  const exact = response.data.items.find((item) => item.name.trim().toLowerCase() === normalized)
-  return exact ? String(exact.id) : ""
+  const params = new URLSearchParams({ name })
+  const response = await api<{ id: number | null }>(`/brands/resolve?${params}`)
+  if (response.code !== 0 || !response.data?.id) return ""
+  return String(response.data.id)
 }
 
 async function findCategoryId(hints: Array<string | null>) {
@@ -1143,7 +1142,7 @@ export function ProcurementWorkspace() {
           })
         }
         void Promise.all([
-          findCatalogId("/brands", found.profile.brand),
+          findBrandId(found.profile.brand),
           findCategoryId([found.profile.category, found.title, found.profile.style, found.profile.structure]),
         ]).then(([brandId, categoryId]) => {
           if (recognitionSeq.current !== seq) return

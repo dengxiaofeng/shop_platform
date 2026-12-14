@@ -1374,6 +1374,25 @@ def _register_catalog(bp: Blueprint) -> None:
             }
         )
 
+    @bp.get("/brands/resolve")
+    @permission_required("menu.brands", "product.create", mode="any")
+    def resolve_brand():
+        """把单一写法（如 Chanel / 香奈儿 / LV）解析到品牌字典中的品牌。
+
+        品牌字典名称为「英文|中文」组合，AI 识别等场景只会给出单一写法，
+        按别名段匹配后返回对应品牌，供前端自动选中。
+        """
+        from app.services.recognition import resolve_brand_id
+
+        name = (request.args.get("name") or "").strip()
+        if not name:
+            return ok({"id": None, "name": None})
+        from app.models.entities import ProductBrand
+
+        brand_id = resolve_brand_id(name)
+        brand = db.session.get(ProductBrand, brand_id) if brand_id else None
+        return ok({"id": brand.id if brand else None, "name": brand.name if brand else None})
+
     def _is_multipart() -> bool:
         content_type = str(request.content_type or "").lower()
         return "multipart/form-data" in content_type
