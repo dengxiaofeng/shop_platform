@@ -1,4 +1,4 @@
-from app.services.recognition import parse_recognition_payload
+from app.services.recognition import _aspect_prompt_labels, parse_recognition_payload
 
 
 def test_parse_recognition_payload_keeps_visible_facts_and_drops_unknowns():
@@ -174,3 +174,19 @@ def test_parse_recognition_payload_keeps_raw_text_when_aspect_has_no_options():
         aspects=[{"name": "Bag Width", "name_zh": "包宽度", "values": []}],
     )
     assert parsed["extra_aspects"] == {"Bag Width": "约 30 厘米"}
+
+
+def test_aspect_prompt_labels_include_size_grade_hint():
+    labels = _aspect_prompt_labels([
+        {"name": "Size", "name_zh": "尺寸", "values": [
+            {"value": "Small", "value_zh": "小号"},
+            {"value": "Medium", "value_zh": "中号"},
+        ]},
+        {"name": "Bag Width", "name_zh": "包宽度", "values": []},
+    ])
+    # Size 补充尺寸等级判断依据，避免模型因无法精确测量而返回 UNKNOWN
+    assert "尺寸等级" in labels[0]
+    assert "可选值：Small（小号）、Medium（中号）" in labels[0]
+    assert "厘米" in labels[1]
+    # 未知属性不加提示
+    assert _aspect_prompt_labels([{"name": "Made In", "name_zh": "产地", "values": []}]) == ["Made In（产地）"]

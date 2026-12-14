@@ -686,6 +686,44 @@ def parse_recognition_payload(
     }
 
 
+# 枚举属性的识别提示：补充字段语义与判断依据，避免模型对可推断的字段一律返回 UNKNOWN
+_ASPECT_NAME_HINTS: dict[str, str] = {
+    "size": (
+        "尺寸等级而非具体厘米数，按包体大小选择最接近的等级：Nano/Micro 约 15cm 以下、"
+        "Mini 约 15-20cm、Small 约 20-26cm、Medium 约 26-31cm、Large 约 31-38cm、"
+        "Extra Large 约 38cm 以上；可结合识别出的型号常见尺寸与图片比例推断，"
+        "不要因为无法精确测量就返回 UNKNOWN"
+    ),
+    "bag height": "包身高度，按图片比例估算厘米数值（如 20 cm）",
+    "bag width": "包身宽度，按图片比例估算厘米数值（如 25 cm）",
+    "bag depth": "包身厚度，按图片比例估算厘米数值（如 10 cm）",
+    "handle style": "手柄/肩带样式，按可见设计选择",
+    "hardware color": "五金颜色，按可见金属件颜色选择",
+    "closure": "闭合方式，按可见开口与五金件选择",
+    "department": "适用人群，按商品定位选择",
+    "pattern": "图案纹样，按可见表面选择",
+    "style": "款式风格，按包型选择最接近的一项",
+}
+
+
+def _aspect_prompt_labels(aspect_meta: list[dict[str, Any]]) -> list[str]:
+    """把类目属性拼成提示词条目：名称 + 语义提示 + 可选值。"""
+    labels = []
+    for item in aspect_meta:
+        label = f"{item['name']}（{item['name_zh']}）" if item["name_zh"] else item["name"]
+        hint = _ASPECT_NAME_HINTS.get(item["name"].strip().lower())
+        if hint:
+            label += "，" + hint
+        if item["values"]:
+            allowed = "、".join(
+                entry["value"] + (f"（{entry['value_zh']}）" if entry.get("value_zh") else "")
+                for entry in item["values"]
+            )
+            label += f"，可选值：{allowed}"
+        labels.append(label)
+    return labels
+
+
 def load_model_settings() -> dict[str, Any]:
     """读取系统设置中的模型配置。未启用时识别任务回退演示模式。"""
     rows = {
@@ -801,16 +839,7 @@ def recognize_with_model(
     )
     aspect_meta = _normalize_aspect_meta(aspects)
     if aspect_meta:
-        labels = []
-        for item in aspect_meta:
-            label = f"{item['name']}（{item['name_zh']}）" if item["name_zh"] else item["name"]
-            if item["values"]:
-                allowed = "、".join(
-                    entry["value"] + (f"（{entry['value_zh']}）" if entry.get("value_zh") else "")
-                    for entry in item["values"]
-                )
-                label += f"，可选值：{allowed}"
-            labels.append(label)
+        labels = _aspect_prompt_labels(aspect_meta)
         instruction += (
             " 当前平台类目还要求以下属性，请逐项从图片中提取："
             + "；".join(labels)
