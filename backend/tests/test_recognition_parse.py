@@ -152,3 +152,25 @@ def test_parse_recognition_payload_accepts_chinese_aspect_keys():
         aspects=[{"name": "Closure", "name_zh": "闭合方式", "values": []}],
     )
     assert parsed["extra_aspects"] == {"Closure": "Drawstring"}
+
+
+def test_parse_recognition_payload_drops_unmatched_text_for_enum_aspects():
+    # 模型常把整段描述误填给 Size 等枚举属性：对不上枚举时丢弃，不写入
+    text = '{"extra_aspects":{"Size":"软身结构，配皮穿链肩带，正面金属字母Logo"}}'
+    parsed = parse_recognition_payload(
+        text,
+        aspects=[{"name": "Size", "name_zh": "尺寸", "values": [
+            {"value": "Small", "value_zh": "小号"},
+            {"value": "Medium", "value_zh": "中号"},
+        ]}],
+    )
+    assert parsed["extra_aspects"] == {}
+
+
+def test_parse_recognition_payload_keeps_raw_text_when_aspect_has_no_options():
+    # 属性本身没有枚举值（可自定义填写，如包宽度）时保留模型原文
+    parsed = parse_recognition_payload(
+        '{"extra_aspects":{"Bag Width":"约 30 厘米"}}',
+        aspects=[{"name": "Bag Width", "name_zh": "包宽度", "values": []}],
+    )
+    assert parsed["extra_aspects"] == {"Bag Width": "约 30 厘米"}

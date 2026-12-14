@@ -557,8 +557,12 @@ eBay 属性可选值），并限制条数避免提示词过长。
     return meta
 
 
-def _snap_aspect_value(text: str, values: list[dict[str, str]]) -> str:
-    """把模型给出的自由文本对齐到 eBay 属性可选值；无法对齐时保留原文。"""
+def _snap_aspect_value(text: str, values: list[dict[str, str]]) -> str | None:
+    """把模型给出的自由文本对齐到 eBay 属性可选值。
+
+    属性有可选值时，对不上任何枚举的自由文本一律丢弃（模型常把整段描述句
+    误填给 Size 等枚举属性）；属性本身没有可选值时才保留原文。
+    """
     if not values:
         return text
     lowered = text.lower()
@@ -569,11 +573,13 @@ def _snap_aspect_value(text: str, values: list[dict[str, str]]) -> str:
         value_zh = str(entry.get("value_zh") or "")
         if value_zh and value_zh == text:
             return entry["value"]
-    for entry in values:
-        value = entry["value"]
-        if lowered and (lowered in value.lower() or value.lower() in lowered):
-            return value
-    return text
+    # 描述性长文本不做包含匹配，避免整段描述碰巧命中枚举子串
+    if len(text) <= 40:
+        for entry in values:
+            value = entry["value"]
+            if lowered and (lowered in value.lower() or value.lower() in lowered):
+                return value
+    return None
 
 
 def parse_recognition_payload(
@@ -630,6 +636,12 @@ def parse_recognition_payload(
         if code == "primary_color" and "color" not in confidence_map and "primary_color" in confidence_map:
             confidence_map["color"] = confidence_map["primary_color"]
 
+    # 尺寸标识只接受短标记（如 25cm、30 x 20 cm）；描述性长文本/含标点的内容视为无效，
+    # 避免被当成「规格」写入尺寸属性
+    size_mark = values.get("size_mark")
+    if size_mark and (len(size_mark) > 40 or re.search(r"[，。；、]", size_mark)):
+        values["size_mark"] = None
+
     values["description"] = _finalize_product_description(values)
 
     fields: dict[str, Any] = {}
@@ -659,7 +671,9 @@ def parse_recognition_payload(
                 break
         if not text_value or text_value.upper() == "UNKNOWN":
             continue
-        extra_aspects[name] = _snap_aspect_value(text_value, aspect["values"])
+        snapped = _snap_aspect_value(text_value, aspect["values"])
+        if snapped:
+            extra_aspects[name] = snapped
     return {
         "fields": fields,
         "extra_aspects": extra_aspects,
@@ -801,7 +815,7 @@ def recognize_with_model(
             " 当前平台类目还要求以下属性，请逐项从图片中提取："
             + "；".join(labels)
             + "。在返回 JSON 中增加 extra_aspects 对象，键必须使用给出的英文属性名原样；"
-            "有可选值的属性，值必须优先从给出的可选值中选择（用英文原值）；"
+            "有可选值的属性，值必须从给出的可选值中选择（用英文原值），不得输出描述性文字；"
             "确实无法从图片判断时才返回 UNKNOWN，不要无故留空。"
         )
     content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]

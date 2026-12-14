@@ -483,8 +483,11 @@ const emptyProfile = (): ProductProfile => ({
 })
 
 function visibleSpecification(profile: ProductProfile) {
-  // 结构描述（如「软身结构，配皮穿链肩带」）不是尺寸，规格只取图片中明确可见的尺寸标识
-  return profile.size_mark || ""
+  // 结构描述不是尺寸，规格只取图片中明确可见的短尺寸标识（如 25cm、30 x 20 cm）
+  const mark = profile.size_mark?.trim() ?? ""
+  if (!mark || mark.length > 40) return ""
+  if (/[，。；、]/.test(mark)) return ""
+  return mark
 }
 
 function knownText(value: unknown) {
@@ -1156,23 +1159,35 @@ export function ProcurementWorkspace() {
             accepted[name] = text
           }
           if (Object.keys(accepted).length) {
+            // 当前值是否已是该属性的有效枚举选项；无枚举的属性无法判断，非空即视为有效
+            const enumOptionsByName = new Map(
+              aspectRows.map((row) => [row.name, new Set(row.values.map((item) => item.value))]),
+            )
+            const isExistingChoiceValid = (name: string, value: string) => {
+              if (!value) return false
+              const options = enumOptionsByName.get(name)
+              if (!options || !options.size) return true
+              const lowered = value.toLowerCase()
+              return Array.from(options).some((option) => option.toLowerCase() === lowered)
+            }
             setExtraAspectValues((current) => {
               const next = { ...current }
               for (const [name, text] of Object.entries(accepted)) {
                 // 有本地字段映射的属性只写回商品字段，避免与下拉取值重复
                 if (localFieldByName.has(name)) continue
-                if (keepExisting && next[name]) continue
+                if (keepExisting && isExistingChoiceValid(name, next[name] ?? "")) continue
                 next[name] = text
               }
               return next
             })
-            // 有本地字段映射的属性写回商品草稿（如 Size→规格、Product Line→系列）
+            // 有本地字段映射的属性写回商品草稿（如 Size→规格、Product Line→系列）；
+            // 已有值不在枚举内（如旧逻辑写入的结构描述）时允许识别值覆盖
             setProductDraft((current) => {
               let next = current
               for (const [name, text] of Object.entries(accepted)) {
                 const field = localFieldByName.get(name)
                 if (!field) continue
-                if (keepExisting && next[field]) continue
+                if (keepExisting && isExistingChoiceValid(name, next[field])) continue
                 next = { ...next, [field]: text }
               }
               return next
