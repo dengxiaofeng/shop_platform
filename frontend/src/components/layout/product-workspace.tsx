@@ -634,7 +634,6 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
                 <th className="px-5 py-3 font-medium">颜色</th>
                 <th className="px-5 py-3 font-medium">材质</th>
                 <th className="px-5 py-3 font-medium">成色</th>
-                <th className="px-5 py-3 font-medium">系列</th>
                 <th className="px-5 py-3 font-medium">规格</th>
                 <th className="px-5 py-3 font-medium">来源</th>
                 <th className="px-5 py-3 font-medium">渠道挂售</th>
@@ -663,7 +662,6 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
                   <td className="px-5 py-3">{textCell(item.color)}</td>
                   <td className="px-5 py-3">{textCell(item.material)}</td>
                   <td className="px-5 py-3">{textCell(item.condition)}</td>
-                  <td className="px-5 py-3">{textCell(item.series)}</td>
                   <td className="px-5 py-3">{textCell(item.specification)}</td>
                   <td className="px-5 py-3"><span className="whitespace-nowrap rounded-md border bg-muted/30 px-2 py-1 text-xs">{sourceLabel[item.origin] ?? "其他"}</span></td>
                   <td className="px-5 py-3">

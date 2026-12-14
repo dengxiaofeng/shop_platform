@@ -1961,7 +1961,6 @@ export function ProcurementWorkspace() {
                     <th className="px-5 py-3 font-medium whitespace-nowrap">成色</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">供应商</th>
                     <th className="px-5 py-3 text-right font-medium whitespace-nowrap">售价</th>
-                    <th className="px-5 py-3 font-medium whitespace-nowrap">系列</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">规格</th>
                     <th className="px-5 py-3 text-right font-medium whitespace-nowrap">数量</th>
                     <th className="px-5 py-3 text-right font-medium whitespace-nowrap">采购金额</th>
@@ -2009,7 +2008,6 @@ export function ProcurementWorkspace() {
                           {row.supplier_contact ? <span className="mt-1 block text-xs text-muted-foreground">{row.supplier_contact}</span> : null}
                         </td>
                         <td className="px-5 py-3 text-right tabular-nums">{row.sale_price ? money(row.sale_price, row.currency) : "—"}</td>
-                        <td className="px-5 py-3">{textCell(row.series)}</td>
                         <td className="px-5 py-3">{textCell(row.specification)}</td>
                         <td className="px-5 py-3 text-right tabular-nums">×{row.quantity}</td>
                         <td className="px-5 py-3 text-right">

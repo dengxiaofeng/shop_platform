@@ -3,7 +3,7 @@
 import Image from "next/image"
 import Link from "next/link"
 import { useCallback, useEffect, useRef, useState } from "react"
-import { ArrowLeft, ExternalLink, ImagePlus, Package, Pencil, X } from "lucide-react"
+import { ArrowLeft, ExternalLink, ImagePlus, Loader2, Package, Pencil, Sparkles, X } from "lucide-react"
 import { toast } from "sonner"
 import { api, apiForm } from "@/lib/api"
 import { listingSyncFieldLabels } from "@/lib/listing-sync"
@@ -111,6 +111,24 @@ function defectText(value: unknown) {
   return text === "—" ? "" : text
 }
 
+type RecognitionField = { code: string; suggested_value: string | null }
+type RecognitionPayload = {
+  provider_mode: string
+  error: string | null
+  fields: RecognitionField[]
+  /** 类目动态属性的识别值：键为 eBay 属性名 */
+  extra_aspects?: Record<string, string>
+}
+// 识别模型返回的成色等级 S/A/B/C/D，对应商品库录入的成色代号
+const recognitionConditionToEntry: Record<string, string> = { S: "N", A: "NS", B: "A", C: "B", D: "C" }
+
+function knownText(value: unknown) {
+  if (value == null) return null
+  const text = String(value).trim()
+  if (!text || text.toUpperCase() === "UNKNOWN") return null
+  return text
+}
+
 function Field({ label, value }: { label: string; value: unknown }) {
   return <div className="min-w-0 space-y-1"><dt className="text-xs font-medium text-muted-foreground">{label}</dt><dd className="break-words whitespace-pre-line text-sm leading-6">{asText(value)}</dd></div>
 }
@@ -151,6 +169,10 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const [catalogState, setCatalogState] = useState<{ categoryId: string; attributes: CatalogAttribute[] }>({ categoryId: "", attributes: [] })
   const translatedAspectsRef = useRef(new Set<string>())
   const [extraAspects, setExtraAspects] = useState<Record<string, string>>({})
+  // AI 识别：提交商品图 + 细节图（含本次新选），只回填空字段
+  const [recognizing, setRecognizing] = useState(false)
+  const [recognizeNote, setRecognizeNote] = useState("")
+  const recognitionSeqRef = useRef(0)
   // 95分类目属性（销售/基础属性）与录入值，保存时写入 fen95_publish.properties
   const [fen95State, setFen95State] = useState<{ categoryId: string; attributes: Fen95Attribute[]; warning: string }>({ categoryId: "", attributes: [], warning: "" })
   const [fen95PropertyValues, setFen95PropertyValues] = useState<Record<string, string>>({})
@@ -249,6 +271,152 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const imageUrls = loadedImages.key === imageIdsKey ? loadedImages.urls : {}
   const localImage = primaryImageId ? imageUrls[primaryImageId] ?? "" : ""
 
+  // 识别用图：本次新选的图片优先，不够再从已保存的商品图/细节图下载补齐
+  async function collectRecognitionFiles(): Promise<File[]> {
+    const files: File[] = []
+    if (primaryChoice?.kind === "new") files.push(primaryChoice.file)
+    for (const item of detailItems) {
+      if (item.kind === "new") files.push(item.file)
+    }
+    const existingIds: number[] = []
+    if (primaryChoice?.kind === "existing") existingIds.push(primaryChoice.id)
+    for (const item of detailItems) {
+      if (item.kind === "existing") existingIds.push(item.id)
+    }
+    const token = readSession()?.access_token
+    for (const imageId of existingIds) {
+      if (files.length >= 8) break
+      try {
+        const response = await fetch(`/api/v1/products/${productId}/images/${imageId}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+        if (!response.ok) continue
+        const blob = await response.blob()
+        if (!blob.type.startsWith("image/")) continue
+        files.push(new File([blob], `existing-${imageId}.jpg`, { type: blob.type || "image/jpeg" }))
+      } catch {
+        // 单张图片下载失败时跳过，其余图片继续识别
+      }
+    }
+    return files.slice(0, 8)
+  }
+
+  async function resolveBrandId(name: string) {
+    if (!name) return ""
+    const params = new URLSearchParams({ name })
+    const result = await api<{ id: number | null }>(`/brands/resolve?${params}`)
+    return result.code === 0 && result.data?.id ? String(result.data.id) : ""
+  }
+
+  async function resolveCategoryId(hints: string[]) {
+    const result = await api<{ items: { id: number; name: string }[] }>(`/categories?status=all&root_code=${BAG_CATEGORY_ROOT_CODE}&limit=500`)
+    if (result.code !== 0 || !result.data) return ""
+    const items = result.data.items.filter((item) => item.name.trim())
+    const primary = hints[0]?.trim().toLowerCase() || ""
+    const exact = items.find((item) => item.name.trim().toLowerCase() === primary)
+    if (exact) return String(exact.id)
+    const haystack = hints.filter(Boolean).join(" ").toLowerCase()
+    const contained = items.filter((item) => haystack.includes(item.name.trim().toLowerCase()))
+    contained.sort((left, right) => right.name.length - left.name.length)
+    return contained[0] ? String(contained[0].id) : ""
+  }
+
+  async function runRecognition() {
+    const files = await collectRecognitionFiles()
+    if (!files.length) {
+      toast.error("请先添加商品图或细节图")
+      return
+    }
+    const seq = ++recognitionSeqRef.current
+    setRecognizing(true)
+    setRecognizeNote("")
+    try {
+      const formData = new FormData()
+      for (const file of files) formData.append("images", file)
+      // 当前类目的 eBay 属性随图提交，识别结果按枚举回填
+      const aspectPayload = catalogAttributes.map((row) => ({ name: row.name, name_zh: row.name_zh, local_field: row.local_field, values: row.values.map((item) => ({ value: item.value, value_zh: item.value_zh })) }))
+      if (aspectPayload.length) formData.append("aspects", JSON.stringify(aspectPayload.slice(0, 60)))
+      const response = await apiForm<RecognitionPayload>("/ai/product-recognition", formData)
+      if (recognitionSeqRef.current !== seq) return
+      if (response.code !== 0 || !response.data) {
+        setRecognizeNote("识别失败，请手动填写商品信息")
+        return
+      }
+      const data = response.data
+      const values = new Map(data.fields.map((field) => [field.code, knownText(field.suggested_value)]))
+      const value = (code: string) => values.get(code) || ""
+      const sizeMark = value("size_mark")
+      const specification = sizeMark && sizeMark.length <= 40 && !/[，。；、]/.test(sizeMark) ? sizeMark : ""
+      const grade = values.get("condition_grade")
+      // 只回填空字段，避免覆盖已核对过的商品资料
+      setForm((current) => ({
+        ...current,
+        title: current.title || value("title"),
+        series: current.series || value("series"),
+        articleNo: current.articleNo || value("article_no"),
+        modelName: current.modelName || value("model_name"),
+        color: current.color || value("color"),
+        material: current.material || value("material"),
+        specification: current.specification || specification,
+        conditionGrade: current.conditionGrade || (grade ? recognitionConditionToEntry[grade] || "" : ""),
+        description: current.description || value("description"),
+        defects: current.defects || value("defects"),
+      }))
+      // 类目动态属性：只接受当前类目存在的属性；有本地字段映射的写回商品字段
+      const localFieldByName = new Map<string, keyof ProductForm>()
+      const enumOptionsByName = new Map<string, Set<string>>()
+      for (const row of catalogAttributes) {
+        if (row.local_field) localFieldByName.set(row.name, row.local_field as keyof ProductForm)
+        enumOptionsByName.set(row.name, new Set(row.values.map((item) => item.value)))
+      }
+      const isValidChoice = (name: string, text: string) => {
+        if (!text) return false
+        const options = enumOptionsByName.get(name)
+        if (!options || !options.size) return true
+        return Array.from(options).some((option) => option.toLowerCase() === text.toLowerCase())
+      }
+      const accepted: Record<string, string> = {}
+      for (const [name, raw] of Object.entries(data.extra_aspects ?? {})) {
+        const text = raw.trim()
+        if (!enumOptionsByName.has(name) || !text) continue
+        accepted[name] = text
+      }
+      if (Object.keys(accepted).length) {
+        setExtraAspects((current) => {
+          const next = { ...current }
+          for (const [name, text] of Object.entries(accepted)) {
+            if (localFieldByName.has(name) || isValidChoice(name, next[name] ?? "")) continue
+            next[name] = text
+          }
+          return next
+        })
+        setForm((current) => {
+          let next = current
+          for (const [name, text] of Object.entries(accepted)) {
+            const field = localFieldByName.get(name)
+            if (!field || isValidChoice(name, next[field])) continue
+            next = { ...next, [field]: text }
+          }
+          return next
+        })
+      }
+      // 品牌 / 类目只在未选择时按识别名称解析
+      if (!form.brandId) {
+        void resolveBrandId(value("brand")).then((brandId) => {
+          if (brandId && recognitionSeqRef.current === seq) setForm((current) => ({ ...current, brandId: current.brandId || brandId }))
+        })
+      }
+      if (!form.categoryId) {
+        void resolveCategoryId([value("category"), value("title"), value("style"), value("structure")]).then((categoryId) => {
+          if (categoryId && recognitionSeqRef.current === seq) setForm((current) => ({ ...current, categoryId: current.categoryId || categoryId }))
+        })
+      }
+      setRecognizeNote(`已识别 ${files.length} 张图片，空字段已自动填入，请核对后保存`)
+    } catch {
+      if (recognitionSeqRef.current === seq) setRecognizeNote("识别失败，请手动填写商品信息")
+    } finally {
+      if (recognitionSeqRef.current === seq) setRecognizing(false)
+    }
+  }
+
   function startEdit() {
     if (!product) return
     const sku = product.skus[0]
@@ -281,6 +449,8 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
     setExtraAspects(savedAspects)
     setFen95PropertyValues(product.fen95_properties ?? {})
     setAspectTab("ebay")
+    setRecognizeNote("")
+    setRecognizing(false)
     const primary = product.images.find((item) => item.is_primary) ?? product.images[0] ?? null
     originalPrimaryRef.current = primary?.id ?? null
     setPrimaryChoice(primary ? { kind: "existing", id: primary.id } : null)
@@ -558,12 +728,27 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
     </div>}
     <div className="min-w-0 space-y-5">
       <Section title="商品图片" description="商品图与商品细节图">
-          <div className="space-y-2"><p className="text-xs font-medium text-muted-foreground">商品图</p><button type="button" onClick={() => { setSelectedLocal(""); setSelectedRemote(""); if (mainPhoto) setZoomed(true) }} aria-label="放大商品图片" className="flex size-28 items-center justify-center overflow-hidden rounded-lg border bg-white">{mainPhoto ? <Image src={mainPhoto} alt={product.title} width={112} height={112} unoptimized className="size-full object-contain" /> : <span className="flex flex-col items-center gap-2 text-muted-foreground"><Package className="size-7" /><span className="text-xs">暂无商品图</span></span>}</button></div>
-          <div className="mt-5 border-t pt-4"><p className="mb-2 text-xs font-medium text-muted-foreground">商品细节图 · {localDetailIds.length + product.detail_images.length} 张</p>{localDetailIds.length + product.detail_images.length ? <div className="flex flex-wrap gap-2">
-            {localDetailIds.map((id, index) => imageUrls[id] && <button type="button" key={id} onClick={() => { setSelectedLocal(imageUrls[id]); setSelectedRemote(""); setZoomed(true) }} aria-label={`查看商品细节图 ${index + 1}`} className="size-28 overflow-hidden rounded border bg-white hover:border-foreground/50"><Image src={imageUrls[id]} alt={`商品细节图 ${index + 1}`} width={112} height={112} unoptimized className="size-full object-contain" /></button>)}
-            {product.detail_images.map((item, index) => <button type="button" key={item.url} onClick={() => { setSelectedRemote(item.url); setSelectedLocal(""); setZoomed(true) }} aria-label={`查看商品细节图 ${localDetailIds.length + index + 1}`} className="size-28 overflow-hidden rounded border bg-white hover:border-foreground/50"><Image src={item.url} alt={item.label || `商品细节图 ${localDetailIds.length + index + 1}`} width={112} height={112} unoptimized className="size-full object-contain" /></button>)}
-          </div> : <p className="text-xs text-muted-foreground">暂无商品细节图</p>}</div>
-          {editing && <div className="mt-5 space-y-4 border-t pt-4"><div><Label className="mb-2 block text-xs">更换主图</Label><div className="flex items-center gap-2"><label className="flex size-16 cursor-pointer items-center justify-center overflow-hidden rounded-md border border-dashed">{primaryChoice?.kind === "new" ? <Image src={primaryChoice.url} alt="新主图" width={64} height={64} unoptimized className="size-full object-cover" /> : <ImagePlus className="size-5 text-muted-foreground" />}<input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => { choosePrimaryImage(event.target.files?.[0] ?? null); event.target.value = "" }} /></label>{primaryChoice?.kind === "new" && <button type="button" className="text-xs underline" onClick={clearNewPrimary}>撤销更换</button>}</div></div><div><Label className="mb-2 block text-xs">细节图</Label><div className="flex flex-wrap gap-2">{detailItems.map((item) => <div key={detailKey(item)} draggable onDragStart={(event) => event.dataTransfer.setData("text/plain", detailKey(item))} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); reorderDetailItems(event.dataTransfer.getData("text/plain"), detailKey(item)) }} className="group relative size-16 overflow-hidden rounded-md border">{item.kind === "new" ? <Image src={item.url} alt="新细节图" width={64} height={64} unoptimized className="size-full object-cover" /> : <EditThumbnail productId={productId} imageId={item.id} className="size-full object-cover" />}<button type="button" aria-label="移除细节图" onClick={() => removeDetailItem(item)} className="absolute right-0 top-0 bg-black/70 px-1 text-xs text-white">×</button><button type="button" onClick={() => promoteToPrimary(item)} className="absolute inset-x-0 bottom-0 bg-black/70 text-[10px] text-white">设为主图</button></div>)}<label className="flex size-16 cursor-pointer items-center justify-center rounded-md border border-dashed"><ImagePlus className="size-5 text-muted-foreground" /><input type="file" accept="image/jpeg,image/png,image/webp" multiple className="sr-only" onChange={(event) => { if (event.target.files) addDetailImages(event.target.files); event.target.value = "" }} /></label></div><p className="mt-2 text-xs text-muted-foreground">最多 {MAX_DETAIL_IMAGES} 张，拖动可排序</p></div></div>}
+          {editing ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+                <p className="text-xs text-muted-foreground">{recognizing ? "正在识别商品信息…" : recognizeNote}</p>
+                <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={recognizing} onClick={() => void runRecognition()}>
+                  {recognizing ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
+                  AI 识别
+                </Button>
+              </div>
+              <div><Label className="mb-2 block text-xs">商品主图</Label><div className="flex items-center gap-2"><label className="flex size-28 cursor-pointer items-center justify-center overflow-hidden rounded-md border border-dashed bg-white">{primaryChoice?.kind === "new" ? <Image src={primaryChoice.url} alt="新主图" width={112} height={112} unoptimized className="size-full object-cover" /> : primaryChoice?.kind === "existing" && imageUrls[primaryChoice.id] ? <Image src={imageUrls[primaryChoice.id]} alt="当前主图" width={112} height={112} unoptimized className="size-full object-contain" /> : <span className="flex flex-col items-center gap-2 text-muted-foreground"><ImagePlus className="size-5" /><span className="text-xs">上传主图</span></span>}<input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => { choosePrimaryImage(event.target.files?.[0] ?? null); event.target.value = "" }} /></label>{primaryChoice?.kind === "new" && <button type="button" className="text-xs underline" onClick={clearNewPrimary}>撤销更换</button>}</div></div>
+              <div><Label className="mb-2 block text-xs">商品细节图</Label><div className="flex flex-wrap gap-2">{detailItems.map((item) => <div key={detailKey(item)} draggable onDragStart={(event) => event.dataTransfer.setData("text/plain", detailKey(item))} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); reorderDetailItems(event.dataTransfer.getData("text/plain"), detailKey(item)) }} className="group relative size-28 overflow-hidden rounded-md border">{item.kind === "new" ? <Image src={item.url} alt="新细节图" width={112} height={112} unoptimized className="size-full object-cover" /> : <EditThumbnail productId={productId} imageId={item.id} className="size-full object-cover" />}<button type="button" aria-label="移除细节图" onClick={() => removeDetailItem(item)} className="absolute right-0 top-0 bg-black/70 px-1 text-xs text-white">×</button><button type="button" onClick={() => promoteToPrimary(item)} className="absolute inset-x-0 bottom-0 bg-black/70 text-[10px] text-white">设为主图</button></div>)}<label className="flex size-28 cursor-pointer items-center justify-center rounded-md border border-dashed"><ImagePlus className="size-5 text-muted-foreground" /><input type="file" accept="image/jpeg,image/png,image/webp" multiple className="sr-only" onChange={(event) => { if (event.target.files) addDetailImages(event.target.files); event.target.value = "" }} /></label></div><p className="mt-2 text-xs text-muted-foreground">最多 {MAX_DETAIL_IMAGES} 张，拖动可排序；主图与细节图合计最多 {MAX_DETAIL_IMAGES + 1} 张</p></div>
+            </div>
+          ) : (
+            <>
+              <div className="space-y-2"><p className="text-xs font-medium text-muted-foreground">商品图</p><button type="button" onClick={() => { setSelectedLocal(""); setSelectedRemote(""); if (mainPhoto) setZoomed(true) }} aria-label="放大商品图片" className="flex size-28 items-center justify-center overflow-hidden rounded-lg border bg-white">{mainPhoto ? <Image src={mainPhoto} alt={product.title} width={112} height={112} unoptimized className="size-full object-contain" /> : <span className="flex flex-col items-center gap-2 text-muted-foreground"><Package className="size-7" /><span className="text-xs">暂无商品图</span></span>}</button></div>
+              <div className="mt-5 border-t pt-4"><p className="mb-2 text-xs font-medium text-muted-foreground">商品细节图 · {localDetailIds.length + product.detail_images.length} 张</p>{localDetailIds.length + product.detail_images.length ? <div className="flex flex-wrap gap-2">
+                {localDetailIds.map((id, index) => imageUrls[id] && <button type="button" key={id} onClick={() => { setSelectedLocal(imageUrls[id]); setSelectedRemote(""); setZoomed(true) }} aria-label={`查看商品细节图 ${index + 1}`} className="size-28 overflow-hidden rounded border bg-white hover:border-foreground/50"><Image src={imageUrls[id]} alt={`商品细节图 ${index + 1}`} width={112} height={112} unoptimized className="size-full object-contain" /></button>)}
+                {product.detail_images.map((item, index) => <button type="button" key={item.url} onClick={() => { setSelectedRemote(item.url); setSelectedLocal(""); setZoomed(true) }} aria-label={`查看商品细节图 ${localDetailIds.length + index + 1}`} className="size-28 overflow-hidden rounded border bg-white hover:border-foreground/50"><Image src={item.url} alt={item.label || `商品细节图 ${localDetailIds.length + index + 1}`} width={112} height={112} unoptimized className="size-full object-contain" /></button>)}
+              </div> : <p className="text-xs text-muted-foreground">暂无商品细节图</p>}</div>
+            </>
+          )}
         </Section>
         {product.flaw_images.length > 0 && <Section title="瑕疵图片"><div className="grid grid-cols-4 gap-2 sm:grid-cols-6 xl:grid-cols-8">{product.flaw_images.map((item) => <a key={item.url} href={item.url} target="_blank" rel="noopener noreferrer" className="aspect-square overflow-hidden rounded border"><Image src={item.url} alt={item.label || "瑕疵图"} width={80} height={80} unoptimized className="size-full object-cover" /></a>)}</div></Section>}
         <Section title="基础属性" description="商品识别与分类资料">
@@ -601,7 +786,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
           {aspectTab === "ebay" ? (
             <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
               {catalogAttributes.map((row) => <div key={row.name} className="min-w-0">{editing ? <><Label className="mb-1.5 block text-xs text-muted-foreground">{row.name_zh || row.local_field_label || row.name}</Label><SearchableSelect value={String(attributeValue(row) || "")} selectedLabel={translatedValue(row, attributeValue(row))} placeholder={`选择或输入${row.name_zh || row.name}`} allowCustom loadOptions={(query) => loadAspectOptions(row, query)} onValueChange={(value) => { const local = localAttributeFields.find((item) => item.key === row.local_field); if (local) setForm((current) => ({ ...current, [local.key]: value })); else setExtraAspects((current) => ({ ...current, [row.name]: value })) }} /></> : <Field label={row.name_zh || row.local_field_label || row.name} value={translatedValue(row, attributeValue(row))} />}</div>)}
-              {localAttributeFields.filter((item) => !mappedFields.has(item.key)).map((item) => editing ? formField(item.label, item.key, `product-${item.key}`) : <Field key={item.key} label={item.label} value={product[item.productKey]} />)}
+              {localAttributeFields.filter((item) => !mappedFields.has(item.key) && (editing || item.key !== "series")).map((item) => editing ? formField(item.label, item.key, `product-${item.key}`) : <Field key={item.key} label={item.label} value={product[item.productKey]} />)}
               {!editing && attributes.filter((item) => !catalogNames.has(item.label)).slice(0, 24).map((item, index) => <Field key={`${item.label}-${index}`} label={item.label} value={item.value} />)}
             </div>
           ) : (
