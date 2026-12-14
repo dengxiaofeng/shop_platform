@@ -581,8 +581,9 @@ def _translate_aspects_to_zh(names: list[str], values: list[str]) -> tuple[dict[
     )
 
 
-# 单个属性最多翻译前 300 个选项值：覆盖常见长列表（如国家、品牌），同时避免巨型列表拖死补译
-_ASPECT_VALUE_TRANSLATION_LIMIT = 300
+# 单个属性最多翻译前 600 个选项值：覆盖颜色等长列表（如 Exterior Color 约 520 个值），
+# 同时避免更大的巨型列表耗尽补译轮次
+_ASPECT_VALUE_TRANSLATION_LIMIT = 600
 # 补译顺序：必填属性优先，其次建议，其余最后
 _ASPECT_USAGE_PRIORITY = {"REQUIRED": 0, "RECOMMENDED": 1}
 

@@ -10,6 +10,7 @@ const SYNC_FIELD_LABELS: Record<string, string> = {
   sale_price: "售价",
   images: "商品图片",
   ebay_aspects: "类目属性",
+  fen95_properties: "95分属性",
 }
 
 /** 把后端下发的变更字段翻译成中文，用于「待同步」提示。 */

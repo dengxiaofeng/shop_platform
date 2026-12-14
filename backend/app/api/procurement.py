@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
@@ -58,6 +59,10 @@ PROCUREMENT_STATUS_LABELS = {
     "received": "已入库",
     "cancelled": "已取消",
 }
+
+# 95分 类目属性在进程内缓存 10 分钟：属性定义很少变化，避免每次打开采购弹窗都调远程接口
+_FEN95_PROPERTY_CACHE: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+_FEN95_PROPERTY_TTL = 600
 EDITABLE_STATUSES = {"draft", "ordered"}
 CREATE_STATUSES = {"draft", "ordered"}
 PAGE_SIZE = 20
@@ -193,6 +198,34 @@ def _apply_ebay_aspects(product: Product, profile: dict) -> None:
     product.attributes = attrs
 
 
+def _apply_fen95_properties(product: Product, profile: dict) -> None:
+    """把采购表单填写的 95分 类目属性写入 attributes.fen95_publish.properties，挂售时默认带出。"""
+    raw = profile.get("fen95_properties")
+    if not isinstance(raw, dict):
+        return
+    cleaned: dict[str, str] = {}
+    for property_id, value in raw.items():
+        try:
+            key = str(int(property_id))
+        except (TypeError, ValueError):
+            continue
+        text = str(value or "").strip()[:512]
+        if key and text:
+            cleaned[key] = text
+    attrs = dict(product.attributes or {})
+    publish = attrs.get("fen95_publish")
+    publish = dict(publish) if isinstance(publish, dict) else {}
+    if cleaned:
+        publish["properties"] = cleaned
+    else:
+        publish.pop("properties", None)
+    if publish:
+        attrs["fen95_publish"] = publish
+    else:
+        attrs.pop("fen95_publish", None)
+    product.attributes = attrs
+
+
 def _parse_image_keys(raw: Any) -> tuple[list[str], str | None]:
     """解析先上传图片的对象键列表（数组或 JSON 字符串），去重且保序。"""
     if raw in (None, ""):
@@ -260,6 +293,7 @@ def _sync_procurement_product(
         if profile.get("category_id") in (None, "") and not _clip_text(profile.get("category"), 128):
             product.category_id = None
         _apply_ebay_aspects(product, profile)
+        _apply_fen95_properties(product, profile)
     sku = db.session.get(ProductSku, order.sku_id) if order.sku_id else None
     if sku is not None:
         sku.cost_price = order.unit_cost
@@ -378,6 +412,7 @@ def _create_product_from_image(
     apply_product_profile(product, profile)
     if profile:
         _apply_ebay_aspects(product, profile)
+        _apply_fen95_properties(product, profile)
     return product, sku, None
 
 
@@ -509,6 +544,78 @@ def register_procurement_routes(bp: Blueprint) -> None:
             translate_aspect=(request.args.get("translate_aspect") or "").strip()[:128] or None,
         )
         return ok(payload)
+
+    @bp.get("/procurements/fen95-attributes")
+    @permission_required("menu.procurement", "product.create", mode="any")
+    def procurement_fen95_attributes():
+        """按本地类目（code=fen95-<id>）加载 95分 叶子类目属性，供采购表单录入 property_list。"""
+        from app.adapters import get_adapter
+        from app.services.order_sync import get_fen95_account
+
+        category_id = request.args.get("category_id", type=int)
+        if not category_id:
+            return fail("category_id 必填", 42201, 422)
+        category = db.session.get(ProductCategory, category_id)
+        if category is None:
+            return fail("类目不存在", 40400, 404)
+
+        def _fen95_remote_id(cat: ProductCategory | None) -> int | None:
+            code = str(cat.code or "") if cat is not None else ""
+            if not code.startswith("fen95-"):
+                return None
+            try:
+                return int(code[6:])
+            except ValueError:
+                return None
+
+        # 本地类目本身即 95分 叶子类目（二级）；只选到一级类目时退到父级
+        child_id = _fen95_remote_id(category)
+        if child_id is None and category.parent_id:
+            child_id = _fen95_remote_id(db.session.get(ProductCategory, category.parent_id))
+        if child_id is None:
+            return ok({"child_category_id": None, "list": [], "warning": "当前类目未映射 95分类目，无法加载 95分属性"})
+
+        cached = _FEN95_PROPERTY_CACHE.get(child_id)
+        if cached is not None and (time.monotonic() - cached[0]) < _FEN95_PROPERTY_TTL:
+            return ok({"child_category_id": child_id, "list": cached[1], "warning": None})
+
+        account = get_fen95_account()
+        if account is None:
+            return ok({"child_category_id": child_id, "list": [], "warning": "没有可用的 95分 店铺，无法加载 95分属性"})
+        result = get_adapter("fen95").query_category_properties(account, child_id)
+        if not result.get("success"):
+            return ok({"child_category_id": child_id, "list": [], "warning": str(result.get("message") or "95分属性加载失败")})
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        raw_list = data.get("list") if isinstance(data.get("list"), list) else []
+        rows: list[dict[str, Any]] = []
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            try:
+                property_id = int(item.get("id"))
+            except (TypeError, ValueError):
+                continue
+            try:
+                property_type = int(item.get("property_type") or 0)
+            except (TypeError, ValueError):
+                property_type = 0
+            try:
+                is_required = int(item.get("is_required") or 0)
+            except (TypeError, ValueError):
+                is_required = 0
+            # value_options 为英文逗号分割（兼容中文逗号），拆成数组供前端直接渲染候选值
+            options = [part.strip() for part in str(item.get("value_options") or "").replace("，", ",").split(",") if part.strip()]
+            rows.append(
+                {
+                    "id": property_id,
+                    "name": str(item.get("name") or "").strip(),
+                    "property_type": property_type,
+                    "value_options": options,
+                    "is_required": 1 if is_required == 1 else 0,
+                }
+            )
+        _FEN95_PROPERTY_CACHE[child_id] = (time.monotonic(), rows)
+        return ok({"child_category_id": child_id, "list": rows, "warning": None})
 
     @bp.get("/procurements")
     @permission_required("menu.procurement")

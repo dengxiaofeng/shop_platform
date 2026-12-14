@@ -631,6 +631,7 @@ def _register_catalog(bp: Blueprint) -> None:
         for product, brand_name, category_name in rows:
             attributes = product.attributes or {}
             source_record = attributes.get("source_record") if isinstance(attributes.get("source_record"), dict) else {}
+            fen95_publish = attributes.get("fen95_publish") if isinstance(attributes.get("fen95_publish"), dict) else {}
             platform_status = attributes.get("platform_status")
             platform_sku = attributes.get("platform_sku") or source_record.get("sku")
             sku = skus.get(product.id)
@@ -653,6 +654,7 @@ def _register_catalog(bp: Blueprint) -> None:
                 "sku_id": sku.id if sku is not None else None,
                 "sku_code": sku.sku_code if sku is not None else None,
                 "source_sku": platform_sku if isinstance(platform_sku, str) and platform_sku.strip() else None,
+                "fen95_properties": fen95_publish.get("properties") if isinstance(fen95_publish.get("properties"), dict) else {},
                 "cost_price": str(sku.cost_price) if sku is not None else None,
                 "sale_price": str(sku.sale_price) if sku is not None else None,
                 "currency": sku.currency if sku is not None else None,
@@ -1029,6 +1031,32 @@ def _register_catalog(bp: Blueprint) -> None:
                 attributes.pop("ebay_publish", None)
             updated_fields.append("ebay_aspects")
 
+        if "fen95_properties" in body:
+            raw_properties = body["fen95_properties"]
+            if not isinstance(raw_properties, dict) or len(raw_properties) > 100:
+                return fail("95分属性格式无效", 42201, 422)
+            cleaned_properties: dict[str, str] = {}
+            for property_id, raw_value in raw_properties.items():
+                try:
+                    key = str(int(property_id))
+                except (TypeError, ValueError):
+                    return fail("95分属性格式无效", 42201, 422)
+                if not isinstance(raw_value, str) or len(raw_value) > 512:
+                    return fail("95分属性格式无效", 42201, 422)
+                if raw_value.strip():
+                    cleaned_properties[key] = raw_value.strip()
+            fen95_publish = attributes.get("fen95_publish")
+            fen95_publish = dict(fen95_publish) if isinstance(fen95_publish, dict) else {}
+            if cleaned_properties:
+                fen95_publish["properties"] = cleaned_properties
+            else:
+                fen95_publish.pop("properties", None)
+            if fen95_publish:
+                attributes["fen95_publish"] = fen95_publish
+            else:
+                attributes.pop("fen95_publish", None)
+            updated_fields.append("fen95_properties")
+
         for key, model_cls, label in (
             ("brand_id", ProductBrand, "品牌"),
             ("category_id", ProductCategory, "类目"),
@@ -1200,6 +1228,7 @@ def _register_catalog(bp: Blueprint) -> None:
         source_record = attributes.get("source_record") or {}
         source_detail = attributes.get("source_detail") or {}
         ebay_publish = attributes.get("ebay_publish") if isinstance(attributes.get("ebay_publish"), dict) else {}
+        fen95_publish = attributes.get("fen95_publish") if isinstance(attributes.get("fen95_publish"), dict) else {}
         source_ref = product.source_ref or ""
         platforms = {"share", "plums", "zgyp", "huimai", "eco"}
         origin = next((platform for platform in platforms if source_ref.startswith(f"django_luxury:{platform}:")), "owned")
@@ -1260,6 +1289,7 @@ def _register_catalog(bp: Blueprint) -> None:
             "source_url": source_record.get("source_url"),
             "details": attributes.get("detail_attributes") or source_detail.get("attributes") or {},
             "ebay_aspects": ebay_publish.get("aspects") if isinstance(ebay_publish.get("aspects"), dict) else {},
+            "fen95_properties": fen95_publish.get("properties") if isinstance(fen95_publish.get("properties"), dict) else {},
             "maintenance": source_detail.get("maintenance"),
             "inspection_details": source_detail.get("inspection_details"),
             "inspected_at": source_detail.get("inspected_at"),

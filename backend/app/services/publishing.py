@@ -58,7 +58,7 @@ LISTING_SYNC_FIELDS: dict[str, frozenset[str]] = {
             "ebay_aspects",
         }
     ),
-    "fen95": frozenset({"title", "brand_id", "category_id", "condition_grade", "sale_price"}),
+    "fen95": frozenset({"title", "brand_id", "category_id", "condition_grade", "sale_price", "fen95_properties"}),
     "hongbulin": frozenset({"title", "sale_price"}),
 }
 _DEFAULT_LISTING_SYNC_FIELDS = frozenset({"title", "brand_id", "category_id", "condition_grade", "sale_price"})
@@ -106,6 +106,16 @@ def _sync_aspects_fingerprint(product: Product) -> str:
         return str(aspects)
 
 
+def _sync_fen95_properties_fingerprint(product: Product) -> str:
+    attrs = product.attributes if isinstance(product.attributes, dict) else {}
+    publish = attrs.get("fen95_publish") if isinstance(attrs.get("fen95_publish"), dict) else {}
+    properties = publish.get("properties") if isinstance(publish.get("properties"), dict) else {}
+    try:
+        return json.dumps(properties, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(properties)
+
+
 def product_sync_snapshot(product: Product, sku: ProductSku | None = None) -> dict[str, Any]:
     """商品上架相关字段快照，用于编辑前后对比出真实发生变化的字段。"""
     if sku is None:
@@ -122,6 +132,7 @@ def product_sync_snapshot(product: Product, sku: ProductSku | None = None) -> di
         "defects": product.defects,
         "description": product.description,
         "ebay_aspects": _sync_aspects_fingerprint(product),
+        "fen95_properties": _sync_fen95_properties_fingerprint(product),
         "sale_price": str(sku.sale_price) if sku is not None else None,
     }
 

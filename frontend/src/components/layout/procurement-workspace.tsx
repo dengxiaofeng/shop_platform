@@ -38,6 +38,8 @@ type ProductDetail = {
   description: string | unknown
   sale_price: string | null
   ebay_aspects?: Record<string, string[] | string>
+  /** 已保存的 95分类目属性值：键为 95分属性 id */
+  fen95_properties?: Record<string, string>
   images?: { id: number; is_primary: boolean; url?: string | null }[]
   detail_images?: { url: string; label: string }[]
 }
@@ -148,6 +150,22 @@ type ProductProfile = {
 }
 
 type RecognitionField = { code: string; suggested_value: string | null }
+
+/** 95分 叶子类目属性（获取类目属性接口返回） */
+type Fen95Attribute = {
+  id: number
+  name: string
+  /** 0: 销售属性，1: 基础属性 */
+  property_type: number
+  value_options: string[]
+  is_required: number
+}
+
+type Fen95Attributes = {
+  child_category_id: number | null
+  list: Fen95Attribute[]
+  warning: string | null
+}
 type RecognitionPayload = {
   provider_mode: string
   error: string | null
@@ -703,9 +721,16 @@ export function ProcurementWorkspace() {
   const [catalogAttributes, setCatalogAttributes] = useState<CatalogAttributeRow[]>([])
   // 本地字段未覆盖的类目属性值（按 eBay 属性名存储，上架时写入 aspects）
   const [extraAspectValues, setExtraAspectValues] = useState<Record<string, string>>({})
+  // 95分类目属性（销售/基础属性）及其录入值，保存时写入 fen95_publish.properties
+  const [fen95Attributes, setFen95Attributes] = useState<Fen95Attribute[]>([])
+  const [fen95PropertyValues, setFen95PropertyValues] = useState<Record<string, string>>({})
+  const [fen95Warning, setFen95Warning] = useState("")
+  const fen95SeqRef = useRef(0)
+  // 商品属性区平台页签：eBay 动态属性与 95分类目属性分开展示
+  const [aspectTab, setAspectTab] = useState<"ebay" | "fen95">("ebay")
   const attributeSeqRef = useRef(0)
-  // 每次打开弹窗给每个属性预留 2 批自动补译额度（后端单批 30 个值），未翻完的列表下次弹窗继续
-  const aspectTranslateBudget = useRef(new Map<string, number>())
+  // 属性值补译的触发时间：同一属性 60 秒内最多触发一次，避免反复展开下拉堆积翻译请求
+  const aspectTranslateAt = useRef(new Map<string, number>())
 
   // 属性字段的可搜索候选：值来自类目关联出的 eBay 属性（含中文对照），最多展示 50 条
   const aspectValueLoaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
@@ -734,29 +759,30 @@ export function ProcurementWorkspace() {
     }
   }, [attributeFields])
 
-  // 展开属性下拉时按需补译该属性，并立即使用返回的中文选项。
+  // 展开属性下拉时按需补译该属性：下拉先用已有数据秒开，翻译在后台进行，完成后原地刷新；
+  // 后端单批最多 30 个值，长列表（如外部颜色 500+ 个值）随多次展开逐步补齐中文
   const dynamicAspectLoaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
     const loaders: Record<string, (query: string) => Promise<SearchableSelectOption[]>> = {}
     for (const row of catalogAttributes) {
       loaders[row.name] = async (query: string) => {
-        let values = row.values
+        const values = row.values
         const key = `${productDraft.categoryId}:${row.name}`
         const missingZh = !row.name_zh || values.some((item) => !item.value_zh)
-        const budget = aspectTranslateBudget.current.get(key) ?? 2
-        // 翻译失败的属性下次展开会重试；本次未翻完的值随下次展开或下次弹窗继续补
-        if (productDraft.categoryId && missingZh && budget > 0) {
-          aspectTranslateBudget.current.set(key, budget - 1)
-          try {
-            const params = new URLSearchParams({ category_id: productDraft.categoryId, translate_aspect: row.name })
-            const result = await api<CatalogAttributes>(`/procurements/catalog-attributes?${params}`)
-            if (result.code === 0 && result.data) {
-              const translated = result.data.attributes.find((item) => item.name === row.name)
-              if (translated) {
-                values = translated.values
-                setCatalogAttributes((current) => current.map((item) => (item.name === row.name ? translated : item)))
+        const lastAt = aspectTranslateAt.current.get(key) ?? 0
+        if (productDraft.categoryId && missingZh && Date.now() - lastAt > 60_000) {
+          aspectTranslateAt.current.set(key, Date.now())
+          void (async () => {
+            try {
+              const params = new URLSearchParams({ category_id: productDraft.categoryId, translate_aspect: row.name })
+              const result = await api<CatalogAttributes>(`/procurements/catalog-attributes?${params}`)
+              if (result.code === 0 && result.data) {
+                const translated = result.data.attributes.find((item) => item.name === row.name)
+                if (translated) {
+                  setCatalogAttributes((current) => current.map((item) => (item.name === row.name ? translated : item)))
+                }
               }
-            }
-          } catch { /* 翻译服务不可用时保留英文原值 */ }
+            } catch { /* 翻译服务不可用时保留英文原值 */ }
+          })()
         }
         const text = query.trim()
         const lowered = text.toLowerCase()
@@ -773,6 +799,22 @@ export function ProcurementWorkspace() {
     }
     return loaders
   }, [catalogAttributes, productDraft.categoryId])
+
+  // 95分属性的候选值 loader：候选项直接来自属性定义的 value_options，不受 eBay 翻译影响
+  const fen95Loaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
+    const loaders: Record<string, (query: string) => Promise<SearchableSelectOption[]>> = {}
+    for (const row of fen95Attributes) {
+      const options = row.value_options
+      loaders[String(row.id)] = async (query: string) => {
+        const text = query.trim()
+        return options
+          .filter((option) => !text || option.includes(text))
+          .slice(0, 50)
+          .map((option) => ({ value: option, label: option }))
+      }
+    }
+    return loaders
+  }, [fen95Attributes])
 
   // 类目属性尚未映射的本地商品资料字段（作为补充项展示）
   const leftoverLocalFields = useMemo(() => {
@@ -917,6 +959,28 @@ export function ProcurementWorkspace() {
     productDraft.specification,
     productDraft.conditionGrade,
   ])
+
+  // 类目变化时加载 95分类目属性（销售/基础属性），供采购表单录入并在挂售时默认带出
+  useEffect(() => {
+    if (!dialogOpen || !productDraft.categoryId) {
+      setFen95Attributes([])
+      setFen95Warning("")
+      return
+    }
+    const seq = fen95SeqRef.current + 1
+    fen95SeqRef.current = seq
+    const timer = window.setTimeout(() => {
+      void api<Fen95Attributes>(`/procurements/fen95-attributes?category_id=${encodeURIComponent(productDraft.categoryId)}`)
+        .then((result) => {
+          if (fen95SeqRef.current !== seq) return
+          if (result.code !== 0 || !result.data) return
+          setFen95Attributes(result.data.list ?? [])
+          setFen95Warning(result.data.warning || "")
+        })
+        .catch(() => {})
+    }, 400)
+    return () => window.clearTimeout(timer)
+  }, [dialogOpen, productDraft.categoryId])
 
   const loadProductOptions = useCallback(async (search: string) => {
     const params = new URLSearchParams()
@@ -1077,8 +1141,11 @@ export function ProcurementWorkspace() {
     setAttributeNote("")
     setCatalogAttributes([])
     setExtraAspectValues({})
+    setFen95Attributes([])
+    setFen95PropertyValues({})
+    setFen95Warning("")
     attributeSeqRef.current += 1
-    aspectTranslateBudget.current.clear()
+    aspectTranslateAt.current.clear()
     clearCreateImage()
     clearDetailImages()
   }
@@ -1474,7 +1541,7 @@ export function ProcurementWorkspace() {
 
   async function openEdit(row: ProcurementRow) {
     const result = await api<ProductDetail>(`/products/${row.product_id}`)
-    aspectTranslateBudget.current.clear()
+    aspectTranslateAt.current.clear()
     const supportedCurrency = row.currency === "CNY" || row.currency === "USD"
     setEditing(row)
     setEditProductLoaded(result.code === 0 && Boolean(result.data))
@@ -1509,6 +1576,8 @@ export function ProcurementWorkspace() {
       }
     }
     setExtraAspectValues(storedAspects)
+    // 回填已保存的 95分类目属性值（保存时写入 fen95_publish.properties）
+    setFen95PropertyValues(product?.fen95_properties ?? {})
     setProductDraft(product ? {
       categoryId: product.category_id ? String(product.category_id) : "",
       brandId: product.brand_id ? String(product.brand_id) : "",
@@ -1540,7 +1609,10 @@ export function ProcurementWorkspace() {
     setAttributeFields({})
     setCatalogAttributes([])
     setExtraAspectValues({})
-    aspectTranslateBudget.current.clear()
+    // 95分属性随类目变化，旧值对应的是旧类目的属性 id，直接清空
+    setFen95Attributes([])
+    setFen95PropertyValues({})
+    aspectTranslateAt.current.clear()
   }
 
   function handleSupplierChange(value: string) {
@@ -1624,6 +1696,12 @@ export function ProcurementWorkspace() {
       const value = (extraAspectValues[row.name] || "").trim()
       if (value) ebayAspectValues[row.name] = value
     }
+    // 95分类目属性：只提交非空值，键为 95分属性 id
+    const fen95Values: Record<string, string> = {}
+    for (const [propertyId, value] of Object.entries(fen95PropertyValues)) {
+      const text = value.trim()
+      if (text) fen95Values[propertyId] = text
+    }
     const profile = editing && !editProductLoaded ? null : {
       ...createProfile,
       brand_id: productDraft.brandId ? Number(productDraft.brandId) : null,
@@ -1641,6 +1719,7 @@ export function ProcurementWorkspace() {
       description: productDraft.description.trim() || null,
       sale_price: productDraft.salePrice.trim() || null,
       ebay_aspects: Object.keys(ebayAspectValues).length ? ebayAspectValues : undefined,
+      fen95_properties: Object.keys(fen95Values).length ? fen95Values : undefined,
       recognized: Boolean(createProfile),
     }
     const body = {
@@ -2346,8 +2425,28 @@ export function ProcurementWorkspace() {
 
             {productDraft.categoryId ? (
             <div className="space-y-4">
-              <h3 className="border-b pb-2 text-sm font-semibold">商品属性</h3>
-              <div className="grid gap-4 sm:grid-cols-2">
+              <h3 className="text-sm font-semibold">商品属性</h3>
+              <div role="tablist" aria-label="商品属性平台" className="flex gap-4 border-b text-sm">
+                {([["ebay", "eBay"], ["fen95", "95分"]] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={aspectTab === key}
+                    onClick={() => setAspectTab(key)}
+                    className={cn(
+                      "-mb-px border-b-2 pb-2 transition-colors",
+                      aspectTab === key
+                        ? "border-foreground font-medium text-foreground"
+                        : "border-transparent text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {aspectTab === "ebay" ? (
+                <div className="grid gap-4 sm:grid-cols-2">
                   {catalogAttributes.length ? (
                     <>
                       {/* 类目动态属性：字段、候选值与需求等级均随 eBay 类目变化 */}
@@ -2402,6 +2501,59 @@ export function ProcurementWorkspace() {
                       ) : null}
                     </>
                   )}
+                </div>
+              ) : fen95Attributes.length ? (
+                <div className="space-y-3">
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    {fen95Attributes.map((row) => {
+                      const optionLoader = fen95Loaders[String(row.id)]
+                      return (
+                        <div key={row.id} className="space-y-2">
+                          <Label htmlFor={`procurement-fen95-${row.id}`}>
+                            {row.name}
+                            {row.is_required === 1 ? <span className="ml-0.5 text-red-500">*</span> : null}
+                            <span className="ml-1 text-[10px] font-normal text-muted-foreground">
+                              {row.property_type === 0 ? "销售属性" : "基础属性"}
+                            </span>
+                          </Label>
+                          {optionLoader ? (
+                            <SearchableSelect
+                              id={`procurement-fen95-${row.id}`}
+                              value={fen95PropertyValues[String(row.id)] ?? ""}
+                              onValueChange={(value) =>
+                                setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: value }))
+                              }
+                              placeholder={`选择或输入${row.name}`}
+                              searchPlaceholder="搜索属性值，或直接输入"
+                              loadOptions={optionLoader}
+                              allowCustom
+                              emptyText="无匹配值，输入后回车保留"
+                            />
+                          ) : (
+                            <Input
+                              id={`procurement-fen95-${row.id}`}
+                              value={fen95PropertyValues[String(row.id)] ?? ""}
+                              placeholder="多个值用英文逗号分隔"
+                              onChange={(event) =>
+                                setFen95PropertyValues((current) => ({
+                                  ...current,
+                                  [String(row.id)]: event.target.value,
+                                }))
+                              }
+                            />
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                  {fen95Warning ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null}
+                </div>
+              ) : (
+                <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>
+                  {fen95Warning || "当前类目暂无 95分属性"}
+                </p>
+              )}
+              <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-2">
                     <Label htmlFor="procurement-condition">成色等级</Label>
                     <FilterSelect

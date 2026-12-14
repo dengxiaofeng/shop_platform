@@ -41,6 +41,8 @@ type Product = {
   sale_price: string | null
   lifecycle_status: string
   description?: string | null
+  /** 已保存的 95分属性值（键为属性 id），挂售时作为默认值带出 */
+  fen95_properties?: Record<string, string>
 }
 type Products = { items: Product[]; total: number; page: number; page_size: number }
 type Listing = {
@@ -91,6 +93,7 @@ type ProductDetail = {
   lifecycle_status: string
   images?: { id: number }[]
   skus?: { id: number; sale_price: string; cost_price: string; code?: string }[]
+  fen95_properties?: Record<string, string>
 }
 
 type ListingDraft = {
@@ -225,7 +228,7 @@ function emptyListingDraft(product: Product, partial?: Partial<ListingDraft>): L
     descriptionZh: "",
     brandEn: product.brand?.trim() || "",
     listingImageUrls: [],
-    fen95Properties: {},
+    fen95Properties: { ...(product.fen95_properties ?? {}) },
     ebayCategoryId: "",
     ebayCategoryLabel: "",
     ebayAspects: {},
@@ -279,6 +282,7 @@ function productFromDetail(detail: ProductDetail): Product {
     cost_price: sku?.cost_price ?? null,
     sale_price: sku?.sale_price ?? null,
     lifecycle_status: detail.lifecycle_status,
+    fen95_properties: detail.fen95_properties ?? {},
   }
 }
 
@@ -905,7 +909,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               descriptionZh: "",
               brandEn: product.brand?.trim() || "",
               listingImageUrls: [],
-              fen95Properties: {},
+              fen95Properties: { ...(product.fen95_properties ?? {}) },
               ebayCategoryId: "",
               ebayCategoryLabel: "",
               ebayAspects: {},
