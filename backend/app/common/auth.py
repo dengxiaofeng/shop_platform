@@ -7,19 +7,27 @@ from app.services.access import get_user_access
 from app.services.tokens import decode_access_token
 
 
+def _request_access_token() -> str:
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        return header[7:].strip()
+    # <img src> 与下载链接无法自定义请求头，允许用查询参数携带访问令牌
+    return (request.args.get("access_token") or "").strip()
+
+
 def ensure_access():
     if getattr(g, "access_checked", False):
         return g.access, g.access_error
 
-    header = request.headers.get("Authorization", "")
-    if not header.startswith("Bearer "):
+    token = _request_access_token()
+    if not token:
         error = fail("未认证", 40100, 401)
         g.access_checked = True
         g.access = None
         g.access_error = error
         return None, error
 
-    status, payload = decode_access_token(header[7:].strip())
+    status, payload = decode_access_token(token)
     if status == "expired":
         error = fail("登录已过期", 40100, 401)
     elif status != "ok" or payload is None:

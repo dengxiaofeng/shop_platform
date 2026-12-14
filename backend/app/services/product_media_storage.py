@@ -193,6 +193,9 @@ def cos_object_key_for(object_key: str) -> str | None:
 
 
 def public_image_url(object_key: str) -> str | None:
+    """仅 cos: 前缀的对象有公开直链；本地对象没有可直连的公开地址。"""
+    if not is_cos_object_key(object_key):
+        return None
     cos_key = cos_object_key_for(object_key)
     base = _cos_public_base()
     if not cos_key or not base:
@@ -220,6 +223,20 @@ def cos_presigned_get_url(cos_key: str) -> str:
     )
 
 
+def _with_access_token(url: str) -> str:
+    """给需要登录的图片接口拼上当前请求的访问令牌，供 <img src> 直接加载。"""
+    if not has_request_context():
+        return url
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        return url
+    token = header[7:].strip()
+    if not token:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}access_token={quote(token, safe='')}"
+
+
 def product_image_access_url(product_id: int, image, *, absolute: bool = True) -> str | None:
     """管理端图片地址：COS 对象返回签名 URL（私有/公有桶均可预览），本地对象走后端代理。
 
@@ -244,6 +261,7 @@ def product_image_access_url(product_id: int, image, *, absolute: bool = True) -
     else:
         # 细节图不能复用 /image（该接口固定返回主图），按图片 id 精确取图
         path = f"/api/v1/products/{product_id}/images/{image_id}"
+    path = _with_access_token(path)
     if not absolute:
         return path
     base = _api_public_base()
