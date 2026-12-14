@@ -405,7 +405,6 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
   const canArchive = permissions.includes("product.archive")
   const showActions = isCatalog && (canEdit || canGoPublish || canShelfDown || canArchive)
   const title = listPage?.title ?? "全部商品"
-  const subtitle = listPage?.description ?? "查看已同步的商品资料与状态。"
 
   useEffect(() => {
     if (!isCatalog) return
@@ -581,7 +580,6 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
   return <div className="min-w-0 space-y-4">
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{metrics.map((metric) => <div key={metric.label} className="rounded-lg border bg-card p-4"><p className="text-xs text-muted-foreground">{metric.label}</p><p className="mt-3 text-2xl font-semibold tabular-nums">{metric.value ?? "—"}</p></div>)}</div>
     <section className="min-w-0 w-full max-w-full overflow-hidden rounded-xl border bg-card shadow-xs">
-      <div className="border-b p-5"><h1 className="text-xl font-semibold tracking-tight">{title}</h1><p className="mt-1 text-sm text-muted-foreground">{subtitle}</p></div>
       {isCatalog ? <CatalogSubNav pathname={pathname} /> : null}
       <div className="flex flex-wrap items-center gap-2 border-b p-4">
         <div className="relative min-w-48 flex-1 sm:max-w-xs">

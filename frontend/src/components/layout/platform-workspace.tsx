@@ -785,7 +785,7 @@ export function PlatformWorkspace() {
         <div>
           <p className="text-xs font-medium text-muted-foreground">渠道与刊登</p>
           <h1 className="mt-1 text-2xl font-semibold tracking-tight">店铺账号</h1>
-          <p className="mt-2 text-sm text-muted-foreground">上架前先确认目标平台、店铺授权和发布方式。</p>
+          {/* <p className="mt-2 text-sm text-muted-foreground">上架前先确认目标平台、店铺授权和发布方式。</p> */}
         </div>
         <Link href="/publishing" className="inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm hover:bg-muted">
           前往多平台挂售
@@ -821,7 +821,7 @@ export function PlatformWorkspace() {
             <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
               <div>
                 <h2 className="text-sm font-semibold">店铺列表</h2>
-                <p className="mt-1 text-xs text-muted-foreground">仅显示实际接入的店铺，不展示授权密钥。</p>
+                {/* <p className="mt-1 text-xs text-muted-foreground">仅显示实际接入的店铺，不展示授权密钥。</p> */}
               </div>
               {canAuthorize ? (
                 <Button type="button" size="sm" variant="outline" onClick={openCreateAccount}>
