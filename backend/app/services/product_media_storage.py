@@ -221,20 +221,29 @@ def cos_presigned_get_url(cos_key: str) -> str:
 
 
 def product_image_access_url(product_id: int, image, *, absolute: bool = True) -> str | None:
-    """管理端图片地址：COS 对象默认返回签名 URL（私有/公有桶均可预览）。"""
+    """管理端图片地址：COS 对象返回签名 URL（私有/公有桶均可预览），本地对象走后端代理。
+
+    仅凭 cos: 对象键前缀判断真实存储位置：无前缀的本地图片即使已配置 COS 也不能
+    生成 COS 地址，否则会指向不存在的对象导致裂图（本地存储模式下图片并未上传 COS）。
+    """
     if image is None:
         return None
-    cos_key = cos_object_key_for(image.object_key)
-    if cos_key and _cos_configured():
+    if is_cos_object_key(image.object_key) and _cos_configured():
+        cos_key = cos_object_key_for(image.object_key)
         mode = str(_cos_block().get("admin_url_mode") or "presigned").strip().lower()
-        if mode == "public" and cos_public_read_enabled():
-            ref_key = image.object_key if is_cos_object_key(image.object_key) else f"{COS_OBJECT_KEY_PREFIX}{cos_key}"
-            public_url = public_image_url(ref_key)
-            if public_url:
-                return public_url
-        if mode != "api":
-            return cos_presigned_get_url(cos_key)
-    path = f"/api/v1/products/{product_id}/image"
+        if cos_key:
+            if mode == "public" and cos_public_read_enabled():
+                public_url = public_image_url(image.object_key)
+                if public_url:
+                    return public_url
+            if mode != "api":
+                return cos_presigned_get_url(cos_key)
+    image_id = getattr(image, "id", None)
+    if image_id is None:
+        path = f"/api/v1/products/{product_id}/image"
+    else:
+        # 细节图不能复用 /image（该接口固定返回主图），按图片 id 精确取图
+        path = f"/api/v1/products/{product_id}/images/{image_id}"
     if not absolute:
         return path
     base = _api_public_base()
@@ -510,7 +519,7 @@ def make_product_image_response(image, *, cache_control: str, public: bool = Fal
     if image is None:
         return None
     mime = image.mime_type or "image/jpeg"
-    if public:
+    if public and is_cos_object_key(image.object_key):
         public_url = public_image_url(image.object_key)
         if public_url:
             response = redirect(public_url, 302)

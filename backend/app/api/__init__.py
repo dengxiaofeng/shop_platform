@@ -844,7 +844,7 @@ def _register_catalog(bp: Blueprint) -> None:
         return response
 
     @bp.get("/products/<int:product_id>/images/<int:image_id>")
-    @permission_required("menu.products")
+    @permission_required("menu.products", "menu.procurement", mode="any")
     def product_gallery_image(product_id: int, image_id: int):
         image = db.session.scalar(select(ProductImage).where(ProductImage.id == image_id, ProductImage.product_id == product_id))
         return serve_product_image(image)
