@@ -21,6 +21,11 @@ const nextConfig: NextConfig = {
         source: "/api/v1/:path*",
         destination: `${apiProxyTarget}/api/v1/:path*`,
       },
+      // 本地存储的商品图（生产由 nginx /media/ 直连后端，本地 dev 由 Next 代传保持同源）
+      {
+        source: "/media/:path*",
+        destination: `${apiProxyTarget}/media/:path*`,
+      },
     ];
   },
   turbopack: {

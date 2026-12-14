@@ -45,6 +45,12 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD 未设置}
     volumes:
       - minio_data:/data
+    networks:
+      default:
+      # 加入 zhenxuan-nginx 所在网络，nginx 反代 /media/product-images/ 到本服务
+      edge:
+        aliases:
+          - shop-platform-minio
 
   minio-init:
     image: mirror.ccs.tencentyun.com/minio/mc:latest
@@ -54,6 +60,7 @@ services:
       /bin/sh -c "
       until mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD}; do sleep 1; done;
       mc mb -p local/shop-platform || true;
+      mc anonymous set download local/shop-platform || true;
       exit 0;
       "
 

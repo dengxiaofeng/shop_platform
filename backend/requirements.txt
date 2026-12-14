@@ -12,3 +12,4 @@ croniter>=2.0.0
 PyJWT>=2.10.0
 gunicorn>=23.0.0
 cos-python-sdk-v5>=1.9.30
+boto3>=1.35

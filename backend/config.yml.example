@@ -38,11 +38,29 @@ s3:
   bucket: shop-platform
   region: us-east-1
 
-# 商品主图：本地目录与腾讯云 COS（密钥仅写在 config.yml，勿提交仓库）
+# 商品主图：本地目录、腾讯云 COS 与 MinIO（密钥仅写在 config.yml，勿提交仓库）
 product_media:
   # 首次安装默认值；运行后在「系统设置 → 上传与图片 → upload.product_storage」维护
-  driver: both
+  driver: minio
   # local_root: backend/media/product-images
+  # 历史本地键图片的站点直链前缀；留空则挂售/描述模板拿不到本地图的绝对 URL
+  # local_public_base_url: https://your-domain.example/media/product-images
+  # MinIO 对象存储（S3 兼容，docker compose 栈内置 minio 服务）
+  # 生产：endpoint 用容器名 http://minio:9000，public_base_url 配站点 nginx
+  # 反代前缀（location /media/product-images/ → minio:9000/shop-platform/product-images/）
+  minio:
+    endpoint: http://127.0.0.1:9000
+    access_key: minioadmin
+    secret_key: replace_with_minio_root_password
+    bucket: shop-platform
+    region: us-east-1
+    key_prefix: product-images/
+    # 本地开发直连 MinIO；生产配为 https://your-domain.example/media/product-images
+    # public_base_url: http://127.0.0.1:9000/shop-platform
+    public_read: true
+    # 管理端 image_url：public（公开桶直链）| presigned（私有桶签名）| api（后端代理）
+    admin_url_mode: public
+    presigned_expires: 7200
   cos:
     secret_id: replace_with_tencent_secret_id
     secret_key: replace_with_tencent_secret_key

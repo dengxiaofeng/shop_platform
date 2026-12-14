@@ -65,6 +65,30 @@ def register_blueprints(app: Flask) -> None:
     _register_stubs(bp)
     _register_webhooks(bp)
     app.register_blueprint(bp, url_prefix="/api/v1")
+    _register_public_product_media(app)
+
+
+def _register_public_product_media(app: Flask) -> None:
+    """本地商品图静态路由（/media/product-images/<relative>）。
+
+    生产环境由站点 nginx 直接 alias 上传目录（/opt/shop_platform/backend/media），
+    请求不会到达本路由；这里保留仅为本地开发兜底（Next dev 无法直接读文件系统，
+    /media rewrite 到此）与异常回退。文件名是内容哈希、不可枚举；COS 图片不走本路由。
+    """
+    from flask import send_from_directory
+
+    from app.services.product_media_storage import local_media_root
+
+    media_bp = Blueprint("public_product_media", __name__, url_prefix="/media/product-images")
+
+    @media_bp.get("/<path:relative>")
+    def product_media_file(relative: str):
+        response = send_from_directory(local_media_root(), relative, conditional=True)
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    app.register_blueprint(media_bp)
 
 
 def _category_subtree_ids(root_id: int) -> list[int]:
