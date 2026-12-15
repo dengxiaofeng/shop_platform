@@ -14,6 +14,7 @@ import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { useConfirm } from "@/components/layout/confirm-provider"
 import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
 import { usePermissions } from "@/components/layout/permissions-context"
+import { ENTRY_TEXTAREA_CLASS } from "@/components/layout/product-entry-ui"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { FilterSelect } from "@/components/ui/filter-select"
@@ -89,7 +90,46 @@ type Fen95ListingFields = Fen95PublicApi & {
   [key: string]: unknown
 }
 
+type WechatMpSpecItem = { label: string; value: string }
+
+type WechatMpListingFields = {
+  title?: string
+  price?: string | number
+  cover?: string
+  images?: string[]
+  brand_id?: number | null
+  brand_name?: string
+  category_id?: string
+  category_name?: string
+  series_id?: string
+  series_name?: string
+  condition?: string
+  specs?: WechatMpSpecItem[]
+  accessories?: string
+  care_note?: string
+  defects?: string
+  material?: string
+  size?: string
+  authenticated?: boolean | null
+}
+
+/** 品牌关联的小程序款式库（来自小程序开放接口） */
+type MiniprogramSeriesResult = {
+  brand_id: number
+  miniprogram_brand: { id: string; name: string } | null
+  list: { id: string; name: string }[]
+  warning: string
+}
+
+/** 小程序商城后台的成色等级（Rank）选项 */
+const WECHAT_MP_CONDITION_OPTIONS = ["9.8", "9.5", "9.0", "8.5"] as const
+/** 小程序商品款式未选时的默认选项（不关联款式） */
+const MP_SERIES_NONE_LABEL = "暂不关联款式"
+/** 小程序商城后台预置的规格参数项 */
+const WECHAT_MP_PRESET_SPECS = ["颜色", "材质", "尺寸", "序列号", "生产年份"] as const
+
 const MAX_FEN95_LISTING_IMAGES = 15
+const MAX_WECHAT_MP_LISTING_IMAGES = 20
 
 type Fen95EditState = {
   listing: Listing
@@ -100,6 +140,26 @@ type Fen95EditState = {
   publicValues: Fen95PublicValues
   /** 95分类目属性（销售属性/基础属性）填写值，key 为属性 id */
   propertyValues: Record<string, string>
+}
+
+type WechatMpEditState = {
+  listing: Listing
+  title: string
+  price: string
+  cover: string
+  images: string[]
+  brandId: string
+  brandName: string
+  categoryName: string
+  seriesId: string
+  seriesName: string
+  condition: string
+  specs: WechatMpSpecItem[]
+  accessories: string
+  careNote: string
+  defects: string
+  material: string
+  size: string
 }
 
 type Listing = {
@@ -131,6 +191,11 @@ type Listing = {
   /** 95分是否允许修改信息（已下架 / 审核中退回修改） */
   fen95_editable?: boolean
   fen95_edit_label?: string
+  /** 小程序最近一次挂售使用的字段快照（修改信息表单回填） */
+  wechat_mp_fields?: WechatMpListingFields
+  /** 小程序是否允许修改信息（在售 / 已下架） */
+  wechat_mp_editable?: boolean
+  wechat_mp_edit_label?: string
   published_at?: string | null
   delisted_at?: string | null
   last_error?: string | null
@@ -359,6 +424,15 @@ function listingFen95Editable(item: Listing) {
   if (item.platform_code !== "fen95") return false
   if (listingIsInactive(item) || listingFen95Returned(item)) return true
   return Boolean(item.fen95_editable)
+}
+
+function listingWechatMpEditable(item: Listing) {
+  return item.platform_code === "wechat_mp" && Boolean(item.wechat_mp_editable)
+}
+
+function listingWechatMpEditLabel(item: Listing) {
+  if (item.wechat_mp_edit_label) return item.wechat_mp_edit_label
+  return listingIsInactive(item) ? "已下架" : "在售"
 }
 
 function listingFen95EditLabel(item: Listing) {
@@ -825,6 +899,15 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [fen95EditPropertyLoading, setFen95EditPropertyLoading] = useState(false)
   const [fen95EditPropertyError, setFen95EditPropertyError] = useState("")
   const fen95EditRequestRef = useRef(0)
+  const [wechatEdit, setWechatEdit] = useState<WechatMpEditState | null>(null)
+  const [wechatEditSaving, setWechatEditSaving] = useState(false)
+  const [wechatEditUploading, setWechatEditUploading] = useState(false)
+  const [wechatEditError, setWechatEditError] = useState("")
+  const [wechatEditSeries, setWechatEditSeries] = useState<MiniprogramSeriesResult | null>(null)
+  const [wechatEditSeriesLoading, setWechatEditSeriesLoading] = useState(false)
+  const wechatEditSeriesSeqRef = useRef(0)
+  const [wechatEditCustomSpecOpen, setWechatEditCustomSpecOpen] = useState(false)
+  const [wechatEditCustomSpecName, setWechatEditCustomSpecName] = useState("")
   const [listPage, setListPage] = useState(1)
   const [listPageSize, setListPageSize] = useState(10)
   const [listQuery, setListQuery] = useState("")
@@ -844,6 +927,64 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   }, [debouncedQuery])
 
   const presetIdsKey = presetProductIds.join(",")
+
+  const wechatEditOpen = Boolean(wechatEdit)
+  const wechatEditBrandId = wechatEdit?.brandId || ""
+
+  // 修改弹窗打开 / 品牌变化时加载品牌关联的小程序款式库，供选择商品款式
+  useEffect(() => {
+    const seq = wechatEditSeriesSeqRef.current + 1
+    wechatEditSeriesSeqRef.current = seq
+    const timer = window.setTimeout(() => {
+      if (wechatEditSeriesSeqRef.current !== seq) return
+      if (!wechatEditOpen || !wechatEditBrandId) {
+        setWechatEditSeries(null)
+        setWechatEditSeriesLoading(false)
+        return
+      }
+      setWechatEditSeriesLoading(true)
+      void api<MiniprogramSeriesResult>(
+        `/procurements/miniprogram-series?brand_id=${encodeURIComponent(wechatEditBrandId)}`,
+      )
+        .then((result) => {
+          if (wechatEditSeriesSeqRef.current !== seq) return
+          setWechatEditSeries(result.code === 0 && result.data ? result.data : null)
+        })
+        .catch(() => {
+          if (wechatEditSeriesSeqRef.current === seq) setWechatEditSeries(null)
+        })
+        .finally(() => {
+          if (wechatEditSeriesSeqRef.current === seq) setWechatEditSeriesLoading(false)
+        })
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [wechatEditOpen, wechatEditBrandId])
+
+  const wechatEditSeriesOptions = useMemo(() => wechatEditSeries?.list ?? [], [wechatEditSeries])
+  const wechatEditSeriesLoader = useCallback(
+    async (query: string): Promise<SearchableSelectOption[]> => {
+      const text = query.trim().toLowerCase()
+      const items = wechatEditSeriesOptions
+        .filter((item) => !text || item.name.toLowerCase().includes(text) || item.id.toLowerCase().includes(text))
+        .slice(0, 50)
+        .map((item) => ({ value: item.id, label: item.name }))
+      // 未搜索或搜索命中时始终提供空值选项「暂不关联款式」
+      if (!text || MP_SERIES_NONE_LABEL.includes(text)) {
+        return [{ value: "", label: MP_SERIES_NONE_LABEL }, ...items]
+      }
+      return items
+    },
+    [wechatEditSeriesOptions],
+  )
+
+  // 小程序规格参数选项：预置规格 + 已添加的自定义规格
+  const wechatEditSpecLabels = useMemo(() => {
+    const labels: string[] = [...WECHAT_MP_PRESET_SPECS]
+    for (const item of wechatEdit?.specs ?? []) {
+      if (!labels.includes(item.label)) labels.push(item.label)
+    }
+    return labels
+  }, [wechatEdit?.specs])
 
   const loadListings = useCallback(() => {
     const params = new URLSearchParams({ page: String(listPage), page_size: String(listPageSize) })
@@ -1973,7 +2114,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     setFen95EditPropertyError("")
   }
 
-  async function uploadFen95EditImage(file: File): Promise<string> {
+  async function uploadListingImage(file: File): Promise<string> {
     const formData = new FormData()
     formData.append("image", file)
     const response = await apiForm<{ key: string; url: string }>("/media/images", formData)
@@ -1989,7 +2130,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     setFen95EditError("")
     try {
       if (target === "first") {
-        const url = await uploadFen95EditImage(selected[0])
+        const url = await uploadListingImage(selected[0])
         setFen95Edit((current) => (current ? { ...current, firstImg: url } : current))
         return
       }
@@ -2003,7 +2144,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       let failed = ""
       for (const file of batch) {
         try {
-          uploaded.push(await uploadFen95EditImage(file))
+          uploaded.push(await uploadListingImage(file))
         } catch (exc) {
           failed = exc instanceof Error ? exc.message : "图片上传失败"
           break
@@ -2154,6 +2295,286 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     }
   }
 
+  function openWechatMpEditDialog(item: Listing) {
+    const fields = item.wechat_mp_fields || {}
+    const rawImages = Array.isArray(fields.images)
+      ? Array.from(
+          new Set(
+            fields.images
+              .map((url) => String(url || "").trim())
+              .filter((url) => url.startsWith("https://")),
+          ),
+        )
+      : []
+    const rawCover = String(fields.cover || "").trim()
+    const cover = rawCover.startsWith("https://") ? rawCover : rawImages[0] || ""
+    const images = cover && !rawImages.includes(cover) ? [cover, ...rawImages] : rawImages
+    const priceRaw = fields.price ?? (item.price ?? "")
+    const priceNumber = Number(priceRaw)
+    const price =
+      priceRaw !== "" && priceRaw !== null && Number.isFinite(priceNumber) ? String(priceNumber) : ""
+    const specs = (Array.isArray(fields.specs) ? fields.specs : [])
+      .map((entry) => ({ label: String(entry?.label ?? "").trim(), value: String(entry?.value ?? "").trim() }))
+      .filter((entry) => entry.label && entry.value)
+    const brandIdValue = fields.brand_id
+    setWechatEdit({
+      listing: item,
+      title: String(fields.title || item.product_title || ""),
+      price,
+      cover,
+      images: images.slice(0, MAX_WECHAT_MP_LISTING_IMAGES),
+      brandId:
+        brandIdValue !== null && brandIdValue !== undefined && String(brandIdValue).trim() !== ""
+          ? String(brandIdValue)
+          : "",
+      brandName: String(fields.brand_name || "").trim(),
+      categoryName: String(fields.category_name || "").trim(),
+      seriesId: String(fields.series_id || "").trim(),
+      seriesName: String(fields.series_name || "").trim(),
+      condition: String(fields.condition || "").trim(),
+      specs,
+      accessories: String(fields.accessories || "").trim(),
+      careNote: String(fields.care_note || "").trim(),
+      defects: String(fields.defects || "").trim(),
+      material: String(fields.material || "").trim(),
+      size: String(fields.size || "").trim(),
+    })
+    setWechatEditCustomSpecOpen(false)
+    setWechatEditCustomSpecName("")
+    setWechatEditError("")
+  }
+
+  function closeWechatEditDialog() {
+    if (wechatEditSaving || wechatEditUploading) return
+    setWechatEdit(null)
+    setWechatEditError("")
+    setWechatEditCustomSpecOpen(false)
+    setWechatEditCustomSpecName("")
+  }
+
+  async function handleWechatEditUpload(selected: File[], target: "cover" | "images") {
+    if (!wechatEdit || !selected.length || wechatEditUploading) return
+    setWechatEditUploading(true)
+    setWechatEditError("")
+    try {
+      if (target === "cover") {
+        const url = await uploadListingImage(selected[0])
+        setWechatEdit((current) => (current ? { ...current, cover: url } : current))
+        return
+      }
+      const remain = MAX_WECHAT_MP_LISTING_IMAGES - wechatEdit.images.length
+      if (remain <= 0) {
+        setWechatEditError(`商品图最多 ${MAX_WECHAT_MP_LISTING_IMAGES} 张`)
+        return
+      }
+      const batch = selected.slice(0, remain)
+      const uploaded: string[] = []
+      let failed = ""
+      for (const file of batch) {
+        try {
+          uploaded.push(await uploadListingImage(file))
+        } catch (exc) {
+          failed = exc instanceof Error ? exc.message : "图片上传失败"
+          break
+        }
+      }
+      if (uploaded.length) {
+        setWechatEdit((current) => {
+          if (!current) return current
+          const merged = Array.from(new Set([...current.images, ...uploaded])).slice(
+            0,
+            MAX_WECHAT_MP_LISTING_IMAGES,
+          )
+          return { ...current, images: merged, cover: current.cover || merged[0] || "" }
+        })
+      }
+      if (failed) {
+        setWechatEditError(failed)
+      } else if (selected.length > batch.length) {
+        setWechatEditError(`商品图最多 ${MAX_WECHAT_MP_LISTING_IMAGES} 张，已忽略多余的图片`)
+      }
+    } catch (exc) {
+      setWechatEditError(exc instanceof Error ? exc.message : "图片上传失败")
+    } finally {
+      setWechatEditUploading(false)
+    }
+  }
+
+  function removeWechatEditImage(index: number) {
+    setWechatEdit((current) => {
+      if (!current) return current
+      const removed = current.images[index]
+      const nextImages = current.images.filter((_, cursor) => cursor !== index)
+      return {
+        ...current,
+        images: nextImages,
+        cover: current.cover === removed ? nextImages[0] || "" : current.cover,
+      }
+    })
+  }
+
+  function promoteWechatEditCover(url: string) {
+    setWechatEdit((current) => (current ? { ...current, cover: url } : current))
+  }
+
+  // 小程序规格参数：勾选 / 取消规格与填写规格值
+  function toggleWechatEditSpec(label: string) {
+    setWechatEdit((current) => {
+      if (!current) return current
+      if (current.specs.some((item) => item.label === label)) {
+        return { ...current, specs: current.specs.filter((item) => item.label !== label) }
+      }
+      return { ...current, specs: [...current.specs, { label, value: "" }] }
+    })
+  }
+
+  function updateWechatEditSpecValue(label: string, value: string) {
+    setWechatEdit((current) =>
+      current
+        ? { ...current, specs: current.specs.map((item) => (item.label === label ? { ...item, value } : item)) }
+        : current,
+    )
+  }
+
+  function addWechatEditCustomSpec() {
+    const label = wechatEditCustomSpecName.trim()
+    if (!label) return
+    setWechatEdit((current) => {
+      if (!current) return current
+      if (current.specs.some((item) => item.label === label)) return current
+      return { ...current, specs: [...current.specs, { label, value: "" }] }
+    })
+    setWechatEditCustomSpecName("")
+    setWechatEditCustomSpecOpen(false)
+  }
+
+  async function submitWechatEdit(event: FormEvent) {
+    event.preventDefault()
+    if (!wechatEdit || wechatEditSaving || wechatEditUploading) return
+    const title = wechatEdit.title.trim()
+    const priceNumber = Number(wechatEdit.price)
+    const validImages = Array.from(
+      new Set(wechatEdit.images.map((url) => url.trim()).filter((url) => url.startsWith("https://"))),
+    )
+    const cover = wechatEdit.cover.trim() || validImages[0] || ""
+    if (!title) {
+      setWechatEditError("请填写挂售标题")
+      return
+    }
+    if (!Number.isFinite(priceNumber) || priceNumber <= 0) {
+      setWechatEditError("请填写有效的售价（元）")
+      return
+    }
+    if (!cover.startsWith("https://")) {
+      setWechatEditError("主图须为 https:// 开头")
+      return
+    }
+    const orderedImages = Array.from(new Set([cover, ...validImages]))
+    if (orderedImages.length > MAX_WECHAT_MP_LISTING_IMAGES) {
+      setWechatEditError(`商品图最多 ${MAX_WECHAT_MP_LISTING_IMAGES} 张`)
+      return
+    }
+    const price = Math.round(priceNumber * 100) / 100
+    const normalizedSpecs = wechatEdit.specs
+      .map((item) => ({ label: item.label.trim(), value: item.value.trim() }))
+      .filter((item) => item.label && item.value)
+    setWechatEditSaving(true)
+    setWechatEditError("")
+    const listingId = wechatEdit.listing.id
+    try {
+      const result = await api<{
+        listing_id: number
+        remote_status: string
+        price?: string
+        title?: string
+        wechat_mp_fields?: WechatMpListingFields
+      }>("/platform-products/update-info", {
+        method: "POST",
+        body: JSON.stringify({
+          listing_id: listingId,
+          title,
+          price,
+          cover,
+          images: orderedImages,
+          condition: wechatEdit.condition,
+          material: wechatEdit.material.trim(),
+          size: wechatEdit.size.trim(),
+          defects: wechatEdit.defects.trim(),
+          accessories: wechatEdit.accessories.trim(),
+          care_note: wechatEdit.careNote.trim(),
+          specs: normalizedSpecs,
+          series_id: wechatEdit.seriesId,
+          series_name: wechatEdit.seriesId ? wechatEdit.seriesName : "",
+        }),
+      })
+      if (result.code !== 0) {
+        setWechatEditError(result.message || "修改商品信息失败")
+        return
+      }
+      const currentListing = wechatEdit.listing
+      const nextStatus = result.data?.remote_status || currentListing.remote_status
+      const editableStatus = ["active", "inactive", "delisted", "listed"].includes(nextStatus)
+      const nextPrice = result.data?.price ?? String(price)
+      const nextTitle = result.data?.title || title
+      const savedFields = result.data?.wechat_mp_fields
+      const nextFields: WechatMpListingFields =
+        savedFields && typeof savedFields === "object"
+          ? savedFields
+          : {
+              ...(currentListing.wechat_mp_fields || {}),
+              title: nextTitle,
+              price: nextPrice,
+              cover,
+              images: orderedImages,
+              condition: wechatEdit.condition,
+              specs: normalizedSpecs,
+              accessories: wechatEdit.accessories.trim(),
+              care_note: wechatEdit.careNote.trim(),
+              defects: wechatEdit.defects.trim(),
+              material: wechatEdit.material.trim(),
+              size: wechatEdit.size.trim(),
+              series_id: wechatEdit.seriesId,
+              series_name: wechatEdit.seriesId ? wechatEdit.seriesName : "",
+            }
+      setListings((current) =>
+        current
+          ? {
+              ...current,
+              items: current.items.map((row) =>
+                row.id === listingId
+                  ? {
+                      ...row,
+                      remote_status: nextStatus,
+                      price: nextPrice,
+                      last_error: null,
+                      needs_sync: false,
+                      sync_fields: [],
+                      sync_marked_at: null,
+                      wechat_mp_fields: nextFields,
+                      wechat_mp_editable: editableStatus,
+                      wechat_mp_edit_label:
+                        nextStatus === "inactive" || nextStatus === "delisted"
+                          ? "已下架"
+                          : editableStatus
+                            ? "在售"
+                            : "",
+                    }
+                  : row,
+              ),
+            }
+          : current,
+      )
+      setWechatEdit(null)
+      setWechatEditCustomSpecOpen(false)
+      setWechatEditCustomSpecName("")
+      toast.success(result.message || "小程序商品信息已修改并同步")
+    } catch {
+      setWechatEditError("修改商品信息失败，请检查网络连接")
+    } finally {
+      setWechatEditSaving(false)
+    }
+  }
+
   function renderListingActions(item: Listing) {
     const busy = listActingId === item.id
     const inactive = listingIsInactive(item)
@@ -2165,6 +2586,16 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         variant="outline"
         disabled={busy}
         onClick={() => openFen95EditDialog(item)}
+      >
+        修改信息
+      </Button>
+    ) : listingWechatMpEditable(item) ? (
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={busy}
+        onClick={() => openWechatMpEditDialog(item)}
       >
         修改信息
       </Button>
@@ -2218,11 +2649,11 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         <div>
           <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">渠道挂售</p>
           <h1 className="mt-1 font-serif text-2xl font-medium tracking-tight">{isRecords ? "挂售任务" : "多平台挂售"}</h1>
-          <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
+          {/* <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
             {isRecords
               ? "按店铺查看各渠道挂售状态与远端结果。"
               : "为每件商品按店铺分别配置文案与售价。国内渠道使用中文，eBay 须使用英文标题与描述。"}
-          </p>
+          </p> */}
         </div>
         {!isRecords ? (
           <Link
@@ -2245,7 +2676,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-sm font-semibold">全部挂售任务</h2>
-                <p className="mt-1 text-xs text-muted-foreground">期望状态与平台实际状态分列展示。</p>
+                {/* <p className="mt-1 text-xs text-muted-foreground">期望状态与平台实际状态分列展示。</p> */}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
@@ -3190,6 +3621,411 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                   </Button>
                   <Button type="submit" disabled={fen95EditSaving || fen95EditUploading}>
                     {fen95EditSaving ? "提交中…" : "提交修改并重新上架"}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(wechatEdit)}
+        onOpenChange={(open) => {
+          if (!open) closeWechatEditDialog()
+        }}
+      >
+        <DialogContent className="max-w-2xl gap-0 p-0">
+          {wechatEdit ? (
+            <>
+              <DialogHeader className="border-b p-5 pr-10 pb-4">
+                <DialogTitle>修改小程序商品信息</DialogTitle>
+                <DialogDescription>
+                  商品「{wechatEdit.listing.product_title}」当前为「
+                  {listingWechatMpEditLabel(wechatEdit.listing) || "在售"}
+                  」，提交后同步更新到微信小程序商城，不改变商品上下架状态。
+                </DialogDescription>
+              </DialogHeader>
+              <form onSubmit={submitWechatEdit} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+                {wechatEditError ? (
+                  <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
+                    {wechatEditError}
+                  </div>
+                ) : null}
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label htmlFor="wechat-edit-title">挂售标题</Label>
+                    <Input
+                      id="wechat-edit-title"
+                      value={wechatEdit.title}
+                      maxLength={255}
+                      placeholder="小程序挂售标题"
+                      onChange={(event) =>
+                        setWechatEdit((current) => (current ? { ...current, title: event.target.value } : current))
+                      }
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      不超过 255 个字符；商品编号 {wechatEdit.listing.external_listing_id || "—"}
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="wechat-edit-price">售价（元）</Label>
+                    <Input
+                      id="wechat-edit-price"
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      value={wechatEdit.price}
+                      onChange={(event) =>
+                        setWechatEdit((current) => (current ? { ...current, price: event.target.value } : current))
+                      }
+                    />
+                    <p className="text-[11px] text-muted-foreground">单位元，支持两位小数；同步时按分提交</p>
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>主图</Label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {wechatEdit.cover ? (
+                        <div className="size-24 overflow-hidden rounded-lg border bg-white">
+                          <Image
+                            src={wechatEdit.cover}
+                            alt="主图"
+                            width={96}
+                            height={96}
+                            unoptimized
+                            className="size-full object-cover"
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex size-24 items-center justify-center rounded-lg border border-dashed text-xs text-muted-foreground">
+                          未设置
+                        </div>
+                      )}
+                      <label
+                        className={cn(
+                          "flex size-24 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed bg-muted/20 text-xs text-muted-foreground hover:bg-muted/40",
+                          wechatEditUploading && "pointer-events-none opacity-50",
+                        )}
+                      >
+                        {wechatEditUploading ? <Loader2 className="size-5 animate-spin" /> : <ImagePlus className="size-5" />}
+                        <span>{wechatEdit.cover ? "替换主图" : "上传主图"}</span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          className="sr-only"
+                          disabled={wechatEditUploading}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0]
+                            event.target.value = ""
+                            if (file) void handleWechatEditUpload([file], "cover")
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      须为 https:// 公网可访问图片；可从下方商品图中点「设为主图」
+                    </p>
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <Label>商品图</Label>
+                      <span className="text-[11px] text-muted-foreground">
+                        {wechatEdit.images.length}/{MAX_WECHAT_MP_LISTING_IMAGES}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {wechatEdit.images.map((url, index) => {
+                        const isCover = url === wechatEdit.cover
+                        return (
+                          <div key={`${url}-${index}`} className="relative size-20 overflow-hidden rounded-lg border bg-white">
+                            <Image
+                              src={url}
+                              alt={`商品图 ${index + 1}`}
+                              width={80}
+                              height={80}
+                              unoptimized
+                              className="size-full object-cover"
+                            />
+                            {isCover ? (
+                              <span className="absolute left-0 top-0 bg-black/70 px-1.5 py-0.5 text-[10px] leading-none text-white">
+                                主图
+                              </span>
+                            ) : null}
+                            <button
+                              type="button"
+                              aria-label={`移除商品图 ${index + 1}`}
+                              disabled={wechatEditUploading}
+                              className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white disabled:opacity-40"
+                              onClick={() => removeWechatEditImage(index)}
+                            >
+                              ×
+                            </button>
+                            {!isCover ? (
+                              <button
+                                type="button"
+                                className="absolute inset-x-0 bottom-0 bg-black/60 py-0.5 text-[10px] leading-none text-white hover:bg-black/75"
+                                onClick={() => promoteWechatEditCover(url)}
+                              >
+                                设为主图
+                              </button>
+                            ) : null}
+                          </div>
+                        )
+                      })}
+                      <label
+                        className={cn(
+                          "flex size-20 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed bg-muted/20 text-xs text-muted-foreground hover:bg-muted/40",
+                          (wechatEditUploading || wechatEdit.images.length >= MAX_WECHAT_MP_LISTING_IMAGES) &&
+                            "pointer-events-none opacity-50",
+                        )}
+                      >
+                        {wechatEditUploading ? <Loader2 className="size-5 animate-spin" /> : <ImagePlus className="size-5" />}
+                        <span>上传</span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          multiple
+                          className="sr-only"
+                          disabled={wechatEditUploading || wechatEdit.images.length >= MAX_WECHAT_MP_LISTING_IMAGES}
+                          onChange={(event) => {
+                            const files = event.target.files ? Array.from(event.target.files) : []
+                            event.target.value = ""
+                            void handleWechatEditUpload(files, "images")
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      最多 {MAX_WECHAT_MP_LISTING_IMAGES} 张 https 图片；第一张作为封面；支持上传 JPG、PNG、WebP（可多选）
+                    </p>
+                  </div>
+                </div>
+                <div className="space-y-4 rounded-lg border bg-muted/20 p-4">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h3 className="text-sm font-semibold">商品属性</h3>
+                    <span className="text-[11px] text-muted-foreground">
+                      修改后随商品信息一并同步到小程序商城
+                    </span>
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    {wechatEdit.brandName || wechatEdit.categoryName ? (
+                      <div className="space-y-1 sm:col-span-2">
+                        <Label>品牌 / 类目</Label>
+                        <p className="text-sm text-muted-foreground">
+                          {[wechatEdit.brandName, wechatEdit.categoryName].filter(Boolean).join(" · ") || "—"}
+                        </p>
+                      </div>
+                    ) : null}
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="wechat-edit-series">商品款式</Label>
+                      <SearchableSelect
+                        id="wechat-edit-series"
+                        value={wechatEdit.seriesId}
+                        selectedLabel={wechatEdit.seriesName || undefined}
+                        emptyOptionLabel={wechatEdit.brandId ? MP_SERIES_NONE_LABEL : undefined}
+                        disabled={!wechatEdit.brandId || wechatEditSeriesLoading}
+                        placeholder={wechatEdit.brandId ? "搜索并选择品牌关联的款式" : "商品未关联品牌，无法选择款式"}
+                        searchPlaceholder="输入款式名称搜索"
+                        emptyText={wechatEditSeriesLoading ? "加载中…" : "该品牌暂无关联款式"}
+                        loadOptions={wechatEditSeriesLoader}
+                        onValueChange={(value) => {
+                          const matched = wechatEditSeriesOptions.find((item) => item.id === value)
+                          setWechatEdit((current) =>
+                            current
+                              ? {
+                                  ...current,
+                                  seriesId: value,
+                                  seriesName: value ? matched?.name ?? current.seriesName : "",
+                                }
+                              : current,
+                          )
+                        }}
+                      />
+                      {!wechatEdit.brandId ? (
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          款式数据来自商品品牌关联的小程序款式库，商品未关联品牌时不可选
+                        </p>
+                      ) : wechatEditSeriesLoading ? (
+                        <p className="flex items-center gap-1.5 text-[11px] leading-snug text-muted-foreground">
+                          <Loader2 className="size-3 animate-spin" aria-hidden />
+                          正在加载品牌款式…
+                        </p>
+                      ) : wechatEditSeries?.warning ? (
+                        <p className="text-[11px] leading-snug text-amber-600">{wechatEditSeries.warning}</p>
+                      ) : wechatEditSeriesOptions.length ? (
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          {wechatEditSeries?.miniprogram_brand?.name
+                            ? `来自小程序品牌「${wechatEditSeries.miniprogram_brand.name}」，共 ${wechatEditSeriesOptions.length} 个款式`
+                            : `共 ${wechatEditSeriesOptions.length} 个款式`}
+                        </p>
+                      ) : wechatEditSeries?.miniprogram_brand ? (
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          小程序品牌「{wechatEditSeries.miniprogram_brand.name || wechatEditSeries.miniprogram_brand.id}」暂无款式，可在小程序后台品牌款式库维护
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="wechat-edit-condition">成色等级</Label>
+                      <FilterSelect
+                        id="wechat-edit-condition"
+                        label="成色等级"
+                        value={wechatEdit.condition}
+                        onValueChange={(value) =>
+                          setWechatEdit((current) => (current ? { ...current, condition: value } : current))
+                        }
+                        className="w-full"
+                        options={[
+                          { value: "", label: "选择成色等级" },
+                          ...WECHAT_MP_CONDITION_OPTIONS.map((value) => ({ value, label: value })),
+                        ]}
+                      />
+                      <p className="text-[11px] leading-snug text-muted-foreground">与小程序商城成色等级一致</p>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="wechat-edit-material">材质</Label>
+                      <Input
+                        id="wechat-edit-material"
+                        value={wechatEdit.material}
+                        maxLength={128}
+                        placeholder="如：小牛皮"
+                        onChange={(event) =>
+                          setWechatEdit((current) =>
+                            current ? { ...current, material: event.target.value } : current,
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="wechat-edit-size">尺寸</Label>
+                      <Input
+                        id="wechat-edit-size"
+                        value={wechatEdit.size}
+                        maxLength={128}
+                        placeholder="如：25cm"
+                        onChange={(event) =>
+                          setWechatEdit((current) => (current ? { ...current, size: event.target.value } : current))
+                        }
+                      />
+                    </div>
+                    <div className="space-y-3 rounded-md border bg-background/60 p-3 sm:col-span-2">
+                      <div className="space-y-1">
+                        <Label>规格参数</Label>
+                        <p className="text-[11px] leading-snug text-muted-foreground">选择要填写的规格</p>
+                      </div>
+                      <div className="flex flex-wrap gap-x-5 gap-y-2">
+                        {wechatEditSpecLabels.map((label) => (
+                          <label key={label} className="flex cursor-pointer items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              checked={wechatEdit.specs.some((item) => item.label === label)}
+                              onChange={() => toggleWechatEditSpec(label)}
+                              className="size-4 accent-primary"
+                            />
+                            {label}
+                          </label>
+                        ))}
+                      </div>
+                      <div>
+                        <button
+                          type="button"
+                          className="text-sm text-primary hover:underline"
+                          onClick={() => setWechatEditCustomSpecOpen((current) => !current)}
+                        >
+                          {wechatEditCustomSpecOpen ? "▾" : "▸"} 添加自定义规格
+                        </button>
+                        {wechatEditCustomSpecOpen ? (
+                          <div className="mt-2 flex flex-wrap items-center gap-2">
+                            <Input
+                              aria-label="规格名称"
+                              value={wechatEditCustomSpecName}
+                              maxLength={32}
+                              placeholder="规格名称，如：配件清单"
+                              className="max-w-[240px]"
+                              onChange={(event) => setWechatEditCustomSpecName(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  event.preventDefault()
+                                  addWechatEditCustomSpec()
+                                }
+                              }}
+                            />
+                            <Button type="button" variant="outline" size="sm" onClick={addWechatEditCustomSpec}>
+                              添加
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                      {wechatEdit.specs.length ? (
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          {wechatEdit.specs.map((item) => (
+                            <div key={item.label} className="space-y-1.5">
+                              <Label htmlFor={`wechat-edit-spec-${item.label}`}>{item.label}</Label>
+                              <Input
+                                id={`wechat-edit-spec-${item.label}`}
+                                value={item.value}
+                                maxLength={512}
+                                placeholder={`请输入${item.label}`}
+                                onChange={(event) => updateWechatEditSpecValue(item.label, event.target.value)}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="wechat-edit-accessories">配件清单</Label>
+                      <textarea
+                        id="wechat-edit-accessories"
+                        value={wechatEdit.accessories}
+                        maxLength={1000}
+                        placeholder="多个配件用逗号或换行分隔，如：防尘袋、肩带、原装盒"
+                        className={ENTRY_TEXTAREA_CLASS}
+                        onChange={(event) =>
+                          setWechatEdit((current) =>
+                            current ? { ...current, accessories: event.target.value } : current,
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="wechat-edit-defects">瑕疵说明</Label>
+                      <textarea
+                        id="wechat-edit-defects"
+                        value={wechatEdit.defects}
+                        maxLength={1000}
+                        placeholder="写明位置与程度，例如：内袋边缘轻微磨损"
+                        className={ENTRY_TEXTAREA_CLASS}
+                        onChange={(event) =>
+                          setWechatEdit((current) => (current ? { ...current, defects: event.target.value } : current))
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="wechat-edit-care-note">保养说明</Label>
+                      <textarea
+                        id="wechat-edit-care-note"
+                        value={wechatEdit.careNote}
+                        maxLength={1000}
+                        placeholder="如：避免暴晒、定期护理"
+                        className={ENTRY_TEXTAREA_CLASS}
+                        onChange={(event) =>
+                          setWechatEdit((current) => (current ? { ...current, careNote: event.target.value } : current))
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+                <DialogFooter className="flex-row gap-2 border-t pt-4 sm:justify-end">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={closeWechatEditDialog}
+                    disabled={wechatEditSaving || wechatEditUploading}
+                  >
+                    取消
+                  </Button>
+                  <Button type="submit" disabled={wechatEditSaving || wechatEditUploading}>
+                    {wechatEditSaving ? "提交中…" : "提交修改"}
                   </Button>
                 </DialogFooter>
               </form>

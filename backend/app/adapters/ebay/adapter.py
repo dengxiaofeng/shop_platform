@@ -723,6 +723,54 @@ class EbayAdapter(PlatformAdapter):
             "data": item,
         }
 
+    def ship_order(self, account, payload: dict) -> dict:
+        order_id = str(payload.get("order_id") or "").strip()
+        carrier = str(payload.get("carrier") or "").strip()
+        tracking = str(payload.get("tracking_no") or "").strip()
+        expected_ids = {str(value) for value in payload.get("line_item_ids") or []}
+        if not order_id or not carrier or not tracking or not expected_ids:
+            return self._fail("eBay 发货缺少订单、商品行、承运商或运单号")
+        refresh = self._user_refresh_token(account)
+        if not refresh:
+            return self._fail("尚未完成卖家 OAuth 授权")
+        try:
+            client = self.client_for(account)
+            token = client.user_access_token(refresh)
+            remote = client.get_order(token, order_id)
+            if str(remote.get("orderPaymentStatus") or "").upper() != "PAID":
+                return self._fail("eBay 订单尚未付款")
+            cancel = remote.get("cancelStatus") if isinstance(remote.get("cancelStatus"), dict) else {}
+            if str(cancel.get("cancelState") or "").upper() not in {"", "NONE_REQUESTED"}:
+                return self._fail("eBay 订单存在取消状态，请先核对")
+            lines = remote.get("lineItems") or []
+            actual_ids = {str(line.get("lineItemId") or "") for line in lines if isinstance(line, dict)}
+            if not actual_ids or actual_ids != expected_ids:
+                return self._fail("eBay 商品行与本地订单不一致，请先同步订单")
+            fulfillments = client.get_shipping_fulfillments(token, order_id)
+            existing = fulfillments.get("fulfillments") or []
+            for row in existing:
+                if not isinstance(row, dict) or str(row.get("trackingNumber") or "").strip() != tracking:
+                    continue
+                row_ids = {str(line.get("lineItemId") or "") for line in row.get("lineItems") or [] if isinstance(line, dict)}
+                if row_ids == expected_ids:
+                    return self._ok("eBay 发货记录已存在", data={"fulfillment_id": str(row.get("fulfillmentId") or ""), "already_exists": True})
+            if str(remote.get("orderFulfillmentStatus") or "").upper() != "NOT_STARTED" or any(
+                str(line.get("lineItemFulfillmentStatus") or "NOT_STARTED").upper() != "NOT_STARTED"
+                for line in lines if isinstance(line, dict)
+            ):
+                return self._fail("eBay 订单已有发货记录，请先在平台核对包裹")
+            body = {
+                "lineItems": [{"lineItemId": str(line["lineItemId"]), "quantity": int(line["quantity"])} for line in lines],
+                "shippingCarrierCode": carrier,
+                "trackingNumber": tracking,
+            }
+            fulfillment_id = client.create_shipping_fulfillment(token, order_id, body)
+            return self._ok("eBay 发货成功", data={"fulfillment_id": fulfillment_id, "already_exists": False})
+        except EbayOpenError as exc:
+            return self._fail(str(exc), retryable=exc.retryable)
+        except (KeyError, TypeError, ValueError) as exc:
+            return self._fail(f"eBay 订单商品行无效：{exc}")
+
     def _ok(
         self,
         message: str,

@@ -52,18 +52,18 @@ type GroupMeta = {
 }
 
 const GROUP_META: GroupMeta[] = [
-  { code: "model", name: "模型配置", icon: Cpu, prefix: "ai.model.", description: "视觉识别使用的大模型服务商、密钥与生成参数；关闭启用开关时识别任务回退演示模式。" },
-  { code: "site", name: "站点信息", icon: Globe, prefix: "site.", description: "站点名称、描述、版权与备案信息，用于品牌展示。" },
-  { code: "upload", name: "上传与图片", icon: ImageIcon, prefix: "upload.", description: "商品主图存储方式，以及识别与商品图片的数量、体积与格式限制。" },
-  { code: "ai", name: "AI 识别", icon: Sparkles, prefix: "ai.", description: "AI 识别任务的超时与执行参数。" },
-  { code: "task", name: "任务与队列", icon: ListTodo, prefix: "task.", description: "批量任务的容量与调度参数。" },
-  { code: "page", name: "分页与列表", icon: Rows3, prefix: "page.", description: "列表页默认与最大分页条数。" },
-  { code: "fx", name: "汇率与金额", icon: Coins, prefix: "fx.", description: "金额汇总使用的报价币种。" },
-  { code: "schema", name: "系统信息", icon: Info, prefix: "schema.", description: "数据库基线与只读的系统标识。" },
-  { code: "__other", name: "其他", icon: Settings2, prefix: "", description: "未归入固定分组的参数。" },
+  { code: "model", name: "模型配置", icon: Cpu, prefix: "ai.model.", description: "" },
+  { code: "site", name: "站点信息", icon: Globe, prefix: "site.", description: "" },
+  { code: "upload", name: "上传与图片", icon: ImageIcon, prefix: "upload.", description: "" },
+  { code: "ai", name: "AI 识别", icon: Sparkles, prefix: "ai.", description: "" },
+  { code: "task", name: "任务与队列", icon: ListTodo, prefix: "task.", description: "" },
+  { code: "page", name: "分页与列表", icon: Rows3, prefix: "page.", description: "" },
+  { code: "fx", name: "汇率与金额", icon: Coins, prefix: "fx.", description: "" },
+  { code: "schema", name: "系统信息", icon: Info, prefix: "schema.", description: "" },
+  { code: "__other", name: "其他", icon: Settings2, prefix: "", description: "" },
 ]
 
-const CURRENCY_OPTIONS = ["CNY", "USD", "EUR", "GBP", "JPY", "HKD", "AUD", "CAD"]
+const CURRENCY_OPTIONS = ["CNY", "USD"]
 
 const PRODUCT_STORAGE_OPTIONS: [string, string][] = [
   ["local", "仅本地目录"],
@@ -109,20 +109,6 @@ function fromDraft(original: unknown, draft: DraftValue): unknown {
 
 function sameDraft(a: DraftValue, b: DraftValue) {
   return JSON.stringify(a) === JSON.stringify(b)
-}
-
-function formatTime(value: string | null) {
-  if (!value) return "尚未修改"
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleString("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  })
 }
 
 function hintOf(key: string, draft: DraftValue | undefined) {
@@ -264,9 +250,9 @@ export function SettingsPanel() {
       <div className="flex flex-wrap items-start justify-between gap-3 border-b p-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">系统设置</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+          {/* <p className="mt-1 text-sm text-muted-foreground">
             按分组维护站点、上传、识别与任务参数，保存只提交当前分组。
-          </p>
+          </p> */}
           {dirtyItems.length ? (
             <p className="mt-1 flex items-center gap-1.5 text-xs text-amber-600">
               <span className="size-1.5 rounded-full bg-amber-500" aria-hidden />
@@ -348,9 +334,6 @@ export function SettingsPanel() {
               />
             ))}
           </div>
-          <p className="mt-3 text-xs text-muted-foreground">
-            参数以 JSON 存储在 <span className="font-mono">system_configs</span> 表中，保存后立即对读取该参数的服务生效。
-          </p>
         </div>
       )}
     </section>
@@ -382,11 +365,6 @@ function SettingField({
           {item.description || item.key}
           {item.readonly ? <Badge variant="outline">只读</Badge> : null}
           {dirty ? <Badge variant="secondary">未保存</Badge> : null}
-        </p>
-        <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{item.key}</p>
-        <p className="mt-0.5 text-[11px] text-muted-foreground/80">
-          {item.updated_by ? `${item.updated_by} · ` : ""}
-          {formatTime(item.updated_at)}
         </p>
       </div>
       <div className="space-y-1">

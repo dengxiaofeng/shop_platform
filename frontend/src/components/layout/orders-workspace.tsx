@@ -125,7 +125,7 @@ type OrderEvent = {
 
 type OrderDetail = OrderRow & {
   items: { id: number; title: string | null; quantity: number; unit_price: string; currency: string }[]
-  shipments: { id: number; carrier: string | null; tracking_no: string | null; status: string; shipped_at: string | null }[]
+  shipments: { id: number; carrier: string | null; tracking_no: string | null; external_reference: string | null; status: string; shipped_at: string | null }[]
   refunds: { id: number; amount: string; currency: string; status: string; reason: string | null }[]
   events: OrderEvent[]
 }
@@ -314,11 +314,10 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
 
   const canShip = permissions.includes("order.ship")
   const canRefund = permissions.includes("order.refund")
-  // 95分订单支持在订单内直接发货到平台；其他平台暂不展示发货入口
-  const canShipFen95 = useCallback(
+  const canShipPlatform = useCallback(
     (order: Pick<OrderRow, "platform_code" | "payment_status" | "fulfillment_status">) =>
       canShip &&
-      order.platform_code === "fen95" &&
+      (order.platform_code === "fen95" || order.platform_code === "ebay") &&
       order.payment_status === "paid" &&
       (order.fulfillment_status === "pending_shipment" || order.fulfillment_status === "unfulfilled"),
     [canShip],
@@ -475,7 +474,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
     if (detailId == null) return
     const hasAddress = Object.values(shipForm.address).some((value) => value.trim())
     const payload = {
-      carrier: shipForm.carrier.trim() || "顺丰速运",
+      carrier: detail?.platform_code === "fen95" ? "顺丰速运" : shipForm.carrier.trim(),
       tracking_no: shipForm.tracking_no.trim(),
       ...(hasAddress ? { address: shipForm.address } : {}),
     }
@@ -486,7 +485,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
         toast.error(result.message)
         return
       }
-      toast.success(detail?.platform_code === "fen95" ? "已发货到 95 分平台" : "已登记发货")
+      toast.success(detail?.platform_code === "fen95" ? "已发货到 95 分平台" : "已发货到 eBay")
       setActionPanel(null)
       setShipForm(emptyShipForm())
       await loadDetail(detailId)
@@ -736,12 +735,12 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                         <button type="button" className="text-right text-primary hover:underline" onClick={() => setDetailId(order.id)}>
                           查看详情
                         </button>
-                        {canShipFen95(order) ? (
+                        {canShipPlatform(order) ? (
                           <Button
                             type="button"
                             className="mt-1"
                             onClick={() => {
-                              setShipForm(emptyShipForm())
+                              setShipForm({ ...emptyShipForm(), carrier: order.platform_code === "ebay" ? "" : "顺丰速运" })
                               setDetailId(order.id)
                               setActionPanel("ship")
                             }}
@@ -876,6 +875,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                     <div key={shipment.id} className="rounded-lg border px-3 py-3 text-sm">
                       <p>{shipment.carrier || "承运商待填写"}</p>
                       <p className="mt-1 font-mono text-xs text-muted-foreground">{shipment.tracking_no || "暂无运单号"}</p>
+                      {shipment.external_reference ? <p className="mt-1 font-mono text-xs text-muted-foreground">平台履约 ID：{shipment.external_reference}</p> : null}
                     </div>
                   ))}
                 </div>
@@ -921,25 +921,26 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
               <div className="mt-auto space-y-3 border-t pt-4">
                 {actionPanel === "ship" ? (
                   <form onSubmit={handleShip} className="space-y-2 rounded-lg border p-3">
-                    <p className="text-xs font-medium text-muted-foreground">95分发货到平台</p>
-                    <p className="text-[11px] leading-4 text-muted-foreground">
-                      仅支持顺丰速运；买家付款 30 分钟后再发货，退回默认使用 95分 App 默认地址。
-                    </p>
+                    <p className="text-xs font-medium text-muted-foreground">{detail.platform_code === "ebay" ? "eBay 发货到平台" : "95分发货到平台"}</p>
+                    {detail.platform_code === "fen95" ? <p className="text-[11px] leading-4 text-muted-foreground">仅支持顺丰速运；买家付款 30 分钟后再发货，退回默认使用 95分 App 默认地址。</p> : <p className="text-[11px] leading-4 text-muted-foreground">当前订单的全部商品将作为一个包裹提交到 eBay，请填写 eBay 承运商代码及运单号。</p>}
                     <input
                       aria-label="承运商"
-                      value="顺丰速运"
-                      readOnly
-                      className="h-9 w-full rounded-md border bg-muted/40 px-3 text-sm text-muted-foreground"
+                      value={detail.platform_code === "fen95" ? "顺丰速运" : shipForm.carrier}
+                      onChange={detail.platform_code === "ebay" ? (event) => setShipForm({ ...shipForm, carrier: event.target.value }) : undefined}
+                      readOnly={detail.platform_code === "fen95"}
+                      required
+                      placeholder={detail.platform_code === "ebay" ? "承运商代码，如 USPS" : undefined}
+                      className="h-9 w-full rounded-md border bg-background px-3 text-sm"
                     />
                     <input
                       aria-label="运单号"
                       value={shipForm.tracking_no}
                       onChange={(event) => setShipForm({ ...shipForm, tracking_no: event.target.value })}
-                      placeholder="顺丰运单号，如 SF1234567890"
+                      placeholder={detail.platform_code === "ebay" ? "运单号" : "顺丰运单号，如 SF1234567890"}
                       required
                       className="h-9 w-full rounded-md border bg-background px-3 font-mono text-sm"
                     />
-                    <details className="rounded-md border bg-muted/20 px-2.5 py-2 text-xs">
+                    {detail.platform_code === "fen95" ? <details className="rounded-md border bg-muted/20 px-2.5 py-2 text-xs">
                       <summary className="cursor-pointer select-none text-muted-foreground">
                         退回地址（可选，不填用 95分默认地址）
                       </summary>
@@ -974,7 +975,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                           className="col-span-2 h-8 rounded-md border bg-background px-2 text-xs"
                         />
                       </div>
-                    </details>
+                    </details> : null}
                     <div className="flex gap-2">
                       <Button type="submit" size="sm" className="flex-1" disabled={submitting}>
                         {submitting ? <Loader2 className="size-3.5 animate-spin" /> : null}
@@ -1016,13 +1017,13 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   </form>
                 ) : (
                   <div className="flex gap-2">
-                    {canShip && detail.platform_code === "fen95" ? (
+                    {canShipPlatform(detail) ? (
                       <Button
                         type="button"
                         className="flex-1"
                         disabled={detail.fulfillment_status !== "pending_shipment" && detail.fulfillment_status !== "unfulfilled"}
                         onClick={() => {
-                          setShipForm(emptyShipForm())
+                          setShipForm({ ...emptyShipForm(), carrier: detail.platform_code === "ebay" ? "" : "顺丰速运" })
                           setActionPanel("ship")
                         }}
                       >

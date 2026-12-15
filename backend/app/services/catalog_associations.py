@@ -21,7 +21,7 @@ from app.services.ebay_categories import (
     upsert_category_mapping,
 )
 from app.services.fen95_base_data import fen95_category_biz_line, guess_fen95_brand_ids
-from app.services.order_sync import get_ebay_account, get_fen95_account
+from app.services.order_sync import get_ebay_account, get_fen95_account, get_wechat_mp_account
 from app.services.recognition import _post_chat, load_model_settings
 
 DEFAULT_MARKETPLACE = "EBAY_US"
@@ -419,6 +419,8 @@ def build_catalog_associations(
         "ebay_category_note": "",
         "ebay_brand": "",
         "fen95_category": None,
+        "miniprogram_category": None,
+        "miniprogram_category_note": "",
         "fen95_brand": None,
         "fen95_brand_candidates": [],
     }
@@ -426,6 +428,9 @@ def build_catalog_associations(
         chain = _category_chain(int(category_id))
         if chain:
             payload["fen95_category"] = _fen95_category_payload(chain)
+            mp_category, mp_note = _miniprogram_category_match(chain)
+            payload["miniprogram_category"] = mp_category
+            payload["miniprogram_category_note"] = mp_note
             ebay_category, note = _ensure_ebay_category(int(category_id), market, chain)
             payload["ebay_category"] = ebay_category
             payload["ebay_category_note"] = note
@@ -438,6 +443,178 @@ def build_catalog_associations(
                 payload["fen95_brand"] = candidates[0]
             else:
                 payload["fen95_brand_candidates"] = candidates[:5]
+    return payload
+
+
+def miniprogram_brand_series(brand: ProductBrand) -> dict[str, Any]:
+    """按本地品牌加载小程序品牌款式库（seriesId / name），供采购表单选择商品款式。
+
+    优先使用品牌已维护的小程序品牌 ID，缺省时按名称匹配小程序品牌。
+    """
+    from app.adapters.miniprogram.adapter import MiniProgramOpenClient, _name_variants, _safe_catalog_indexes
+
+    payload: dict[str, Any] = {
+        "brand_id": brand.id,
+        "miniprogram_brand": None,
+        "list": [],
+        "warning": "",
+    }
+    account = get_wechat_mp_account()
+    try:
+        client = MiniProgramOpenClient.from_account(account)
+    except Exception as exc:  # noqa: BLE001 - 开放接口未配置时仅提示，不阻断采购表单
+        payload["warning"] = str(exc) or "未配置小程序开放接口"
+        return payload
+    brand_id = str(brand.miniprogram_brand_id or "").strip()
+    if not brand_id:
+        brands, _categories = _safe_catalog_indexes(client)
+        brand_id = next((brands[key] for key in _name_variants(brand.name) if brands.get(key)), "")
+    if not brand_id:
+        payload["warning"] = "品牌未关联小程序品牌，无法加载款式"
+        return payload
+    try:
+        detail = client.get_brand(brand_id)
+    except Exception as exc:  # noqa: BLE001
+        payload["warning"] = f"小程序款式加载失败：{str(exc)[:120]}"
+        return payload
+    detail = detail if isinstance(detail, dict) else {}
+    payload["miniprogram_brand"] = {
+        "id": str(detail.get("id") or brand_id),
+        "name": str(detail.get("name") or "").strip(),
+    }
+    rows: list[dict[str, str]] = []
+    for row in detail.get("series") or []:
+        if not isinstance(row, dict):
+            continue
+        series_id = str(row.get("id") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if series_id and name:
+            rows.append({"id": series_id, "name": name})
+    payload["list"] = rows
+    return payload
+
+
+# 本地类目名 → 小程序分类名候选（小程序分类树较粗时按业务语义兜底对齐）
+_MINIPROGRAM_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
+    "箱包": ("包袋", "箱包"),
+    "包袋": ("包袋", "箱包"),
+    "斜挎包": ("斜挎包", "单肩包", "包袋"),
+    "单肩包": ("单肩包", "斜挎包", "包袋"),
+    "手提包": ("手提包", "包袋"),
+    "双肩包": ("双肩包", "包袋"),
+    "钱包": ("钱包", "小皮具", "包袋"),
+    "卡包": ("卡包", "钱包", "小皮具", "包袋"),
+    "手拿包": ("手拿包", "包袋"),
+    "腰包": ("腰包", "胸包", "包袋"),
+    "胸包": ("胸包", "腰包", "包袋"),
+    "拉杆箱": ("拉杆箱", "行李箱", "箱包"),
+    "手表": ("腕表", "手表"),
+    "腕表": ("腕表", "手表"),
+    "服饰": ("服装", "服饰"),
+    "服装": ("服装", "服饰"),
+    "鞋类": ("鞋靴", "鞋类"),
+    "鞋靴": ("鞋靴", "鞋类"),
+    "配件": ("配饰", "配件"),
+    "配饰": ("配饰", "配件"),
+}
+
+
+def _miniprogram_category_rows(meta: dict) -> list[dict[str, str]]:
+    """小程序分类元数据 → 父级在前、子级紧随的扁平列表（过滤禁用分类，附完整路径 path）。"""
+    raw_rows: list[dict[str, str]] = []
+    for row in (meta or {}).get("categories") or []:
+        if not isinstance(row, dict):
+            continue
+        category_id = str(row.get("id") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if not category_id or not name or row.get("enabled") is False:
+            continue
+        raw_rows.append(
+            {
+                "id": category_id,
+                "name": name,
+                "parent_id": str(row.get("parentId") or "").strip(),
+            }
+        )
+    by_id = {row["id"]: row for row in raw_rows}
+    children: dict[str, list[dict[str, str]]] = {}
+    roots: list[dict[str, str]] = []
+    for row in raw_rows:
+        parent_id = row["parent_id"] if row["parent_id"] in by_id and row["parent_id"] != row["id"] else ""
+        if parent_id:
+            children.setdefault(parent_id, []).append(row)
+        else:
+            roots.append(row)
+    ordered: list[dict[str, str]] = []
+    stack: list[dict[str, str]] = list(reversed(roots))
+    # 深度优先：父级在前，子级紧随其后
+    while stack:
+        row = stack.pop()
+        ordered.append(row)
+        for child in reversed(children.get(row["id"], [])):
+            stack.append(child)
+    seen = {row["id"] for row in ordered}
+    for row in raw_rows:
+        if row["id"] not in seen:
+            ordered.append(row)
+    for row in ordered:
+        parent = by_id.get(row["parent_id"]) if row["parent_id"] else None
+        row["path"] = f"{parent['name']} > {row['name']}" if parent else row["name"]
+    return ordered
+
+
+def _miniprogram_category_match(chain: list[ProductCategory]) -> tuple[dict[str, str] | None, str]:
+    """本地类目链（根→叶）→ 小程序分类：先按名称精确匹配（叶→根），再按别名兜底。"""
+    from app.adapters.miniprogram.adapter import (
+        MiniProgramOpenClient,
+        _fold_name,
+        _name_variants,
+        _safe_catalog_meta,
+    )
+
+    account = get_wechat_mp_account()
+    try:
+        client = MiniProgramOpenClient.from_account(account)
+    except Exception:  # noqa: BLE001 - 未配置接口时静默跳过，不影响 eBay / 95分 关联
+        return None, ""
+    rows = _miniprogram_category_rows(_safe_catalog_meta(client))
+    if not rows:
+        return None, ""
+    by_name: dict[str, dict[str, str]] = {}
+    for row in rows:
+        key = _fold_name(row["name"])
+        if key:
+            by_name.setdefault(key, row)
+    for category in reversed(chain):
+        for key in _name_variants(category.name):
+            row = by_name.get(key)
+            if row is not None:
+                return {"id": row["id"], "name": row["name"], "path": row["path"]}, ""
+    for category in reversed(chain):
+        for alias in _MINIPROGRAM_CATEGORY_ALIASES.get(str(category.name or "").strip(), ()):
+            row = by_name.get(_fold_name(alias))
+            if row is not None:
+                return {"id": row["id"], "name": row["name"], "path": row["path"]}, ""
+    return None, "未匹配到小程序类目，可在「小程序」页签手动选择"
+
+
+def miniprogram_categories() -> dict[str, Any]:
+    """加载小程序启用分类（含层级路径），供采购表单手动选择小程序类目。"""
+    from app.adapters.miniprogram.adapter import MiniProgramOpenClient
+
+    payload: dict[str, Any] = {"list": [], "warning": ""}
+    account = get_wechat_mp_account()
+    try:
+        client = MiniProgramOpenClient.from_account(account)
+    except Exception as exc:  # noqa: BLE001 - 开放接口未配置时仅提示，不阻断采购表单
+        payload["warning"] = str(exc) or "未配置小程序开放接口"
+        return payload
+    try:
+        meta = client.catalog_meta() or {}
+    except Exception as exc:  # noqa: BLE001
+        payload["warning"] = f"小程序类目加载失败：{str(exc)[:120]}"
+        return payload
+    payload["list"] = _miniprogram_category_rows(meta if isinstance(meta, dict) else {})
     return payload
 
 

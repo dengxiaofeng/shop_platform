@@ -7,16 +7,21 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app import create_app
+from app.adapters.miniprogram import adapter as adapter_module
 from app.services import catalog_associations
 from app.services.catalog_associations import (
     _assign_dynamic_aspects,
     _fen95_category_payload,
     _match_aspect_value,
+    _miniprogram_category_match,
+    _miniprogram_category_rows,
     _path_score,
     _pick_remote_suggestion,
     build_attribute_associations,
     build_catalog_associations,
     ebay_brand_name,
+    miniprogram_brand_series,
+    miniprogram_categories,
 )
 from app.services.ebay_categories import _normalize_suggestion
 
@@ -24,6 +29,8 @@ from app.services.ebay_categories import _normalize_suggestion
 @pytest.fixture(autouse=True)
 def _reset_suggest_backoff(monkeypatch):
     monkeypatch.setattr(catalog_associations, "_suggest_failed_at", {})
+    # 自动匹配小程序类目会查询平台账号；单测默认不访问数据库与开放接口
+    monkeypatch.setattr(catalog_associations, "_miniprogram_category_match", lambda chain: (None, ""))
 
 
 def _category(category_id, *, parent_id=None, code=None, name=""):
@@ -370,6 +377,186 @@ def test_catalog_associations_route_registered():
     rules = {rule.rule for rule in application.url_map.iter_rules()}
     assert "/api/v1/procurements/catalog-associations" in rules
     assert "/api/v1/procurements/catalog-attributes" in rules
+
+
+class _SeriesClient:
+    """替身小程序开放接口客户端：返回品牌详情中的款式库。"""
+
+    def __init__(self, *, detail=None, meta=None, error=None):
+        self.base_url = "http://mp-series.test/api/v1"
+        self.detail = detail
+        self.meta = meta or {"brands": [], "categories": []}
+        self.error = error
+        self.get_brand_calls: list[str] = []
+
+    def catalog_meta(self):
+        return self.meta
+
+    def get_brand(self, brand_id):
+        self.get_brand_calls.append(brand_id)
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.detail
+
+
+def _patch_series_client(monkeypatch, client):
+    monkeypatch.setattr(catalog_associations, "get_wechat_mp_account", lambda: None)
+    monkeypatch.setattr(
+        adapter_module.MiniProgramOpenClient,
+        "from_account",
+        classmethod(lambda cls, account=None: client),
+    )
+
+
+def test_miniprogram_brand_series_uses_brand_mapping(monkeypatch):
+    client = _SeriesClient(
+        detail={
+            "id": "chanel",
+            "name": "香奈儿",
+            "series": [
+                {"id": "cf", "name": "Classic Flap"},
+                {"id": "", "name": "无效"},
+                {"id": "boy", "name": "  "},
+            ],
+        }
+    )
+    _patch_series_client(monkeypatch, client)
+    brand = SimpleNamespace(id=5, name="CHANEL|香奈儿", miniprogram_brand_id="chanel")
+    payload = miniprogram_brand_series(brand)
+    assert payload["miniprogram_brand"] == {"id": "chanel", "name": "香奈儿"}
+    assert payload["list"] == [{"id": "cf", "name": "Classic Flap"}]
+    assert payload["warning"] == ""
+    assert client.get_brand_calls == ["chanel"]
+
+
+def test_miniprogram_brand_series_matches_by_name_when_unmapped(monkeypatch):
+    adapter_module._CATALOG_CACHE.clear()
+    client = _SeriesClient(
+        detail={"id": "hermes", "name": "爱马仕", "series": [{"id": "kelly", "name": "Kelly"}]},
+        meta={"brands": [{"id": "hermes", "name": "爱马仕", "nameEn": "Hermès"}], "categories": []},
+    )
+    _patch_series_client(monkeypatch, client)
+    brand = SimpleNamespace(id=6, name="HERMES|爱马仕", miniprogram_brand_id=None)
+    try:
+        payload = miniprogram_brand_series(brand)
+    finally:
+        adapter_module._CATALOG_CACHE.clear()
+    assert payload["miniprogram_brand"] == {"id": "hermes", "name": "爱马仕"}
+    assert payload["list"] == [{"id": "kelly", "name": "Kelly"}]
+    assert client.get_brand_calls == ["hermes"]
+
+
+def test_miniprogram_brand_series_reports_warning_when_unmapped(monkeypatch):
+    adapter_module._CATALOG_CACHE.clear()
+    client = _SeriesClient()
+    _patch_series_client(monkeypatch, client)
+    brand = SimpleNamespace(id=7, name="未知品牌", miniprogram_brand_id=None)
+    try:
+        payload = miniprogram_brand_series(brand)
+    finally:
+        adapter_module._CATALOG_CACHE.clear()
+    assert payload["list"] == []
+    assert "未关联小程序品牌" in payload["warning"]
+    assert client.get_brand_calls == []
+
+
+def test_miniprogram_brand_series_wraps_remote_error(monkeypatch):
+    client = _SeriesClient(error="boom")
+    _patch_series_client(monkeypatch, client)
+    brand = SimpleNamespace(id=8, name="Chanel", miniprogram_brand_id="chanel")
+    payload = miniprogram_brand_series(brand)
+    assert payload["list"] == []
+    assert "小程序款式加载失败" in payload["warning"]
+
+
+def test_miniprogram_category_rows_builds_tree_and_filters_disabled():
+    meta = {
+        "categories": [
+            {"id": "bags", "name": "包袋", "parentId": "", "enabled": True},
+            {"id": "bags-hand", "name": "手提包", "parentId": "bags", "enabled": True},
+            {"id": "bags-flap", "name": "口盖包", "parentId": "bags", "enabled": False},
+            {"id": "jewelry", "name": "饰品", "parentId": "", "enabled": False},
+            {"id": "orphan", "name": "孤儿", "parentId": "missing", "enabled": True},
+        ]
+    }
+    rows = _miniprogram_category_rows(meta)
+    assert [(row["id"], row["path"]) for row in rows] == [
+        ("bags", "包袋"),
+        ("bags-hand", "包袋 > 手提包"),
+        ("orphan", "孤儿"),
+    ]
+
+
+def test_miniprogram_category_match_prefers_exact_leaf_then_alias(monkeypatch):
+    adapter_module._CATALOG_CACHE.clear()
+    client = _SeriesClient(
+        meta={
+            "brands": [],
+            "categories": [
+                {"id": "cat-bags", "name": "包袋", "parentId": "", "enabled": True},
+                {"id": "cat-hand", "name": "手提包", "parentId": "cat-bags", "enabled": True},
+            ],
+        }
+    )
+    _patch_series_client(monkeypatch, client)
+    try:
+        hand = _miniprogram_category_match(
+            [_category(151, name="箱包"), _category(153, parent_id=151, name="手提包")]
+        )
+        crossbody = _miniprogram_category_match(
+            [_category(151, name="箱包"), _category(152, parent_id=151, name="斜挎包")]
+        )
+        unknown = _miniprogram_category_match([_category(1, name="未知类目")])
+        by_root = _miniprogram_category_match([_category(151, name="箱包")])
+    finally:
+        adapter_module._CATALOG_CACHE.clear()
+    assert hand == ({"id": "cat-hand", "name": "手提包", "path": "包袋 > 手提包"}, "")
+    # 小程序没有「斜挎包」时按别名回退到父分类「包袋」
+    assert crossbody == ({"id": "cat-bags", "name": "包袋", "path": "包袋"}, "")
+    assert by_root == ({"id": "cat-bags", "name": "包袋", "path": "包袋"}, "")
+    assert unknown[0] is None
+    assert "未匹配到小程序类目" in unknown[1]
+
+
+def test_miniprogram_categories_returns_flat_list(monkeypatch):
+    client = _SeriesClient(
+        meta={
+            "brands": [],
+            "categories": [
+                {"id": "cat-bags", "name": "包袋", "parentId": "", "enabled": True},
+                {"id": "cat-off", "name": "停用", "parentId": "", "enabled": False},
+            ],
+        }
+    )
+    _patch_series_client(monkeypatch, client)
+    payload = miniprogram_categories()
+    assert payload["warning"] == ""
+    assert payload["list"] == [{"id": "cat-bags", "name": "包袋", "parent_id": "", "path": "包袋"}]
+
+
+def test_miniprogram_categories_wraps_remote_error(monkeypatch):
+    class _FailingClient(_SeriesClient):
+        def catalog_meta(self):
+            raise RuntimeError("meta boom")
+
+    _patch_series_client(monkeypatch, _FailingClient())
+    payload = miniprogram_categories()
+    assert payload["list"] == []
+    assert "小程序类目加载失败" in payload["warning"]
+
+
+def test_build_associations_attaches_miniprogram_category(monkeypatch):
+    monkeypatch.setattr(
+        catalog_associations,
+        "_miniprogram_category_match",
+        lambda chain: ({"id": "cat-bags", "name": "包袋", "path": "包袋"}, ""),
+    )
+    with patch.object(catalog_associations, "_category_chain", return_value=_chain()), patch.object(
+        catalog_associations, "_ensure_ebay_category", return_value=(None, "")
+    ):
+        payload = build_catalog_associations(category_id=153)
+    assert payload["miniprogram_category"] == {"id": "cat-bags", "name": "包袋", "path": "包袋"}
+    assert payload["miniprogram_category_note"] == ""
 
 
 def test_match_aspect_value_by_zh_and_partial():

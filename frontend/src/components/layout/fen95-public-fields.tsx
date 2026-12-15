@@ -272,7 +272,7 @@ export function Fen95PublicFieldItems({
           value={values.support_bargain}
           onValueChange={(value) => set("support_bargain", value)}
           className="w-full"
-          options={[{ value: "", label: "未设置（默认开启）" }, ...BARGAIN_OPTIONS]}
+          options={[{ value: "", label: "未设置（默认不开启）" }, ...BARGAIN_OPTIONS]}
         />
       </div>
       {FEN95_PUBLIC_TEXT_FIELDS.map((field) => (

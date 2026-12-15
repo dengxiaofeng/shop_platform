@@ -24,6 +24,8 @@ import { cn } from "@/lib/utils"
 
 type ProcurementStatus = "draft" | "ordered" | "received" | "cancelled"
 
+type WechatMpSpecItem = { label: string; value: string }
+
 type ProductDetail = {
   title: string
   brand_id: number | null
@@ -43,6 +45,19 @@ type ProductDetail = {
   fen95_properties?: Record<string, string>
   /** 已保存的 95分公共属性（成色/尺码/配件/货号等） */
   fen95_public?: Fen95PublicApi
+  /** 已保存的小程序属性（成色/配件/保养说明） */
+  accessories?: string | null
+  care_note?: string | null
+  /** 已保存的小程序商品款式（小程序品牌款式库 id / 名称） */
+  wechat_mp_series_id?: string | null
+  wechat_mp_series_name?: string | null
+  /** 已保存的小程序类目（小程序分类 id / 名称路径） */
+  wechat_mp_category_id?: string | null
+  wechat_mp_category_name?: string | null
+  /** 已保存的小程序成色等级（9.8 / 9.5 / 9.0 / 8.5） */
+  wechat_mp_condition?: string | null
+  /** 已保存的小程序规格参数（[{label, value}]，按顺序展示） */
+  wechat_mp_specs?: WechatMpSpecItem[] | null
   images?: { id: number; is_primary: boolean; url?: string | null }[]
   detail_images?: { url: string; label: string }[]
 }
@@ -210,24 +225,46 @@ const emptyProductDraft = (): ProductDraft => ({
   salePrice: "",
 })
 
-type CatalogAssociations = {
-  marketplace_id: string
-  ebay_category: {
-    marketplace_id: string
-    category_id: string
-    name: string
-    name_zh: string
-    path: string
-    path_zh: string
-  } | null
-  ebay_category_note: string
-  ebay_brand: string
-  fen95_category: {
-    nodes: { id: number; name: string }[]
-    biz_line: string
-  } | null
-  fen95_brand: { id: number; name: string } | null
-  fen95_brand_candidates: { id: number; name: string }[]
+/** 小程序商城后台的成色等级（Rank）选项 */
+const WECHAT_MP_CONDITION_OPTIONS = ["9.8", "9.5", "9.0", "8.5"] as const
+/** 小程序商品款式未选时的默认选项（不关联款式） */
+const MP_SERIES_NONE_LABEL = "暂不关联款式"
+/** 小程序商城后台预置的规格参数项 */
+const WECHAT_MP_PRESET_SPECS = ["颜色", "材质", "尺寸", "序列号", "生产年份"] as const
+
+/** 小程序挂售固定属性（保存时写入 product.attributes，供同步接口读取） */
+type WechatMpAttributeValues = {
+  /** 小程序成色等级（挂售时直接作为 condition 下发） */
+  condition: string
+  /** 小程序规格参数（勾选并填写的规格，挂售时作为 specs 下发） */
+  specs: WechatMpSpecItem[]
+  accessories: string
+  careNote: string
+  /** 小程序品牌款式库 id / 名称（挂售时下发 seriesId） */
+  seriesId: string
+  seriesName: string
+  /** 小程序分类 id / 路径名（挂售时下发 categoryId，留空按类目名自动匹配） */
+  categoryId: string
+  categoryName: string
+}
+
+const emptyWechatMpAttributes = (): WechatMpAttributeValues => ({
+  condition: "",
+  specs: [],
+  accessories: "",
+  careNote: "",
+  seriesId: "",
+  seriesName: "",
+  categoryId: "",
+  categoryName: "",
+})
+
+/** 品牌关联的小程序款式库（来自小程序开放接口） */
+type MiniprogramSeriesResult = {
+  brand_id: number
+  miniprogram_brand: { id: string; name: string } | null
+  list: { id: string; name: string }[]
+  warning: string
 }
 
 type AttributeEbayLink = {
@@ -531,7 +568,7 @@ async function recognizeProductImage(
   const formData = new FormData()
   for (const file of (Array.isArray(input) ? input : [input]).slice(0, 8)) formData.append("images", file)
   // 当前类目的动态属性随图一起提交，模型按属性名返回 extra_aspects
-  if (aspects.length) formData.append("aspects", JSON.stringify(aspects.slice(0, 60)))
+  if (aspects.length) formData.append("aspects", JSON.stringify(aspects.slice(0, 100)))
   const response = await apiForm<RecognitionPayload>("/ai/product-recognition", formData)
   if (response.code !== 0 || !response.data) {
     throw new Error(response.message || "识别失败")
@@ -684,18 +721,11 @@ export function ProcurementWorkspace() {
   const [batchSaving, setBatchSaving] = useState(false)
   const [batchHeader, setBatchHeader] = useState<BatchHeader>({ ...emptyBatchHeader })
   const [batchLines, setBatchLines] = useState<BatchLine[]>([])
-  const [batchAssociations, setBatchAssociations] = useState<CatalogAssociations | null>(null)
-  const [batchAssociationLoading, setBatchAssociationLoading] = useState(false)
-  const [batchAssociationError, setBatchAssociationError] = useState("")
   const productCache = useRef(new Map<string, ProductOption>())
   const supplierCache = useRef(new Map<string, SupplierOption>())
   const primaryUploadSeq = useRef(0)
   const recognitionSeq = useRef(0)
   const recognitionTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [associations, setAssociations] = useState<CatalogAssociations | null>(null)
-  const [associationLoading, setAssociationLoading] = useState(false)
-  const associationKeyRef = useRef("")
-  const associationSeqRef = useRef(0)
   const [attributeFields, setAttributeFields] = useState<Record<string, AttributeFieldLink>>({})
   const [attributeNote, setAttributeNote] = useState("")
   const [catalogAttributes, setCatalogAttributes] = useState<CatalogAttributeRow[]>([])
@@ -709,8 +739,17 @@ export function ProcurementWorkspace() {
   const [fen95Qualities, setFen95Qualities] = useState<Fen95QualityOption[]>([])
   const [fen95Warning, setFen95Warning] = useState("")
   const fen95SeqRef = useRef(0)
-  // 商品属性区平台页签：eBay 动态属性与 95分类目属性分开展示
-  const [aspectTab, setAspectTab] = useState<"ebay" | "fen95">("ebay")
+  // 商品属性区平台页签：eBay 动态属性、95分属性与小程序属性分开展示
+  const [aspectTab, setAspectTab] = useState<"ebay" | "fen95" | "wechat_mp">("ebay")
+  // 小程序挂售固定属性（成色/配件/保养说明/商品款式）
+  const [wechatMpAttrs, setWechatMpAttrs] = useState<WechatMpAttributeValues>(emptyWechatMpAttributes)
+  // 小程序规格参数：自定义规格名称输入框展开状态与输入值
+  const [mpCustomSpecOpen, setMpCustomSpecOpen] = useState(false)
+  const [mpCustomSpecName, setMpCustomSpecName] = useState("")
+  // 当前品牌关联的小程序款式库（商品款式选项从品牌带出）
+  const [mpSeries, setMpSeries] = useState<MiniprogramSeriesResult | null>(null)
+  const [mpSeriesLoading, setMpSeriesLoading] = useState(false)
+  const mpSeriesSeqRef = useRef(0)
   const attributeSeqRef = useRef(0)
   // 属性值补译的触发时间：同一属性 60 秒内最多触发一次，避免反复展开下拉堆积翻译请求
   const aspectTranslateAt = useRef(new Map<string, number>())
@@ -786,7 +825,7 @@ export function ProcurementWorkspace() {
   // 95分属性的候选值 loader：候选项直接来自属性定义的 value_options，不受 eBay 翻译影响
   const fen95Loaders = useMemo<Record<string, (query: string) => Promise<SearchableSelectOption[]>>>(() => {
     const loaders: Record<string, (query: string) => Promise<SearchableSelectOption[]>> = {}
-    for (const row of fen95Attributes) {
+    for (const row of fen95Attributes.slice(0, 30)) {
       const options = row.value_options
       loaders[String(row.id)] = async (query: string) => {
         const text = query.trim()
@@ -798,6 +837,33 @@ export function ProcurementWorkspace() {
     }
     return loaders
   }, [fen95Attributes])
+
+  // 小程序商品款式候选：选项来自当前品牌关联的小程序品牌款式库
+  const mpSeriesOptions = useMemo(() => mpSeries?.list ?? [], [mpSeries])
+  const mpSeriesLoader = useCallback(
+    async (query: string): Promise<SearchableSelectOption[]> => {
+      const text = query.trim().toLowerCase()
+      const items = mpSeriesOptions
+        .filter((item) => !text || item.name.toLowerCase().includes(text) || item.id.toLowerCase().includes(text))
+        .slice(0, 50)
+        .map((item) => ({ value: item.id, label: item.name }))
+      // 未搜索或搜索命中时始终提供空值选项「暂不关联款式」
+      if (!text || MP_SERIES_NONE_LABEL.includes(text)) {
+        return [{ value: "", label: MP_SERIES_NONE_LABEL }, ...items]
+      }
+      return items
+    },
+    [mpSeriesOptions],
+  )
+
+  // 小程序规格参数选项：预置规格 + 已添加的自定义规格
+  const mpSpecLabels = useMemo(() => {
+    const labels: string[] = [...WECHAT_MP_PRESET_SPECS]
+    for (const item of wechatMpAttrs.specs) {
+      if (!labels.includes(item.label)) labels.push(item.label)
+    }
+    return labels
+  }, [wechatMpAttrs.specs])
 
   // 类目属性尚未映射的本地商品资料字段（作为补充项展示）
   const leftoverLocalFields = useMemo(() => {
@@ -835,72 +901,6 @@ export function ProcurementWorkspace() {
     if (page > pages) queueMicrotask(() => setPage(pages))
   }, [data, page])
 
-  // 类目/品牌变化时自动关联 eBay 与 95分（250ms 去抖，连续选择只发最后一次请求）
-  useEffect(() => {
-    if (!dialogOpen) {
-      associationKeyRef.current = ""
-      return
-    }
-    const categoryId = productDraft.categoryId
-    const brandId = productDraft.brandId
-    if (!categoryId && !brandId) {
-      associationKeyRef.current = ""
-      return
-    }
-    const key = `${categoryId}:${brandId}`
-    if (associationKeyRef.current === key) return
-    associationKeyRef.current = key
-    const seq = associationSeqRef.current + 1
-    associationSeqRef.current = seq
-    const params = new URLSearchParams()
-    if (categoryId) params.set("category_id", categoryId)
-    if (brandId) params.set("brand_id", brandId)
-    const timer = window.setTimeout(() => {
-      setAssociationLoading(true)
-      setAssociations(null)
-      void api<CatalogAssociations>(`/procurements/catalog-associations?${params}`)
-        .then((result) => {
-          if (associationSeqRef.current !== seq) return
-          if (result.code === 0) setAssociations(result.data)
-        })
-        .catch(() => {
-          if (associationSeqRef.current !== seq) return
-          toast.error("关联 eBay 与 95分 失败，请稍后重试")
-        })
-        .finally(() => {
-          if (associationSeqRef.current === seq) setAssociationLoading(false)
-        })
-    }, 250)
-    return () => window.clearTimeout(timer)
-  }, [dialogOpen, productDraft.categoryId, productDraft.brandId])
-
-  useEffect(() => {
-    if (!batchOpen || !batchHeader.categoryId) return
-    const controller = new AbortController()
-    const timer = window.setTimeout(() => {
-      void api<CatalogAssociations>(`/procurements/catalog-associations?category_id=${encodeURIComponent(batchHeader.categoryId)}`, { signal: controller.signal })
-        .then((result) => {
-          if (controller.signal.aborted) return
-          if (result.code !== 0) {
-            setBatchAssociationError(result.message || "类目关联加载失败")
-            return
-          }
-          setBatchAssociations(result.data)
-          setBatchAssociationError("")
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setBatchAssociationError("类目关联加载失败，请稍后重试")
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) setBatchAssociationLoading(false)
-        })
-    }, 250)
-    return () => {
-      window.clearTimeout(timer)
-      controller.abort()
-    }
-  }, [batchOpen, batchHeader.categoryId])
-
   // 类目变化（含关联成功后）按当前字段值刷新「字段 → eBay 属性 / 95分 字段」提示（400ms 去抖）
   useEffect(() => {
     if (!dialogOpen || !productDraft.categoryId) {
@@ -932,7 +932,6 @@ export function ProcurementWorkspace() {
     return () => window.clearTimeout(timer)
   }, [
     dialogOpen,
-    associations?.ebay_category,
     productDraft.categoryId,
     productDraft.series,
     productDraft.articleNo,
@@ -966,6 +965,34 @@ export function ProcurementWorkspace() {
     }, 400)
     return () => window.clearTimeout(timer)
   }, [dialogOpen, productDraft.categoryId])
+
+  // 品牌变化时加载品牌关联的小程序款式库，供「小程序」页签选择商品款式
+  useEffect(() => {
+    const seq = mpSeriesSeqRef.current + 1
+    mpSeriesSeqRef.current = seq
+    const brandId = dialogOpen ? productDraft.brandId : ""
+    const timer = window.setTimeout(() => {
+      if (mpSeriesSeqRef.current !== seq) return
+      if (!brandId) {
+        setMpSeries(null)
+        setMpSeriesLoading(false)
+        return
+      }
+      setMpSeriesLoading(true)
+      void api<MiniprogramSeriesResult>(`/procurements/miniprogram-series?brand_id=${encodeURIComponent(brandId)}`)
+        .then((result) => {
+          if (mpSeriesSeqRef.current !== seq) return
+          setMpSeries(result.code === 0 && result.data ? result.data : null)
+        })
+        .catch(() => {
+          if (mpSeriesSeqRef.current === seq) setMpSeries(null)
+        })
+        .finally(() => {
+          if (mpSeriesSeqRef.current === seq) setMpSeriesLoading(false)
+        })
+    }, brandId ? 250 : 0)
+    return () => window.clearTimeout(timer)
+  }, [dialogOpen, productDraft.brandId])
 
   const loadProductOptions = useCallback(async (search: string) => {
     const params = new URLSearchParams()
@@ -1118,10 +1145,6 @@ export function ProcurementWorkspace() {
     setExistingImages([])
     setRemovedImageIds([])
     setPrimaryRemoved(false)
-    setAssociations(null)
-    setAssociationLoading(false)
-    associationKeyRef.current = ""
-    associationSeqRef.current += 1
     setAttributeFields({})
     setAttributeNote("")
     setCatalogAttributes([])
@@ -1131,6 +1154,12 @@ export function ProcurementWorkspace() {
     setFen95Public(emptyFen95PublicValues())
     setFen95Qualities([])
     setFen95Warning("")
+    setWechatMpAttrs(emptyWechatMpAttributes())
+    setMpCustomSpecName("")
+    setMpCustomSpecOpen(false)
+    setMpSeries(null)
+    setMpSeriesLoading(false)
+    mpSeriesSeqRef.current += 1
     attributeSeqRef.current += 1
     aspectTranslateAt.current.clear()
     clearCreateImage()
@@ -1171,6 +1200,34 @@ export function ProcurementWorkspace() {
       local_field: row.local_field,
       values: row.values.map((item) => ({ value: item.value, value_zh: item.value_zh })),
     }))
+    for (const row of fen95Attributes) {
+      aspectPayload.push({
+        name: `fen95:${row.id}`,
+        name_zh: `95分 ${row.name}`,
+        values: row.value_options.slice(0, 30).map((value) => ({ value })),
+      })
+    }
+    if (fen95Qualities.length) aspectPayload.push({
+      name: "fen95:quality",
+      name_zh: "95分成色（仅根据可见磨损选择）",
+      values: fen95Qualities.map((item) => ({ value: String(item.id), value_zh: item.name })),
+    })
+    aspectPayload.push({ name: "fen95:parts", name_zh: "95分配件（仅填写图片中明确可见的随附物品）" })
+    aspectPayload.push({
+      name: "wechat_mp:condition",
+      name_zh: "小程序成色等级（仅根据可见磨损选择）",
+      values: WECHAT_MP_CONDITION_OPTIONS.map((value) => ({ value })),
+    })
+    for (const label of WECHAT_MP_PRESET_SPECS) aspectPayload.push({
+      name: `wechat_mp:spec:${label}`,
+      name_zh: `小程序规格 ${label}`,
+    })
+    aspectPayload.push({ name: "wechat_mp:accessories", name_zh: "小程序配件清单（仅填写图片中明确可见的随附物品）" })
+    if (mpSeriesOptions.length) aspectPayload.push({
+      name: "wechat_mp:series",
+      name_zh: "小程序商品款式（仅在图片证据充分时选择）",
+      values: mpSeriesOptions.slice(0, 80).map((item) => ({ value: item.id, value_zh: item.name })),
+    })
     if (recognitionTimer.current) clearTimeout(recognitionTimer.current)
     setRecognizeSource(source)
     if (!keepExisting) {
@@ -1185,6 +1242,47 @@ export function ProcurementWorkspace() {
       if (found.mode === "model") {
         if (found.title && !keepExisting) setCreateTitle(found.title)
         setCreateProfile(found.profile)
+        const recognized = found.extraAspects ?? {}
+        const fen95Values: Record<string, string> = {}
+        for (const row of fen95Attributes) {
+          const value = recognized[`fen95:${row.id}`]
+          if (value) fen95Values[String(row.id)] = value
+        }
+        if (Object.keys(fen95Values).length) setFen95PropertyValues((current) =>
+          keepExisting ? { ...fen95Values, ...current } : { ...current, ...fen95Values },
+        )
+        const quality = recognized["fen95:quality"]
+        const sizeMark = (found.profile.size_mark || "")
+          .replace(/(\d)\s*cm\b/gi, "$1 厘米")
+          .replace(/(\d)\s*mm\b/gi, "$1 毫米")
+        setFen95Public((current) => ({
+          ...current,
+          quality: quality && (!keepExisting || !current.quality) ? quality : current.quality,
+          size: sizeMark && !/[A-Za-z]/.test(sizeMark) && (!keepExisting || !current.size)
+            ? sizeMark
+            : current.size,
+          parts: recognized["fen95:parts"] && (!keepExisting || !current.parts) ? recognized["fen95:parts"].slice(0, 32) : current.parts,
+          flaw_desc: found.profile.defects && !/[A-Za-z]/.test(found.profile.defects) && (!keepExisting || !current.flaw_desc)
+            ? found.profile.defects.slice(0, 64) : current.flaw_desc,
+        }))
+        const mpCondition = recognized["wechat_mp:condition"]
+        const mpSeries = mpSeriesOptions.find((item) => item.id === recognized["wechat_mp:series"])
+        const mpSpecs = WECHAT_MP_PRESET_SPECS.flatMap((label) => {
+          const value = recognized[`wechat_mp:spec:${label}`]
+          return value ? [{ label, value }] : []
+        })
+        setWechatMpAttrs((current) => {
+          const specs = new Map(current.specs.map((item) => [item.label, item]))
+          for (const item of mpSpecs) if (!keepExisting || !specs.get(item.label)?.value) specs.set(item.label, item)
+          return {
+            ...current,
+            condition: mpCondition && (!keepExisting || !current.condition) ? mpCondition : current.condition,
+            accessories: recognized["wechat_mp:accessories"] && (!keepExisting || !current.accessories) ? recognized["wechat_mp:accessories"] : current.accessories,
+            seriesId: mpSeries && (!keepExisting || !current.seriesId) ? mpSeries.id : current.seriesId,
+            seriesName: mpSeries && (!keepExisting || !current.seriesName) ? mpSeries.name : current.seriesName,
+            specs: Array.from(specs.values()),
+          }
+        })
         setProductDraft((current) => ({
           ...current,
           series: keepExisting ? current.series || found.profile.series || "" : found.profile.series || current.series,
@@ -1349,9 +1447,6 @@ export function ProcurementWorkspace() {
 
   function openBatch() {
     setBatchHeader({ ...emptyBatchHeader })
-    setBatchAssociations(null)
-    setBatchAssociationError("")
-    setBatchAssociationLoading(false)
     setBatchLines((current) => {
       releaseBatchLines(current)
       return []
@@ -1566,6 +1661,29 @@ export function ProcurementWorkspace() {
     // 回填已保存的 95分类目属性值与公共属性（保存时写入 fen95_publish）
     setFen95PropertyValues(product?.fen95_properties ?? {})
     setFen95Public(fen95PublicFromApi(product?.fen95_public))
+    // 小程序规格参数：优先已保存 specs，旧商品没有时回退到材质 / 规格
+    const savedSpecs = (Array.isArray(product?.wechat_mp_specs) ? product.wechat_mp_specs : [])
+      .map((item) => ({ label: String(item?.label ?? "").trim(), value: String(item?.value ?? "").trim() }))
+      .filter((item) => item.label && item.value)
+    const initialSpecs = savedSpecs.length
+      ? savedSpecs
+      : [
+          { label: "材质", value: typeof product?.material === "string" ? product.material.trim() : "" },
+          { label: "尺寸", value: typeof product?.specification === "string" ? product.specification.trim() : "" },
+        ].filter((item) => item.value)
+    setMpCustomSpecName("")
+    setMpCustomSpecOpen(false)
+    // 回填已保存的小程序属性（保存时写入 product.attributes）
+    setWechatMpAttrs({
+      condition: typeof product?.wechat_mp_condition === "string" ? product.wechat_mp_condition : "",
+      specs: initialSpecs,
+      accessories: typeof product?.accessories === "string" ? product.accessories : "",
+      careNote: typeof product?.care_note === "string" ? product.care_note : "",
+      seriesId: typeof product?.wechat_mp_series_id === "string" ? product.wechat_mp_series_id : "",
+      seriesName: typeof product?.wechat_mp_series_name === "string" ? product.wechat_mp_series_name : "",
+      categoryId: typeof product?.wechat_mp_category_id === "string" ? product.wechat_mp_category_id : "",
+      categoryName: typeof product?.wechat_mp_category_name === "string" ? product.wechat_mp_category_name : "",
+    })
     setProductDraft(product ? {
       categoryId: product.category_id ? String(product.category_id) : "",
       brandId: product.brand_id ? String(product.brand_id) : "",
@@ -1600,7 +1718,45 @@ export function ProcurementWorkspace() {
     // 95分属性随类目变化，旧值对应的是旧类目的属性 id，直接清空
     setFen95Attributes([])
     setFen95PropertyValues({})
+    // 类目变化后自动匹配的小程序类目会更新，清除手动关联的小程序类目
+    setWechatMpAttrs((current) => ({ ...current, categoryId: "", categoryName: "" }))
     aspectTranslateAt.current.clear()
+  }
+
+  // 切换品牌时清空已选的小程序款式（款式库按品牌隔离）
+  function handleBrandChange(value: string) {
+    if (value !== productDraft.brandId) {
+      setWechatMpAttrs((current) => ({ ...current, seriesId: "", seriesName: "" }))
+    }
+    setProductDraft((current) => ({ ...current, brandId: value }))
+  }
+
+  // 小程序规格参数：勾选 / 取消规格与填写规格值
+  function toggleMpSpec(label: string) {
+    setWechatMpAttrs((current) => {
+      if (current.specs.some((item) => item.label === label)) {
+        return { ...current, specs: current.specs.filter((item) => item.label !== label) }
+      }
+      return { ...current, specs: [...current.specs, { label, value: "" }] }
+    })
+  }
+
+  function updateMpSpecValue(label: string, value: string) {
+    setWechatMpAttrs((current) => ({
+      ...current,
+      specs: current.specs.map((item) => (item.label === label ? { ...item, value } : item)),
+    }))
+  }
+
+  function addMpCustomSpec() {
+    const label = mpCustomSpecName.trim()
+    if (!label) return
+    setWechatMpAttrs((current) => {
+      if (current.specs.some((item) => item.label === label)) return current
+      return { ...current, specs: [...current.specs, { label, value: "" }] }
+    })
+    setMpCustomSpecName("")
+    setMpCustomSpecOpen(false)
   }
 
   function handleSupplierChange(value: string) {
@@ -1709,6 +1865,18 @@ export function ProcurementWorkspace() {
       ebay_aspects: Object.keys(ebayAspectValues).length ? ebayAspectValues : undefined,
       fen95_properties: Object.keys(fen95Values).length ? fen95Values : undefined,
       fen95_public: fen95PublicPayload(fen95Public),
+      wechat_mp_attributes: {
+        condition: wechatMpAttrs.condition || null,
+        specs: wechatMpAttrs.specs
+          .map((item) => ({ label: item.label.trim(), value: item.value.trim() }))
+          .filter((item) => item.label && item.value),
+        accessories: wechatMpAttrs.accessories.trim() || null,
+        care_note: wechatMpAttrs.careNote.trim() || null,
+        series_id: wechatMpAttrs.seriesId || null,
+        series_name: wechatMpAttrs.seriesId ? wechatMpAttrs.seriesName.trim() || null : null,
+        category_id: wechatMpAttrs.categoryId || null,
+        category_name: wechatMpAttrs.categoryId ? wechatMpAttrs.categoryName.trim() || null : null,
+      },
       recognized: Boolean(createProfile),
     }
     const body = {
@@ -1887,7 +2055,7 @@ export function ProcurementWorkspace() {
         <div className="flex flex-wrap items-start justify-between gap-3 border-b p-5">
           <div>
             <h1 className="text-xl font-semibold tracking-tight">采购管理</h1>
-            <p className="mt-1 text-sm text-muted-foreground">新建商品从这里开始：上传商品图登记采购，跟踪到货并入库，入库后写库存流水与商品成本。</p>
+            {/* <p className="mt-1 text-sm text-muted-foreground">新建商品从这里开始：上传商品图登记采购，跟踪到货并入库，入库后写库存流水与商品成本。</p> */}
           </div>
           {canCreate ? (
             <div className="flex flex-wrap gap-2">
@@ -2077,9 +2245,9 @@ export function ProcurementWorkspace() {
         <DialogContent className="max-w-3xl gap-0 p-0" initialFocus={procurementDialogTitleRef}>
           <DialogHeader className="border-b p-5 pr-10 pb-4">
             <DialogTitle ref={procurementDialogTitleRef} tabIndex={-1}>{editing ? "编辑采购单" : "新建采购单"}</DialogTitle>
-            <DialogDescription>
+            {/* <DialogDescription>
               按商品资料登记采购。上传图片后会填入可识别的字段。修改成本价会同步重算采购总额。
-            </DialogDescription>
+            </DialogDescription> */}
           </DialogHeader>
           <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
             <div className="space-y-4">
@@ -2087,51 +2255,6 @@ export function ProcurementWorkspace() {
             <div className="space-y-2">
               <Label htmlFor="procurement-category">商品类目</Label>
               <CategorySearchSelect id="procurement-category" value={productDraft.categoryId} onValueChange={handleCategoryChange} rootCode={BAG_CATEGORY_ROOT_CODE} />
-              {productDraft.categoryId ? (
-                <div className="space-y-1 rounded-lg border border-dashed bg-muted/40 px-3 py-2 text-xs leading-relaxed">
-                  {associationLoading ? (
-                    <p className="flex items-center gap-1.5 text-muted-foreground">
-                      <Loader2 className="size-3 animate-spin" aria-hidden />
-                      正在关联 eBay 类目与 95分 …
-                    </p>
-                  ) : associations ? (
-                    <>
-                      {associations.ebay_category ? (
-                        <>
-                          <p>
-                            <span className="text-muted-foreground">eBay 类目：</span>
-                            <span className="font-medium">
-                              {associations.ebay_category.name_zh
-                                ? `${associations.ebay_category.name_zh}（${associations.ebay_category.name}）`
-                                : associations.ebay_category.name}
-                            </span>
-                            <span className="ml-1 text-muted-foreground">#{associations.ebay_category.category_id}</span>
-                          </p>
-                          {associations.ebay_category.path_zh || associations.ebay_category.path ? (
-                            <p className="break-words text-muted-foreground">
-                              {associations.ebay_category.path_zh || associations.ebay_category.path}
-                              {associations.ebay_category.path_zh && associations.ebay_category.path ? (
-                                <span className="block break-words">{associations.ebay_category.path}</span>
-                              ) : null}
-                            </p>
-                          ) : null}
-                        </>
-                      ) : associations.ebay_category_note ? (
-                        <p className="text-amber-600">{associations.ebay_category_note}</p>
-                      ) : null}
-                      {associations.fen95_category ? (
-                        <p>
-                          <span className="text-muted-foreground">95分 类目：</span>
-                          <span className="font-medium">{associations.fen95_category.nodes.map((node) => node.name).join(" / ")}</span>
-                          <span className="ml-1 text-muted-foreground">
-                            #{associations.fen95_category.nodes.map((node) => node.id).join(" / ")}
-                          </span>
-                        </p>
-                      ) : null}
-                    </>
-                  ) : null}
-                </div>
-              ) : null}
             </div>
             {!hasImageSections ? (
               productDraft.categoryId ? (
@@ -2152,7 +2275,8 @@ export function ProcurementWorkspace() {
                     />
                   </label>
                   <p className="text-sm text-muted-foreground">
-                    选择图片上传（支持多选）。上传后默认进入细节图，可拖到「商品图片」设为主图并拖动排序。
+                    选择图片上传（支持多选）
+                    {/* 。上传后默认进入细节图，可拖到「商品图片」设为主图并拖动排序。 */}
                   </p>
                 </div>
               </div>
@@ -2355,48 +2479,7 @@ export function ProcurementWorkspace() {
                   {productDraft.categoryId ? (
                   <div className="space-y-2">
                     <Label htmlFor="procurement-brand">品牌</Label>
-                    <BrandSearchSelect id="procurement-brand" value={productDraft.brandId} onValueChange={(value) => setProductDraft((current) => ({ ...current, brandId: value }))} />
-                    {productDraft.brandId ? (
-                      <div className="space-y-1 rounded-lg border border-dashed bg-muted/40 px-3 py-2 text-xs leading-relaxed">
-                        {associationLoading ? (
-                          <p className="flex items-center gap-1.5 text-muted-foreground">
-                            <Loader2 className="size-3 animate-spin" aria-hidden />
-                            正在关联 eBay 品牌与 95分 …
-                          </p>
-                        ) : associations ? (
-                          <>
-                            {associations.ebay_brand ? (
-                              <p>
-                                <span className="text-muted-foreground">eBay Brand：</span>
-                                <span className="font-medium">{associations.ebay_brand}</span>
-                              </p>
-                            ) : null}
-                            {associations.fen95_brand ? (
-                              <p>
-                                <span className="text-muted-foreground">95分 品牌：</span>
-                                <span className="font-medium">
-                                  {associations.fen95_brand.name || `#${associations.fen95_brand.id}`}
-                                </span>
-                                {associations.fen95_brand.name ? (
-                                  <span className="ml-1 text-muted-foreground">#{associations.fen95_brand.id}</span>
-                                ) : null}
-                              </p>
-                            ) : associations.fen95_brand_candidates.length ? (
-                              <p className="text-amber-600">
-                                95分 品牌未唯一匹配，候选：
-                                {associations.fen95_brand_candidates
-                                  .map((candidate) =>
-                                    candidate.name ? `${candidate.name}（#${candidate.id}）` : `#${candidate.id}`
-                                  )
-                                  .join("、")}
-                              </p>
-                            ) : (
-                              <p className="text-muted-foreground">95分 品牌：未匹配</p>
-                            )}
-                          </>
-                        ) : null}
-                      </div>
-                    ) : null}
+                    <BrandSearchSelect id="procurement-brand" value={productDraft.brandId} onValueChange={handleBrandChange} />
                     {createProfile && !productDraft.brandId ? (
                       <p className="text-xs text-muted-foreground">
                         {createProfile.brand
@@ -2414,7 +2497,7 @@ export function ProcurementWorkspace() {
             <div className="space-y-4">
               <h3 className="text-sm font-semibold">商品属性</h3>
               <div role="tablist" aria-label="商品属性平台" className="flex gap-4 border-b text-sm">
-                {([["ebay", "eBay"], ["fen95", "95分"]] as const).map(([key, label]) => (
+                {([["ebay", "eBay"], ["fen95", "95分"], ["wechat_mp", "小程序"]] as const).map(([key, label]) => (
                   <button
                     key={key}
                     type="button"
@@ -2531,7 +2614,7 @@ export function ProcurementWorkspace() {
                   </div>
                 </div>
                 </>
-              ) : (
+              ) : aspectTab === "fen95" ? (
                 <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <Label>95分属性</Label>
@@ -2594,6 +2677,177 @@ export function ProcurementWorkspace() {
                       {fen95Warning || "当前类目暂无 95 分属性"}
                     </p>
                   )}
+                </div>
+              ) : (
+                <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <Label>小程序属性</Label>
+                    {/* <span className="text-xs text-muted-foreground">
+                      同步接口固定字段，不随类目变化；标题、品牌（必填）、类目取商品资料，款式取自品牌关联的小程序款式库，售价按挂售价格自动转为分
+                    </span> */}
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="procurement-mp-series">商品款式</Label>
+                      <SearchableSelect
+                        id="procurement-mp-series"
+                        value={wechatMpAttrs.seriesId}
+                        selectedLabel={wechatMpAttrs.seriesName || undefined}
+                        emptyOptionLabel={productDraft.brandId ? MP_SERIES_NONE_LABEL : undefined}
+                        disabled={!productDraft.brandId || mpSeriesLoading}
+                        placeholder={productDraft.brandId ? "搜索并选择品牌关联的款式" : "请先选择商品品牌"}
+                        searchPlaceholder="输入款式名称搜索"
+                        emptyText={mpSeriesLoading ? "加载中…" : "该品牌暂无关联款式"}
+                        loadOptions={mpSeriesLoader}
+                        onValueChange={(value) => {
+                          const matched = mpSeriesOptions.find((item) => item.id === value)
+                          setWechatMpAttrs((current) => ({
+                            ...current,
+                            seriesId: value,
+                            seriesName: value ? matched?.name ?? current.seriesName : "",
+                          }))
+                        }}
+                      />
+                      {!productDraft.brandId ? (
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          款式数据来自商品品牌关联的小程序款式库，先选择品牌后可选
+                        </p>
+                      ) : mpSeriesLoading ? (
+                        <p className="flex items-center gap-1.5 text-[11px] leading-snug text-muted-foreground">
+                          <Loader2 className="size-3 animate-spin" aria-hidden />
+                          正在加载品牌款式…
+                        </p>
+                      ) : mpSeries?.warning ? (
+                        <p className="text-[11px] leading-snug text-amber-600">{mpSeries.warning}</p>
+                      ) : mpSeriesOptions.length ? (
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          {mpSeries?.miniprogram_brand?.name
+                            ? `来自小程序品牌「${mpSeries.miniprogram_brand.name}」，共 ${mpSeriesOptions.length} 个款式`
+                            : `共 ${mpSeriesOptions.length} 个款式`}
+                        </p>
+                      ) : mpSeries?.miniprogram_brand ? (
+                        <p className="text-[11px] leading-snug text-muted-foreground">
+                          小程序品牌「{mpSeries.miniprogram_brand.name || mpSeries.miniprogram_brand.id}」暂无款式，可在小程序后台品牌款式库维护
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="procurement-mp-condition">成色等级</Label>
+                      <FilterSelect
+                        id="procurement-mp-condition"
+                        label="成色等级"
+                        value={wechatMpAttrs.condition}
+                        onValueChange={(value) =>
+                          setWechatMpAttrs((current) => ({ ...current, condition: value }))
+                        }
+                        className="w-full"
+                        options={[
+                          { value: "", label: "选择成色等级" },
+                          ...WECHAT_MP_CONDITION_OPTIONS.map((value) => ({ value, label: value })),
+                        ]}
+                      />
+                      <p className="text-[11px] leading-snug text-muted-foreground">
+                        与小程序商城成色等级一致，挂售时按此分值下发
+                      </p>
+                    </div>
+                    <div className="space-y-3 rounded-md border bg-background/60 p-3 sm:col-span-2">
+                      <div className="space-y-1">
+                        <Label>规格参数</Label>
+                        <p className="text-[11px] leading-snug text-muted-foreground">选择要填写的规格</p>
+                      </div>
+                      <div className="flex flex-wrap gap-x-5 gap-y-2">
+                        {mpSpecLabels.map((label) => (
+                          <label key={label} className="flex cursor-pointer items-center gap-2 text-sm">
+                            <input
+                              type="checkbox"
+                              checked={wechatMpAttrs.specs.some((item) => item.label === label)}
+                              onChange={() => toggleMpSpec(label)}
+                              className="size-4 accent-primary"
+                            />
+                            {label}
+                          </label>
+                        ))}
+                      </div>
+                      <div>
+                        <button
+                          type="button"
+                          className="text-sm text-primary hover:underline"
+                          onClick={() => setMpCustomSpecOpen((current) => !current)}
+                        >
+                          {mpCustomSpecOpen ? "▾" : "▸"} 添加自定义规格
+                        </button>
+                        {mpCustomSpecOpen ? (
+                          <div className="mt-2 flex flex-wrap items-center gap-2">
+                            <Input
+                              aria-label="规格名称"
+                              value={mpCustomSpecName}
+                              maxLength={32}
+                              placeholder="规格名称，如：配件清单"
+                              className="max-w-[240px]"
+                              onChange={(event) => setMpCustomSpecName(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  event.preventDefault()
+                                  addMpCustomSpec()
+                                }
+                              }}
+                            />
+                            <Button type="button" variant="outline" size="sm" onClick={addMpCustomSpec}>
+                              添加
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                      {wechatMpAttrs.specs.length ? (
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          {wechatMpAttrs.specs.map((item) => (
+                            <div key={item.label} className="space-y-1.5">
+                              <Label htmlFor={`procurement-mp-spec-${item.label}`}>{item.label}</Label>
+                              <Input
+                                id={`procurement-mp-spec-${item.label}`}
+                                value={item.value}
+                                maxLength={512}
+                                placeholder={`请输入${item.label}`}
+                                onChange={(event) => updateMpSpecValue(item.label, event.target.value)}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="procurement-mp-accessories">配件清单</Label>
+                      <textarea
+                        id="procurement-mp-accessories"
+                        value={wechatMpAttrs.accessories}
+                        maxLength={1000}
+                        placeholder="多个配件用逗号或换行分隔，如：防尘袋、肩带、原装盒"
+                        className={ENTRY_TEXTAREA_CLASS}
+                        onChange={(event) => setWechatMpAttrs((current) => ({ ...current, accessories: event.target.value }))}
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="procurement-mp-defects">瑕疵说明</Label>
+                      <textarea
+                        id="procurement-mp-defects"
+                        value={productDraft.defects}
+                        placeholder="写明位置与程度，例如：内袋边缘轻微磨损"
+                        className={ENTRY_TEXTAREA_CLASS}
+                        onChange={(event) => setProductDraft((current) => ({ ...current, defects: event.target.value }))}
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <Label htmlFor="procurement-mp-care-note">保养说明</Label>
+                      <textarea
+                        id="procurement-mp-care-note"
+                        value={wechatMpAttrs.careNote}
+                        maxLength={1000}
+                        placeholder="如 避免暴晒、定期护理"
+                        className={ENTRY_TEXTAREA_CLASS}
+                        onChange={(event) => setWechatMpAttrs((current) => ({ ...current, careNote: event.target.value }))}
+                      />
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -2711,20 +2965,8 @@ export function ProcurementWorkspace() {
               <Label>商品类目 <span className="text-destructive">*</span></Label>
               <CategorySearchSelect value={batchHeader.categoryId} onValueChange={(categoryId) => {
                 setBatchHeader((current) => ({ ...current, categoryId }))
-                setBatchAssociations(null)
-                setBatchAssociationError("")
-                setBatchAssociationLoading(Boolean(categoryId))
               }} rootCode={BAG_CATEGORY_ROOT_CODE} required />
-              {batchHeader.categoryId ? (
-                <div className="space-y-1 rounded-lg border border-dashed bg-muted/40 px-3 py-2 text-xs leading-relaxed">
-                  {batchAssociationLoading ? <p className="flex items-center gap-1.5 text-muted-foreground"><Loader2 className="size-3 animate-spin" />正在关联 eBay 类目与 95分…</p> : batchAssociationError ? <p className="text-destructive">{batchAssociationError}</p> : batchAssociations ? (
-                    <>
-                      <p><span className="text-muted-foreground">eBay 类目：</span>{batchAssociations.ebay_category ? <><span className="font-medium">{batchAssociations.ebay_category.name_zh || batchAssociations.ebay_category.name}</span><span className="ml-1 text-muted-foreground">#{batchAssociations.ebay_category.category_id}</span></> : <span className="text-amber-600">{batchAssociations.ebay_category_note || "暂未映射"}</span>}</p>
-                      <p><span className="text-muted-foreground">95分 类目：</span>{batchAssociations.fen95_category ? <><span className="font-medium">{batchAssociations.fen95_category.nodes.map((node) => node.name).join(" / ")}</span><span className="ml-1 text-muted-foreground">#{batchAssociations.fen95_category.nodes.map((node) => node.id).join(" / ")}</span></> : <span className="text-amber-600">暂未映射</span>}</p>
-                    </>
-                  ) : null}
-                </div>
-              ) : <p className="text-xs text-muted-foreground">用于本次批量采购中新建的商品</p>}
+              <p className="text-xs text-muted-foreground">用于本次批量采购中新建的商品</p>
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">

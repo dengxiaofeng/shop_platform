@@ -152,10 +152,10 @@ export function DashboardOverview() {
       </section>
 
       <section aria-label="商品与任务指标" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <MetricCard title="商品总数" value={metrics?.products_total} detail="商品库中的全部商品" icon={ShoppingBag} href="/products" />
-        <MetricCard title="可售商品" value={metrics?.products_available} detail="当前可销售的商品" icon={PackageCheck} href="/products" />
-        <MetricCard title="平台刊登" value={metrics?.listings_total} detail="已建立的平台商品记录" icon={Boxes} href="/publishing" />
-        <MetricCard title="进行中任务" value={metrics?.running_tasks} detail="排队、执行或重试中" icon={RefreshCw} href="/tasks" />
+        <MetricCard title="商品总数" value={metrics?.products_total} detail="商品库中的全部商品" icon={ShoppingBag} />
+        <MetricCard title="可售商品" value={metrics?.products_available} detail="当前可销售的商品" icon={PackageCheck} />
+        <MetricCard title="平台刊登" value={metrics?.listings_total} detail="已建立的平台商品记录" icon={Boxes} />
+        <MetricCard title="进行中任务" value={metrics?.running_tasks} detail="排队、执行或重试中" icon={RefreshCw} />
       </section>
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(340px,1fr)]">
@@ -189,8 +189,8 @@ export function DashboardOverview() {
   )
 }
 
-function MetricCard({ title, value, detail, icon: Icon, href }: { title: string; value?: number; detail: string; icon: LucideIcon; href: string }) {
-  return <Link href={href} className="group rounded-2xl border bg-card p-5 shadow-xs transition-colors hover:border-[#80aa95] hover:bg-accent/30 focus-visible:outline-2 focus-visible:outline-ring"><div className="flex items-start justify-between"><p className="text-sm text-muted-foreground">{title}</p><span className="flex size-8 items-center justify-center rounded-lg bg-[#eaf3ec] text-[#35745c] dark:bg-emerald-500/10 dark:text-emerald-300"><Icon className="size-4" /></span></div><p className="mt-2 text-3xl font-semibold tabular-nums">{value ?? "—"}</p><div className="mt-3 flex items-center justify-between gap-2 text-xs text-muted-foreground"><span>{detail}</span><ArrowRight className="size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5" /></div></Link>
+function MetricCard({ title, value, detail, icon: Icon }: { title: string; value?: number; detail: string; icon: LucideIcon }) {
+  return <div className="rounded-2xl border bg-card p-5 shadow-xs"><div className="flex items-start justify-between"><p className="text-sm text-muted-foreground">{title}</p><span className="flex size-8 items-center justify-center rounded-lg bg-[#eaf3ec] text-[#35745c] dark:bg-emerald-500/10 dark:text-emerald-300"><Icon className="size-4" /></span></div><p className="mt-2 text-3xl font-semibold tabular-nums">{value ?? "—"}</p><div className="mt-3 text-xs text-muted-foreground"><span>{detail}</span></div></div>
 }
 
 function TrendChart({ series }: { series: DayPoint[] }) {

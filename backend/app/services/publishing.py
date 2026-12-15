@@ -155,7 +155,17 @@ def _listing_sku_product(listing: PlatformProduct) -> tuple[ProductSku | None, P
 # 商品资料变更后，按平台筛出真正会影响刊登内容的字段，避免无关编辑产生「待同步」噪音。
 LISTING_SYNC_FIELDS: dict[str, frozenset[str]] = {
     "wechat_mp": frozenset(
-        {"title", "brand_id", "category_id", "condition_grade", "material", "specification", "defects", "sale_price"}
+        {
+            "title",
+            "brand_id",
+            "category_id",
+            "condition_grade",
+            "material",
+            "specification",
+            "defects",
+            "sale_price",
+            "wechat_mp_attributes",
+        }
     ),
     "ebay": frozenset(
         {
@@ -230,6 +240,29 @@ def _sync_fen95_properties_fingerprint(product: Product) -> str:
         return str(properties)
 
 
+def _sync_wechat_mp_attributes_fingerprint(product: Product) -> str:
+    attrs = product.attributes if isinstance(product.attributes, dict) else {}
+    payload = {
+        key: attrs.get(key)
+        for key in (
+            "accessories",
+            "care_note",
+            "authenticated",
+            "wechat_mp_series_id",
+            "wechat_mp_series_name",
+            "wechat_mp_category_id",
+            "wechat_mp_category_name",
+            "wechat_mp_condition",
+            "wechat_mp_specs",
+        )
+        if attrs.get(key) not in (None, "")
+    }
+    try:
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(payload)
+
+
 def product_sync_snapshot(product: Product, sku: ProductSku | None = None) -> dict[str, Any]:
     """商品上架相关字段快照，用于编辑前后对比出真实发生变化的字段。"""
     if sku is None:
@@ -247,6 +280,7 @@ def product_sync_snapshot(product: Product, sku: ProductSku | None = None) -> di
         "description": product.description,
         "ebay_aspects": _sync_aspects_fingerprint(product),
         "fen95_properties": _sync_fen95_properties_fingerprint(product),
+        "wechat_mp_attributes": _sync_wechat_mp_attributes_fingerprint(product),
         "sale_price": str(sku.sale_price) if sku is not None else None,
     }
 
@@ -426,7 +460,10 @@ def _wechat_mp_condition(product: Product, override: Any = None) -> float | None
     """成色文本 → 小程序 0-10 成色分；无法识别时返回 None（远端保持默认）。"""
     attrs = product.attributes if isinstance(product.attributes, dict) else {}
     raw = override if override not in (None, "") else (
-        product.condition_grade or attrs.get("condition_text") or attrs.get("condition")
+        attrs.get("wechat_mp_condition")
+        or product.condition_grade
+        or attrs.get("condition_text")
+        or attrs.get("condition")
     )
     text = str(raw or "").strip()
     if not text:
@@ -452,6 +489,53 @@ def _wechat_mp_condition(product: Product, override: Any = None) -> float | None
     return round(value, 2)
 
 
+def _normalize_wechat_mp_specs(raw: Any) -> list[dict[str, str]]:
+    """小程序规格参数规范化：仅保留 label/value 均有值的项，按 label 去重，最多 30 条。"""
+    entries: list[dict[str, str]] = []
+    if not isinstance(raw, list):
+        return entries
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()[:64]
+        value = str(item.get("value") or "").strip()[:512]
+        if label and value and not any(entry["label"] == label for entry in entries):
+            entries.append({"label": label, "value": value})
+    return entries[:30]
+
+
+def _format_wechat_mp_condition(value: Any) -> str:
+    """0-10 成色分 → 选项文本（如 9.5 / 9.0）；非数字原样截断保留。"""
+    text = str(value if value is not None else "").strip()
+    if not text:
+        return ""
+    try:
+        score = float(text)
+    except (TypeError, ValueError):
+        return text[:16]
+    if 0 <= score <= 10:
+        return f"{score:.1f}"
+    return text[:16]
+
+
+def _first_wechat_mp_text(*values: Any) -> str:
+    for value in values:
+        if value in (None, ""):
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
+def _wechat_mp_field_value(extra: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """优先返回 ``fields`` 中显式传入的值（含空值，表示清空），否则回退默认值。"""
+    for key in keys:
+        if key in extra:
+            return extra[key]
+    return default
+
+
 def build_wechat_mp_listing_payload(
     sku: ProductSku,
     product: Product,
@@ -467,12 +551,15 @@ def build_wechat_mp_listing_payload(
     - 品牌必填：小程序按品牌名称匹配本店品牌，商品未维护品牌时直接失败
     - 类目以 ``categoryLabel`` 自由文本下发，``categoryId`` 由适配器按名称解析
     - 图片仅接受 https 公网地址，小程序侧会下载后转存到自己的存储
+    - ``fields`` 中显式传入的属性键优先于商品资料 / 已保存属性（修改信息时提交表单改动）
     """
     from app.models.entities import ProductBrand, ProductCategory
 
     extra = dict(fields or {})
     brand = db.session.get(ProductBrand, product.brand_id) if product.brand_id else None
     brand_name = str(brand.name or "").strip() if brand is not None else ""
+    if not brand_name:
+        brand_name = _first_wechat_mp_text(extra.get("brandName"), extra.get("brand_name"))[:128]
     if not brand_name:
         raise PublishingError("小程序挂售需要商品品牌（小程序按品牌名称精确匹配，请先完善商品品牌）")
     price = int(price_cents or 0)
@@ -488,32 +575,79 @@ def build_wechat_mp_listing_payload(
         "stock": max(0, int(stock)),
         "status": "listed",
     }
+    category_label = ""
     if product.category_id:
         category = db.session.get(ProductCategory, product.category_id)
         if category is not None and str(category.name or "").strip():
-            payload["categoryLabel"] = str(category.name).strip()[:128]
-    for target, value, limit in (
-        ("material", product.material, 128),
-        ("size", product.specification, 128),
-        ("defects", product.defects, 1000),
+            category_label = str(category.name).strip()
+    if not category_label:
+        category_label = _first_wechat_mp_text(
+            extra.get("categoryLabel"), extra.get("category_name"), extra.get("categoryName")
+        )
+    if category_label:
+        payload["categoryLabel"] = category_label[:128]
+    for target, value, keys, limit in (
+        ("material", product.material, ("material",), 128),
+        ("size", product.specification, ("size",), 128),
+        ("defects", product.defects, ("defects",), 1000),
     ):
-        text = str(value or "").strip()
+        raw = _wechat_mp_field_value(extra, *keys, default=value)
+        text = str(raw or "").strip()
         if text:
             payload[target] = text[:limit]
 
     attrs = product.attributes if isinstance(product.attributes, dict) else {}
-    for target, key in (("accessories", "accessories"), ("careNote", "care_note")):
-        text = str(attrs.get(key) or "").strip()
+    for target, keys, fallback in (
+        ("accessories", ("accessories",), attrs.get("accessories")),
+        ("careNote", ("careNote", "care_note"), attrs.get("care_note")),
+    ):
+        raw = _wechat_mp_field_value(extra, *keys, default=fallback)
+        text = str(raw or "").strip()
         if text:
             payload[target] = text[:1000]
-    if isinstance(attrs.get("authenticated"), bool):
-        payload["authenticated"] = attrs["authenticated"]
+    specs_raw = _wechat_mp_field_value(extra, "specs", default=attrs.get("wechat_mp_specs"))
+    spec_entries = _normalize_wechat_mp_specs(specs_raw)
+    if spec_entries:
+        payload["specs"] = spec_entries
+    auth_raw = _wechat_mp_field_value(extra, "authenticated", default=attrs.get("authenticated"))
+    if isinstance(auth_raw, bool):
+        payload["authenticated"] = auth_raw
+    series_raw = _wechat_mp_field_value(
+        extra, "seriesId", "series_id", default=attrs.get("wechat_mp_series_id")
+    )
+    series_id = str(series_raw or "").strip()
+    if series_id:
+        payload["seriesId"] = series_id[:64]
+    mp_category_raw = _wechat_mp_field_value(
+        extra, "categoryId", "category_id", default=attrs.get("wechat_mp_category_id")
+    )
+    mp_category_id = str(mp_category_raw or "").strip()
+    if mp_category_id:
+        # 采购单手动关联的小程序类目优先，适配器不再按类目名覆盖
+        payload["categoryId"] = mp_category_id[:64]
 
-    condition = _wechat_mp_condition(product, extra.get("condition"))
+    if "condition" in extra:
+        raw_condition = str(extra.get("condition") or "").strip()
+        condition = _wechat_mp_condition(product, raw_condition) if raw_condition else None
+    else:
+        condition = _wechat_mp_condition(product)
     if condition is not None:
         payload["condition"] = condition
 
-    images = _wechat_mp_image_urls(product)
+    override_images: list[str] = []
+    raw_images = extra.get("images")
+    if isinstance(raw_images, list):
+        for item in raw_images:
+            if isinstance(item, dict):
+                url = str(item.get("src") or item.get("url") or "").strip()
+            else:
+                url = str(item or "").strip()
+            if url.startswith("https://") and url not in override_images:
+                override_images.append(url)
+    images = override_images[:_WECHAT_MP_MAX_IMAGES] if override_images else _wechat_mp_image_urls(product)
+    cover_override = str(extra.get("cover") or "").strip()
+    if cover_override.startswith("https://"):
+        images = [cover_override, *[url for url in images if url != cover_override]][:_WECHAT_MP_MAX_IMAGES]
     if images:
         payload["cover"] = images[0]
         # cover 是独立封面字段；商品图分组从 images 的 appearance 标签读取。
@@ -523,6 +657,293 @@ def build_wechat_mp_listing_payload(
         ]
 
     return payload
+
+
+_WECHAT_MP_EDITABLE_REMOTE = frozenset({"active", "inactive", "delisted", "listed"})
+
+
+def _wechat_mp_listing_fields(
+    listing: PlatformProduct, product: Product | None = None
+) -> dict[str, Any]:
+    """小程序刊登可编辑字段快照（修改信息表单回填，含完整商品属性）。
+
+    优先读取上次修改保存的 ``meta["wechat_mp"]``，其次回退到挂售载荷 ``meta`` 顶层，
+    最后回退到商品资料 / 属性，兼容修改功能上线前发布的旧记录。
+    """
+    meta = listing.payload if isinstance(listing.payload, dict) else {}
+    saved = meta.get("wechat_mp") if isinstance(meta.get("wechat_mp"), dict) else {}
+    attrs = (
+        product.attributes
+        if product is not None and isinstance(product.attributes, dict)
+        else {}
+    )
+    raw_images = saved.get("images") if isinstance(saved.get("images"), list) else meta.get("images")
+    images: list[str] = []
+    if isinstance(raw_images, list):
+        for item in raw_images:
+            if isinstance(item, dict):
+                url = str(item.get("src") or item.get("url") or "").strip()
+            else:
+                url = str(item or "").strip()
+            if url.startswith("https://") and url not in images:
+                images.append(url)
+    cover = str(saved.get("cover") or meta.get("cover") or "").strip()
+    if cover.startswith("https://") and cover not in images:
+        images.insert(0, cover)
+    if not cover and images:
+        cover = images[0]
+    price_raw = saved.get("price")
+    if price_raw in (None, ""):
+        price_raw = str(listing.price) if listing.price is not None else ""
+
+    def _pick(*keys: str) -> Any:
+        for source in (saved, meta):
+            for key in keys:
+                if key in source:
+                    return source.get(key)
+        return None
+
+    def _has(*keys: str) -> bool:
+        return any(key in saved for key in keys) or any(key in meta for key in keys)
+
+    brand_id_raw = _pick("brand_id", "brandId")
+    if brand_id_raw in (None, "") and product is not None:
+        brand_id_raw = product.brand_id
+    try:
+        brand_id = int(brand_id_raw) if brand_id_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        brand_id = None
+
+    condition = ""
+    if "condition" in saved:
+        condition = _format_wechat_mp_condition(saved.get("condition"))
+    elif "condition" in meta:
+        condition = _format_wechat_mp_condition(meta.get("condition"))
+    elif product is not None:
+        score = _wechat_mp_condition(product, attrs.get("wechat_mp_condition"))
+        condition = _format_wechat_mp_condition(score) if score is not None else ""
+
+    material = (
+        _first_wechat_mp_text(_pick("material"))
+        if _has("material")
+        else _first_wechat_mp_text(product.material if product is not None else "")
+    )
+    size = (
+        _first_wechat_mp_text(_pick("size"))
+        if _has("size")
+        else _first_wechat_mp_text(product.specification if product is not None else "")
+    )
+    defects = (
+        _first_wechat_mp_text(_pick("defects"))
+        if _has("defects")
+        else _first_wechat_mp_text(product.defects if product is not None else "")
+    )
+    accessories = (
+        _first_wechat_mp_text(_pick("accessories"))
+        if _has("accessories")
+        else _first_wechat_mp_text(attrs.get("accessories"))
+    )
+    care_note = (
+        _first_wechat_mp_text(_pick("care_note", "careNote"))
+        if _has("care_note", "careNote")
+        else _first_wechat_mp_text(attrs.get("care_note"))
+    )
+    series_id = (
+        _first_wechat_mp_text(_pick("series_id", "seriesId"))
+        if _has("series_id", "seriesId")
+        else _first_wechat_mp_text(attrs.get("wechat_mp_series_id"))
+    )
+    series_name = (
+        _first_wechat_mp_text(_pick("series_name", "seriesName"))
+        if _has("series_name", "seriesName")
+        else _first_wechat_mp_text(attrs.get("wechat_mp_series_name"))
+    )
+    category_id = (
+        _first_wechat_mp_text(_pick("category_id", "categoryId"))
+        if _has("category_id", "categoryId")
+        else _first_wechat_mp_text(attrs.get("wechat_mp_category_id"))
+    )
+    category_name = (
+        _first_wechat_mp_text(_pick("category_name", "categoryLabel", "categoryName"))
+        if _has("category_name", "categoryLabel", "categoryName")
+        else _first_wechat_mp_text(attrs.get("wechat_mp_category_name"))
+    )
+    specs_raw = _pick("specs") if _has("specs") else attrs.get("wechat_mp_specs")
+    specs = _normalize_wechat_mp_specs(specs_raw)
+    auth_raw = _pick("authenticated") if _has("authenticated") else attrs.get("authenticated")
+    authenticated = auth_raw if isinstance(auth_raw, bool) else None
+
+    return {
+        "title": str(saved.get("title") or meta.get("title") or listing.title or "").strip(),
+        "price": str(price_raw),
+        "cover": cover,
+        "images": images,
+        "brand_id": brand_id,
+        "brand_name": _first_wechat_mp_text(_pick("brand_name", "brandName")),
+        "category_id": category_id,
+        "category_name": category_name,
+        "series_id": series_id,
+        "series_name": series_name,
+        "condition": condition,
+        "specs": specs,
+        "accessories": accessories,
+        "care_note": care_note,
+        "defects": defects,
+        "material": material,
+        "size": size,
+        "authenticated": authenticated,
+    }
+
+
+def _wechat_mp_listing_editable(listing: PlatformProduct) -> tuple[bool, str]:
+    """小程序刊登可编辑判定：在售或已下架状态允许修改信息。"""
+    remote = str(listing.remote_status or "").lower()
+    if remote in _WECHAT_MP_EDITABLE_REMOTE:
+        return True, "已下架" if remote in {"inactive", "delisted"} else "在售"
+    return False, ""
+
+
+def _wechat_mp_listing_update_payload(
+    listing: PlatformProduct,
+    sku: ProductSku,
+    product: Product,
+    incoming_fields: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], Decimal]:
+    """构造小程序商品修改载荷：保留商品上下架状态，更新标题/售价/图片/商品属性。"""
+    from app.services.inventory import available_for_sku
+
+    current = _wechat_mp_listing_fields(listing, product)
+    incoming = dict(incoming_fields or {})
+    title = str(incoming.get("title") if incoming.get("title") not in (None, "") else current.get("title") or product.title or "").strip()
+    if not title:
+        raise PublishingError("请填写挂售标题")
+    title = title[:255]
+    price_raw = incoming.get("price") if incoming.get("price") not in (None, "") else current.get("price")
+    try:
+        price = Decimal(str(price_raw)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (ArithmeticError, ValueError):
+        raise PublishingError("价格格式无效") from None
+    if not price.is_finite() or price <= 0:
+        raise PublishingError("小程序挂售价格须大于 0")
+
+    if isinstance(incoming.get("images"), list):
+        images: list[str] = []
+        for entry in incoming["images"]:
+            if isinstance(entry, dict):
+                url = str(entry.get("src") or entry.get("url") or "").strip()
+            else:
+                url = str(entry or "").strip()
+            if not url:
+                continue
+            if not url.startswith("https://"):
+                raise PublishingError("商品图须为 https:// 开头")
+            if url not in images:
+                images.append(url)
+    else:
+        images = list(current.get("images") or [])
+
+    cover_in = str(incoming.get("cover") or "").strip()
+    cover = cover_in or str(current.get("cover") or "").strip()
+    if not cover and images:
+        cover = images[0]
+    if not cover:
+        raise PublishingError("请设置主图")
+    if not cover.startswith("https://"):
+        raise PublishingError("主图须为 https:// 开头")
+    ordered_images: list[str] = []
+    for url in [cover, *images]:
+        if url and url not in ordered_images:
+            ordered_images.append(url)
+    if len(ordered_images) > _WECHAT_MP_MAX_IMAGES:
+        raise PublishingError(f"商品图最多 {_WECHAT_MP_MAX_IMAGES} 张")
+
+    def _merged_text(keys: tuple[str, ...], current_key: str, limit: int) -> str:
+        for key in keys:
+            if key in incoming:
+                return str(incoming.get(key) or "").strip()[:limit]
+        return str(current.get(current_key) or "").strip()[:limit]
+
+    material = _merged_text(("material",), "material", 128)
+    size = _merged_text(("size",), "size", 128)
+    defects = _merged_text(("defects",), "defects", 1000)
+    accessories = _merged_text(("accessories",), "accessories", 1000)
+    care_note = _merged_text(("care_note", "careNote"), "care_note", 1000)
+    series_id = _merged_text(("series_id", "seriesId"), "series_id", 64)
+    series_name = _merged_text(("series_name", "seriesName"), "series_name", 128)
+    category_id = _merged_text(("category_id", "categoryId"), "category_id", 64)
+    category_name = _merged_text(
+        ("category_name", "categoryLabel", "categoryName"), "category_name", 128
+    )
+    condition = _merged_text(("condition",), "condition", 16)
+    if condition and _wechat_mp_condition(product, condition) is None:
+        raise PublishingError("成色等级格式无效，请选择 9.8 / 9.5 / 9.0 / 8.5")
+    if "specs" in incoming:
+        specs = _normalize_wechat_mp_specs(incoming.get("specs"))
+    else:
+        specs = _normalize_wechat_mp_specs(current.get("specs"))
+    if "authenticated" in incoming:
+        auth_raw = incoming.get("authenticated")
+    else:
+        auth_raw = current.get("authenticated")
+    authenticated = auth_raw if isinstance(auth_raw, bool) else None
+
+    payload = build_wechat_mp_listing_payload(
+        sku,
+        product,
+        price_cents=_yuan_to_cents(price),
+        stock=max(0, available_for_sku(sku.id)),
+        title=title,
+        fields={
+            "cover": cover,
+            "images": ordered_images,
+            "material": material,
+            "size": size,
+            "defects": defects,
+            "accessories": accessories,
+            "careNote": care_note,
+            "specs": specs,
+            "authenticated": authenticated,
+            "seriesId": series_id,
+            "categoryId": category_id,
+            "categoryLabel": category_name,
+            "condition": condition,
+        },
+    )
+    external = str(listing.external_listing_id or "").strip() or sku.sku_code
+    payload["externalId"] = external
+    # 修改信息不改变商品上下架状态：省略 status，由小程序保留当前状态
+    payload.pop("status", None)
+    payload_images = [
+        str(item.get("src") or "").strip()
+        for item in (payload.get("images") or [])
+        if isinstance(item, dict) and str(item.get("src") or "").strip()
+    ]
+    payload_specs = payload.get("specs") if isinstance(payload.get("specs"), list) else []
+    snapshot = {
+        "title": str(payload.get("title") or title),
+        "price": str(price),
+        "cover": str(payload.get("cover") or cover),
+        "images": payload_images or ordered_images,
+        "brand_id": product.brand_id if product is not None else None,
+        "brand_name": str(payload.get("brandName") or ""),
+        "category_id": str(payload.get("categoryId") or ""),
+        "category_name": str(payload.get("categoryLabel") or ""),
+        "series_id": str(payload.get("seriesId") or ""),
+        "series_name": series_name if payload.get("seriesId") else "",
+        "condition": (
+            _format_wechat_mp_condition(payload.get("condition")) if "condition" in payload else ""
+        ),
+        "specs": payload_specs,
+        "accessories": str(payload.get("accessories") or ""),
+        "care_note": str(payload.get("careNote") or ""),
+        "defects": str(payload.get("defects") or ""),
+        "material": str(payload.get("material") or ""),
+        "size": str(payload.get("size") or ""),
+        "authenticated": (
+            payload.get("authenticated") if isinstance(payload.get("authenticated"), bool) else None
+        ),
+    }
+    return snapshot, payload, price
 
 
 def _goods_sn_for_sku(sku: ProductSku, override: str | None = None) -> str:
@@ -749,7 +1170,8 @@ def build_fen95_listing_payload(
         "general_imgs": images,
         "quality": quality,
         "price": _fen95_price_ending_nine(price_yuan),
-        "support_bargain": 0 if str(fields.get("support_bargain", 1)).strip().lower() in ("0", "false") else 1,
+        # 未设置时默认不开启还价（仅显式 1/true 才开启）
+        "support_bargain": 1 if str(fields.get("support_bargain", 0)).strip().lower() in ("1", "true") else 0,
     }
     if l2_category_id not in (None, ""):
         payload["l2_category_id"] = int(l2_category_id)
@@ -1508,17 +1930,87 @@ def update_platform_product_info(
     platform = db.session.get(Platform, account.platform_id) if account is not None else None
     if account is None or platform is None or account.status != "enabled":
         raise PublishingError("店铺未启用，无法修改商品信息")
-    if platform.code != "fen95":
+    if platform.code not in ("fen95", "wechat_mp"):
         raise PublishingError("当前平台暂不支持在线修改商品信息")
-    editable, _label = _fen95_listing_editable(listing)
-    if not editable:
-        raise PublishingError("仅「已下架」或「审核中退回修改」状态的商品可修改信息")
+    if platform.code == "fen95":
+        editable, _label = _fen95_listing_editable(listing)
+        if not editable:
+            raise PublishingError("仅「已下架」或「审核中退回修改」状态的商品可修改信息")
+    else:
+        editable, _label = _wechat_mp_listing_editable(listing)
+        if not editable:
+            raise PublishingError("仅「在售」或「已下架」状态的小程序商品可修改信息")
     sku = db.session.get(ProductSku, listing.sku_id)
     product = db.session.get(Product, sku.product_id) if sku is not None else None
     if sku is None or product is None:
         raise PublishingError("刊登记录缺少商品信息")
 
     meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+    if platform.code == "wechat_mp":
+        snapshot, update_payload, price = _wechat_mp_listing_update_payload(
+            listing,
+            sku,
+            product,
+            incoming_fields=fields if isinstance(fields, dict) else None,
+        )
+        adapter = get_adapter(platform.code)
+        result = adapter.update_product(account, update_payload)
+        now = utcnow()
+        log = PlatformProductLog(
+            platform_product_id=listing.id,
+            action="update_product",
+            idempotency_key=f"update-product:{listing.id}:{uuid4().hex}",
+            result="succeeded" if result.get("success") else "failed",
+            actor_id=actor_id,
+            error=None if result.get("success") else str(result.get("message") or "修改商品信息失败")[:1000],
+            request_snapshot=update_payload,
+            response_snapshot=result if isinstance(result, dict) else {"message": str(result)},
+            started_at=now,
+            finished_at=now,
+        )
+        db.session.add(log)
+        if not result.get("success"):
+            db.session.commit()
+            raise PublishingError(log.error or "修改商品信息失败")
+
+        meta["wechat_mp"] = snapshot
+        meta["title"] = snapshot["title"]
+        meta["price"] = _yuan_to_cents(price)
+        meta["cover"] = snapshot["cover"]
+        meta["images"] = [
+            {"src": url, "tag": "appearance" if index == 0 else "detail"}
+            for index, url in enumerate(snapshot["images"])
+        ]
+        # 同步旧版载荷顶层字段，便于列表 / 回填优先读到最新属性；已清空的字段移除
+        for legacy_key in (
+            "brandName",
+            "categoryLabel",
+            "categoryId",
+            "seriesId",
+            "condition",
+            "material",
+            "size",
+            "defects",
+            "accessories",
+            "careNote",
+            "specs",
+            "authenticated",
+        ):
+            if legacy_key in update_payload:
+                meta[legacy_key] = update_payload[legacy_key]
+            else:
+                meta.pop(legacy_key, None)
+        meta.pop(_SYNC_STATE_KEY, None)
+        listing.payload = meta
+        listing.title = str(snapshot["title"])[:255]
+        listing.price = price
+        listing.last_synced_at = now
+        remote_status = str(result.get("remote_status") or "").strip()
+        if remote_status and remote_status != "unknown":
+            listing.remote_status = normalize_remote_status(remote_status)
+        db.session.commit()
+        return listing
+
     fen95_fields, _payload, update_payload = _fen95_listing_update_payload(
         listing,
         account,

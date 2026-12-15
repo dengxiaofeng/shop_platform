@@ -176,6 +176,42 @@ def test_parse_recognition_payload_keeps_raw_text_when_aspect_has_no_options():
     assert parsed["extra_aspects"] == {"Bag Width": "约 30 厘米"}
 
 
+def test_parse_recognition_payload_separates_platform_prefixed_fields():
+    parsed = parse_recognition_payload(
+        '{"extra_aspects":{"fen95:123":"黑色","fen95:quality":"50",'
+        '"wechat_mp:condition":"9.5","wechat_mp:spec:颜色":"黑色"}}',
+        aspects=[
+            {"name": "fen95:123", "name_zh": "95分颜色", "values": ["黑色", "白色"]},
+            {"name": "fen95:quality", "name_zh": "95分成色", "values": [{"value": "50", "value_zh": "偶尔使用"}]},
+            {"name": "wechat_mp:condition", "values": ["9.8", "9.5"]},
+            {"name": "wechat_mp:spec:颜色"},
+        ],
+    )
+    assert parsed["extra_aspects"] == {
+        "fen95:123": "黑色",
+        "fen95:quality": "50",
+        "wechat_mp:condition": "9.5",
+        "wechat_mp:spec:颜色": "黑色",
+    }
+
+
+def test_platform_free_text_requires_chinese_and_localizes_size_units():
+    parsed = parse_recognition_payload(
+        '{"extra_aspects":{"fen95:parts":"Dust bag","wechat_mp:spec:颜色":"Black",'
+        '"wechat_mp:spec:尺寸":"25 cm","fen95:123":"黑色皮革"}}',
+        aspects=[
+            {"name": "fen95:parts"},
+            {"name": "wechat_mp:spec:颜色"},
+            {"name": "wechat_mp:spec:尺寸"},
+            {"name": "fen95:123"},
+        ],
+    )
+    assert parsed["extra_aspects"] == {
+        "wechat_mp:spec:尺寸": "25 厘米",
+        "fen95:123": "黑色皮革",
+    }
+
+
 def test_aspect_prompt_labels_include_size_grade_hint():
     labels = _aspect_prompt_labels([
         {"name": "Size", "name_zh": "尺寸", "values": [

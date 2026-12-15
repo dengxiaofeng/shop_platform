@@ -180,9 +180,9 @@ export function NotificationsWorkspace() {
       <div className="flex flex-wrap items-start justify-between gap-3 border-b px-5 py-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">通知</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+          {/* <p className="mt-1 text-sm text-muted-foreground">
             订单付款与售后、上架结果和库存异常会汇总到这里，点击消息进入对应页面。
-          </p>
+          </p> */}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button

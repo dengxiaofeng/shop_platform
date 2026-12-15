@@ -191,7 +191,7 @@ export function SupplierWorkspace() {
         <div className="flex flex-wrap items-start justify-between gap-3 border-b p-5">
           <div>
             <h1 className="text-xl font-semibold tracking-tight">供应商</h1>
-            <p className="mt-1 text-sm text-muted-foreground">维护采购供应商档案；采购单选择供应商后自动带出联系人。停用后不再出现在新建采购单中。</p>
+            {/* <p className="mt-1 text-sm text-muted-foreground">维护采购供应商档案；采购单选择供应商后自动带出联系人。停用后不再出现在新建采购单中。</p> */}
           </div>
           {canManage ? (
             <Button type="button" className="gap-2" onClick={openCreate}>

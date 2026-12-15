@@ -1142,6 +1142,16 @@ def _register_catalog(bp: Blueprint) -> None:
                 attributes.pop("fen95_publish", None)
             updated_fields.append("fen95_public")
 
+        if "wechat_mp_attributes" in body:
+            if not isinstance(body["wechat_mp_attributes"], dict):
+                return fail("小程序属性格式无效", 42201, 422)
+            from app.api.procurement import _apply_wechat_mp_attributes
+
+            product.attributes = attributes
+            _apply_wechat_mp_attributes(product, {"wechat_mp_attributes": body["wechat_mp_attributes"]})
+            attributes = dict(product.attributes or {})
+            updated_fields.append("wechat_mp_attributes")
+
         for key, model_cls, label in (
             ("brand_id", ProductBrand, "品牌"),
             ("category_id", ProductCategory, "类目"),
@@ -1364,6 +1374,14 @@ def _register_catalog(bp: Blueprint) -> None:
             "description": product.description or attributes.get("condition_description") or source_detail.get("condition_description"),
             "defects": source_detail.get("flaws") or product.defects or attributes.get("flaws"),
             "accessories": attributes.get("accessories") or source_detail.get("accessories"),
+            "care_note": attributes.get("care_note"),
+            "authenticated": attributes.get("authenticated"),
+            "wechat_mp_series_id": attributes.get("wechat_mp_series_id"),
+            "wechat_mp_series_name": attributes.get("wechat_mp_series_name"),
+            "wechat_mp_category_id": attributes.get("wechat_mp_category_id"),
+            "wechat_mp_category_name": attributes.get("wechat_mp_category_name"),
+            "wechat_mp_condition": attributes.get("wechat_mp_condition"),
+            "wechat_mp_specs": attributes.get("wechat_mp_specs"),
             "origin": origin, "platform_status": attributes.get("platform_status"),
             "lifecycle_status": product.lifecycle_status,
             "source_sku": attributes.get("platform_sku") or source_record.get("sku"),
@@ -2776,7 +2794,13 @@ def _register_publishing(bp: Blueprint) -> None:
 
         from app.models.entities import PlatformProductLog
         from app.services.product_media_storage import primary_images_by_product
-        from app.services.publishing import _fen95_listing_editable, listing_offline, sync_state_from_payload
+        from app.services.publishing import (
+            _fen95_listing_editable,
+            _wechat_mp_listing_editable,
+            _wechat_mp_listing_fields,
+            listing_offline,
+            sync_state_from_payload,
+        )
 
         def _int_arg(name: str, default: int) -> int:
             try:
@@ -2913,6 +2937,11 @@ def _register_publishing(bp: Blueprint) -> None:
                 row["fen95_fields"] = fields if isinstance(fields, dict) else {}
                 row["fen95_editable"] = editable
                 row["fen95_edit_label"] = edit_label
+            if platform.code == "wechat_mp":
+                editable, edit_label = _wechat_mp_listing_editable(listing)
+                row["wechat_mp_fields"] = _wechat_mp_listing_fields(listing, product)
+                row["wechat_mp_editable"] = editable
+                row["wechat_mp_edit_label"] = edit_label
             items.append(row)
         return ok(
             {
@@ -3558,17 +3587,22 @@ def _register_publishing(bp: Blueprint) -> None:
     @bp.post("/platform-products/update-info")
     @permission_required("publishing.publish")
     def update_platform_product_info_route():
-        """审核模式修改商品信息（95分 updateOrderGoods）：仅已下架/审核中退回修改状态可提交。"""
+        """修改商品信息：95分 updateOrderGoods / 微信小程序商品同步（仅可编辑状态）。"""
         from flask import g
 
+        from app.extensions import db
+        from app.models.entities import Platform, PlatformAccount
         from app.services.publishing import PublishingError, update_platform_product_info
 
         body = _publish_body()
         listing_id = body.get("listing_id")
         if listing_id is None:
             return fail("listing_id 必填", 42201, 422)
-        fields = body.get("fen95") if isinstance(body.get("fen95"), dict) else {}
-        fields = dict(fields)
+        fields: dict = {}
+        for nested_key in ("fen95", "wechat_mp"):
+            nested = body.get(nested_key)
+            if isinstance(nested, dict):
+                fields.update(nested)
         for key in (
             "title",
             "brand_id",
@@ -3576,6 +3610,8 @@ def _register_publishing(bp: Blueprint) -> None:
             "l2_category_id",
             "first_img",
             "general_imgs",
+            "cover",
+            "images",
             "quality",
             "price",
             "size",
@@ -3587,6 +3623,19 @@ def _register_publishing(bp: Blueprint) -> None:
             "fit_id",
             "support_bargain",
             "property_list",
+            "condition",
+            "specs",
+            "accessories",
+            "care_note",
+            "careNote",
+            "defects",
+            "material",
+            "size",
+            "series_id",
+            "series_name",
+            "category_id",
+            "category_name",
+            "authenticated",
         ):
             if key in body:
                 fields[key] = body[key]
@@ -3596,10 +3645,24 @@ def _register_publishing(bp: Blueprint) -> None:
             )
         except (PublishingError, ValueError, TypeError) as exc:
             return fail(str(exc), 42202, 422)
-        return ok(
-            {"listing_id": listing.id, "remote_status": listing.remote_status, "price": str(listing.price)},
-            message="商品信息已提交，等待平台处理",
+        account = db.session.get(PlatformAccount, listing.account_id)
+        platform = db.session.get(Platform, account.platform_id) if account is not None else None
+        message = (
+            "小程序商品信息已修改并同步"
+            if platform is not None and platform.code == "wechat_mp"
+            else "商品信息已提交，等待平台处理"
         )
+        data = {
+            "listing_id": listing.id,
+            "remote_status": listing.remote_status,
+            "price": str(listing.price),
+            "title": listing.title,
+        }
+        if platform is not None and platform.code == "wechat_mp":
+            payload = listing.payload if isinstance(listing.payload, dict) else {}
+            saved = payload.get("wechat_mp")
+            data["wechat_mp_fields"] = saved if isinstance(saved, dict) else {}
+        return ok(data, message=message)
 
     @bp.delete("/platform-products/<int:listing_id>")
     @permission_required("publishing.unpublish")
@@ -4686,6 +4749,7 @@ def _register_orders(bp: Blueprint) -> None:
                 "id": row.id,
                 "carrier": row.carrier,
                 "tracking_no": row.tracking_no,
+                "external_reference": row.external_reference,
                 "status": row.status,
                 "shipped_at": row.shipped_at.isoformat() if row.shipped_at else None,
             }
@@ -4749,12 +4813,14 @@ def _register_orders(bp: Blueprint) -> None:
             or ""
         )
         is_fen95 = platform_code == "fen95"
+        is_ebay = platform_code == "ebay"
         if is_fen95:
             carrier = carrier or "顺丰速运"
         if not carrier or not tracking_no:
             return fail("请填写承运商与运单号", 42201, 422)
 
         fen95_goods_sns: list[str] = []
+        ebay_line_ids: list[str] = []
         account = None
         if is_fen95:
             account = db.session.get(PlatformAccount, order.account_id)
@@ -4782,6 +4848,17 @@ def _register_orders(bp: Blueprint) -> None:
                     fen95_goods_sns.append(goods_sn)
             if not fen95_goods_sns:
                 return fail("订单缺少 95分商品编码 goods_sn，无法发货到平台", 42201, 422)
+        if is_ebay:
+            account = db.session.get(PlatformAccount, order.account_id)
+            if account is None:
+                return fail("订单所属 eBay 店铺不存在", 42201, 422)
+            items = db.session.scalars(select(OrderItem).where(OrderItem.order_id == order.id)).all()
+            for item in items:
+                snap = item.snapshot if isinstance(item.snapshot, dict) else {}
+                line_id = str(snap.get("product_id") or "").strip()
+                if not line_id:
+                    return fail("订单缺少 eBay 商品行 ID，请先同步订单", 42201, 422)
+                ebay_line_ids.append(line_id)
 
         try:
             ship_order_stock(order, operator_id=getattr(g, "current_user_id", None))
@@ -4796,6 +4873,7 @@ def _register_orders(bp: Blueprint) -> None:
 
         # 95分订单先调用平台 saveExpressNumber；失败则回滚本地库存与订单状态
         fen95_remote_rows: list[dict] = []
+        ebay_remote: dict = {}
         if is_fen95:
             address = body.get("address") if isinstance(body.get("address"), dict) else None
             adapter = get_adapter("fen95")
@@ -4816,9 +4894,22 @@ def _register_orders(bp: Blueprint) -> None:
                     message = str(result.get("message") or "未知错误")
                     return fail(f"95分发货失败：{message}", 50202, 502)
                 fen95_remote_rows.append({"goods_sn": goods_sn, "data": result.get("data")})
+        if is_ebay:
+            result = get_adapter("ebay").ship_order(account, {
+                "order_id": order.external_order_id,
+                "line_item_ids": ebay_line_ids,
+                "carrier": carrier,
+                "tracking_no": tracking_no,
+            })
+            if not result.get("success"):
+                clear_pending_stock_push()
+                db.session.rollback()
+                return fail(f"eBay 发货失败：{result.get('message') or '未知错误'}", 50202, 502)
+            ebay_remote = result.get("data") or {}
 
         shipment = OrderShipment(
             order_id=order.id,
+            external_reference=str(ebay_remote.get("fulfillment_id") or "") or None,
             carrier=carrier,
             tracking_no=tracking_no,
             status="shipped",
@@ -4826,15 +4917,17 @@ def _register_orders(bp: Blueprint) -> None:
             payload=(
                 {"platform_code": "fen95", "goods_sns": fen95_goods_sns, "remote": fen95_remote_rows}
                 if is_fen95
-                else None
+                else {"platform_code": "ebay", "line_item_ids": ebay_line_ids, "remote": ebay_remote} if is_ebay else None
             ),
         )
         db.session.add(shipment)
         order.fulfillment_status = "shipped"
-        event_message = f"95分发货到平台：{carrier} {tracking_no}" if is_fen95 else f"订单发货：{carrier} {tracking_no}"
+        event_message = f"{('95分' if is_fen95 else 'eBay')}发货到平台：{carrier} {tracking_no}" if is_fen95 or is_ebay else f"订单发货：{carrier} {tracking_no}"
         event_detail: dict = {"carrier": carrier, "tracking_no": tracking_no, "fulfillment_status": "shipped"}
         if is_fen95:
             event_detail.update({"platform_code": "fen95", "goods_sns": fen95_goods_sns, "remote_submitted": True})
+        if is_ebay:
+            event_detail.update({"platform_code": "ebay", "line_item_ids": ebay_line_ids, "remote_submitted": True, **ebay_remote})
         record_event(
             "order",
             order.id,
@@ -4849,7 +4942,7 @@ def _register_orders(bp: Blueprint) -> None:
             {
                 "order_id": order.id,
                 "platform_code": platform_code,
-                "remote_submitted": is_fen95,
+                "remote_submitted": is_fen95 or is_ebay,
                 "fulfillment_status": order.fulfillment_status,
                 "shipment": {
                     "id": shipment.id,

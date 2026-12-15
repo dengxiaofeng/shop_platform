@@ -79,20 +79,24 @@ def _catalog_indexes(meta: dict) -> tuple[dict[str, str], dict[str, str]]:
     return brands, categories
 
 
-def _safe_catalog_indexes(client: "MiniProgramOpenClient") -> tuple[dict[str, str], dict[str, str]]:
-    """读取并缓存品牌 / 类目映射；接口不可用时返回空映射（退回按名称同步）。"""
+def _safe_catalog_meta(client: "MiniProgramOpenClient") -> dict:
+    """读取并缓存品牌 / 类目元数据；接口不可用时返回空对象（仅影响 ID 映射，不阻断挂售）。"""
     now = time.monotonic()
     cached = _CATALOG_CACHE.get(client.base_url)
     if cached is not None and now - cached[0] < _CATALOG_TTL_SECONDS:
-        meta = cached[1]
-    else:
-        try:
-            meta = client.catalog_meta() or {}
-        except Exception:  # noqa: BLE001 - 元数据只影响 ID 映射，不阻断挂售
-            meta = {}
-        meta = meta if isinstance(meta, dict) else {}
-        _CATALOG_CACHE[client.base_url] = (now, meta)
-    return _catalog_indexes(meta)
+        return cached[1]
+    try:
+        meta = client.catalog_meta() or {}
+    except Exception:  # noqa: BLE001 - 元数据只影响 ID 映射，不阻断挂售
+        meta = {}
+    meta = meta if isinstance(meta, dict) else {}
+    _CATALOG_CACHE[client.base_url] = (now, meta)
+    return meta
+
+
+def _safe_catalog_indexes(client: "MiniProgramOpenClient") -> tuple[dict[str, str], dict[str, str]]:
+    """品牌 / 类目元数据 → 名称到 ID 的映射（接口不可用时返回空映射，退回按名称同步）。"""
+    return _catalog_indexes(_safe_catalog_meta(client))
 
 
 def _remote_status_from_product(product: dict) -> str:
@@ -228,6 +232,10 @@ class MiniProgramOpenClient:
 
     def list_brands(self, **params: Any) -> dict:
         return self._request("GET", "/open/brands", params=params)
+
+    def get_brand(self, brand_id: str) -> dict:
+        """品牌详情：附带品牌款式库 series 列表，供外部系统映射 seriesId。"""
+        return self._request("GET", f"/open/brands/{urllib.parse.quote(str(brand_id), safe='')}")
 
     def list_products(self, **params: Any) -> dict:
         return self._request("GET", "/open/products", params=params)
@@ -379,15 +387,17 @@ class MiniProgramAdapter(PlatformAdapter):
         ) if brand_key else None
         if brand_id:
             mapped["brandId"] = brand_id
-        category_id = next(
-            (categories[key] for key in _name_variants(category_key) if categories.get(key)), None
-        ) if category_key else None
-        if category_id:
-            mapped["categoryId"] = category_id
-            mapped.pop("categoryName", None)
-        elif "categoryName" in mapped:
-            # 分类名对不上时移除 categoryName，避免远端按名称精确匹配直接失败
-            mapped.pop("categoryName", None)
+        # 采购单手动选择的小程序类目（显式 categoryId）优先，不被名称匹配覆盖
+        if not str(item.get("categoryId") or "").strip():
+            category_id = next(
+                (categories[key] for key in _name_variants(category_key) if categories.get(key)), None
+            ) if category_key else None
+            if category_id:
+                mapped["categoryId"] = category_id
+                mapped.pop("categoryName", None)
+            elif "categoryName" in mapped:
+                # 分类名对不上时移除 categoryName，避免远端按名称精确匹配直接失败
+                mapped.pop("categoryName", None)
         return mapped
 
     def unpublish_product(self, account, payload) -> dict:
@@ -420,6 +430,45 @@ class MiniProgramAdapter(PlatformAdapter):
         return self._ok(
             f"{action}完成：{succeeded} 件处理，{changed} 件状态变更",
             remote_status="delisted" if action == "下架" else "listed",
+            data=summary,
+        )
+
+    def update_product(self, account, payload) -> dict:
+        """修改小程序商品信息：按 externalId 幂等更新，省略 status 以保留原上下架状态。"""
+        if not isinstance(payload, dict) or not str(payload.get("externalId") or "").strip():
+            return self._fail(RuntimeError("payload 需包含 externalId"), action="update_product")
+        item = dict(payload)
+        # 修改信息不改变上下架状态：省略 status，由小程序保留原状态
+        item.pop("status", None)
+        try:
+            client = self.client_for(account)
+            item = self._map_catalog_fields(client, item)
+            summary = client.sync_products([item])
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(exc, action="update_product")
+        rows = [row for row in summary.get("results") or [] if isinstance(row, dict)]
+        failed = [row for row in rows if not row.get("ok")]
+        if failed:
+            return self._fail(
+                MiniProgramOpenError(str(failed[0].get("message") or "修改商品信息失败")), action="update_product"
+            )
+        row = rows[0] if rows else {}
+        review = str(row.get("reviewStatus") or "").strip().lower()
+        status = str(row.get("status") or "").strip().lower()
+        if review == "pending":
+            remote_status = "publishing"
+        elif review == "rejected":
+            remote_status = "failed"
+        elif status == "listed":
+            remote_status = "listed"
+        elif status in ("unlisted", "delisted"):
+            remote_status = "inactive"
+        else:
+            remote_status = "unknown"
+        return self._ok(
+            str(row.get("message") or "").strip() or "小程序商品信息已更新",
+            remote_status=remote_status,
+            external_id=str(item.get("externalId") or ""),
             data=summary,
         )
 

@@ -43,6 +43,8 @@ type SearchableSelectProps = {
   onOpenChange?: (open: boolean) => void
   /** 允许自由输入：候选无精确匹配时，回车/失焦保留输入值 */
   allowCustom?: boolean
+  /** 未选值（value 为空）时的默认展示文案，用于「不关联」等空值选项 */
+  emptyOptionLabel?: string
 }
 
 export function SearchableSelect({
@@ -58,6 +60,7 @@ export function SearchableSelect({
   selectedLabel,
   onOpenChange,
   allowCustom,
+  emptyOptionLabel,
 }: SearchableSelectProps) {
   const autoId = useId()
   const inputId = idProp ?? autoId
@@ -71,7 +74,7 @@ export function SearchableSelect({
   const [options, setOptions] = useState<SearchableSelectOption[]>([])
   const [loading, setLoading] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
-  const [displayLabel, setDisplayLabel] = useState(selectedLabel ?? "")
+  const [displayLabel, setDisplayLabel] = useState(selectedLabel ?? (value ? "" : emptyOptionLabel ?? ""))
   const [listStyle, setListStyle] = useState<CSSProperties>(HIDDEN_LIST_STYLE)
 
   const selected = options.find((option) => option.value === value)
@@ -108,11 +111,11 @@ export function SearchableSelect({
 
   useEffect(() => {
     if (!value) {
-      setDisplayLabel("")
+      setDisplayLabel(emptyOptionLabel ?? "")
       return
     }
     if (selected) setDisplayLabel(selected.label)
-  }, [value, selected])
+  }, [value, selected, emptyOptionLabel])
 
   const runSearch = useCallback(
     async (nextQuery: string) => {
@@ -211,7 +214,7 @@ export function SearchableSelect({
   function clearSelection(event: React.MouseEvent) {
     event.stopPropagation()
     onValueChange("")
-    setDisplayLabel("")
+    setDisplayLabel(emptyOptionLabel ?? "")
     setQuery("")
     inputRef.current?.focus()
   }

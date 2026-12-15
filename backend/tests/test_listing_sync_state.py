@@ -74,6 +74,50 @@ def test_product_sync_snapshot_tracks_ebay_aspects():
     assert product_sync_changes(before, product_sync_snapshot(product, sku)) == ["ebay_aspects"]
 
 
+def test_product_sync_snapshot_tracks_wechat_mp_attributes():
+    product = SimpleNamespace(
+        id=1,
+        title="包",
+        brand_id=None,
+        category_id=None,
+        condition_grade=None,
+        material=None,
+        specification=None,
+        defects=None,
+        description=None,
+        attributes={"accessories": "防尘袋"},
+    )
+    sku = SimpleNamespace(sale_price="100.00")
+    before = product_sync_snapshot(product, sku)
+    assert listing_sync_fields("wechat_mp", ["wechat_mp_attributes", "title"]) == ["title", "wechat_mp_attributes"]
+    product.attributes = {"accessories": "防尘袋", "care_note": "避免暴晒", "authenticated": True}
+    assert product_sync_changes(before, product_sync_snapshot(product, sku)) == ["wechat_mp_attributes"]
+    # 商品款式变更同样计入小程序属性同步变化
+    before_series = product_sync_snapshot(product, sku)
+    product.attributes = {
+        **product.attributes,
+        "wechat_mp_series_id": "cf-medium",
+        "wechat_mp_series_name": "Classic Flap 中号",
+    }
+    assert product_sync_changes(before_series, product_sync_snapshot(product, sku)) == ["wechat_mp_attributes"]
+    # 小程序类目变更同样计入小程序属性同步变化
+    before_category = product_sync_snapshot(product, sku)
+    product.attributes = {
+        **product.attributes,
+        "wechat_mp_category_id": "cat-bags",
+        "wechat_mp_category_name": "包袋",
+    }
+    assert product_sync_changes(before_category, product_sync_snapshot(product, sku)) == ["wechat_mp_attributes"]
+    # 小程序成色等级变更同样计入小程序属性同步变化
+    before_condition = product_sync_snapshot(product, sku)
+    product.attributes = {**product.attributes, "wechat_mp_condition": "9.8"}
+    assert product_sync_changes(before_condition, product_sync_snapshot(product, sku)) == ["wechat_mp_attributes"]
+    # 小程序规格参数变更同样计入小程序属性同步变化
+    before_specs = product_sync_snapshot(product, sku)
+    product.attributes = {**product.attributes, "wechat_mp_specs": [{"label": "颜色", "value": "黑色"}]}
+    assert product_sync_changes(before_specs, product_sync_snapshot(product, sku)) == ["wechat_mp_attributes"]
+
+
 def test_listing_offline_detects_unpublished_listings():
     from app.services.publishing import listing_offline
 

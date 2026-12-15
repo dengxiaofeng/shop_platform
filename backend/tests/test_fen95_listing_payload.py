@@ -163,6 +163,16 @@ def test_build_fen95_payload_derives_quality_from_grade():
         fen95_fields={"brand_id": 5, "l1_category_id": 25, "general_imgs": _base_images()},
     )
     assert payload["quality"] == 50  # 包表配 B 级 → 偶尔使用(50)
+    assert payload["support_bargain"] == 0  # 未设置还价时默认不开启
+
+
+def test_build_fen95_payload_support_bargain_explicit_on():
+    payload = build_fen95_listing_payload(
+        _Sku(),
+        _Product(),
+        price_yuan=1999,
+        fen95_fields={"brand_id": 5, "l1_category_id": 25, "general_imgs": _base_images(), "quality": 50, "support_bargain": 1},
+    )
     assert payload["support_bargain"] == 1
 
 

@@ -582,6 +582,13 @@ def _snap_aspect_value(text: str, values: list[dict[str, str]]) -> str | None:
     return None
 
 
+def _chinese_platform_text(text: str) -> str | None:
+    """95分/小程序自由文本只回填中文；尺寸数字保留并转换常用英文单位。"""
+    normalized = re.sub(r"(?i)(?<=\d)\s*cm\b", " 厘米", text)
+    normalized = re.sub(r"(?i)(?<=\d)\s*mm\b", " 毫米", normalized)
+    return normalized if not re.search(r"[A-Za-z]", normalized) else None
+
+
 def parse_recognition_payload(
     text: str,
     evidence_image_id: int | None = None,
@@ -671,6 +678,10 @@ def parse_recognition_payload(
                 break
         if not text_value or text_value.upper() == "UNKNOWN":
             continue
+        if name.startswith(("fen95:", "wechat_mp:")) and not aspect["values"]:
+            text_value = _chinese_platform_text(text_value)
+            if not text_value:
+                continue
         snapped = _snap_aspect_value(text_value, aspect["values"])
         if snapped:
             extra_aspects[name] = snapped
@@ -916,8 +927,10 @@ def recognize_with_model(
         instruction += (
             " 当前平台类目还要求以下属性，请逐项从图片中提取："
             + "；".join(labels)
-            + "。在返回 JSON 中增加 extra_aspects 对象，键必须使用给出的英文属性名原样；"
-            "有可选值的属性，值必须从给出的可选值中选择（用英文原值），不得输出描述性文字；"
+            + "。在返回 JSON 中增加 extra_aspects 对象，键必须使用给出的属性名原样（含平台前缀）；"
+            "有可选值的属性，值必须从给出的可选值中选择，不得输出描述性文字；"
+            "95分和小程序属性的自由文本值必须使用中文（数字、尺寸可保留），不得输出英文单词；"
+            "若候选值同时有中文和英文，95分和小程序优先选择中文候选；枚举 ID 和平台要求的原值保持不变；"
             "确实无法从图片判断时才返回 UNKNOWN，不要无故留空。"
         )
     content: list[dict[str, Any]] = [{"type": "text", "text": instruction}]

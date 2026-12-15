@@ -24,6 +24,11 @@ type CatalogAttribute = { name: string; name_zh: string; local_field: string | n
 /** 95分 叶子类目属性（获取类目属性接口返回） */
 type Fen95Attribute = { id: number; name: string; property_type: number; value_options: string[]; is_required: number }
 type Fen95Attributes = { child_category_id: number | null; list: Fen95Attribute[]; qualities?: Fen95QualityOption[]; warning: string | null }
+type MpSpec = { label: string; value: string }
+type MpAttributes = { condition: string; specs: MpSpec[]; accessories: string; careNote: string; seriesId: string; seriesName: string; categoryId: string; categoryName: string }
+const emptyMpAttributes = (): MpAttributes => ({ condition: "", specs: [], accessories: "", careNote: "", seriesId: "", seriesName: "", categoryId: "", categoryName: "" })
+const MP_CONDITIONS = ["9.8", "9.5", "9.0", "8.5"] as const
+const MP_PRESET_SPECS = ["颜色", "材质", "尺寸", "序列号", "生产年份"] as const
 type ChannelListing = { code: string; name: string; status: string; needs_sync?: boolean; sync_fields?: string[] }
 type RelistResult = {
   results: { listing_id: number; platform: string; platform_name: string; ok: boolean; skipped: boolean; error: string | null }[]
@@ -48,6 +53,13 @@ type ProductDetail = {
   fen95_properties?: Record<string, string>;
   /** 已保存的 95分公共属性（成色/尺码/配件/货号等） */
   fen95_public?: Fen95PublicApi;
+  care_note?: string | null;
+  wechat_mp_condition?: string | null;
+  wechat_mp_specs?: MpSpec[] | null;
+  wechat_mp_series_id?: string | null;
+  wechat_mp_series_name?: string | null;
+  wechat_mp_category_id?: string | null;
+  wechat_mp_category_name?: string | null;
   origin: string; platform_status: string | null; lifecycle_status: string;
   source_sku: string | null; platform_item_id: string | null; store: string | null;
   release_date: string | null; sold_at: string | null; market_price: string | number | null;
@@ -182,8 +194,11 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const [fen95State, setFen95State] = useState<{ categoryId: string; attributes: Fen95Attribute[]; qualities: Fen95QualityOption[]; warning: string }>({ categoryId: "", attributes: [], qualities: [], warning: "" })
   const [fen95Public, setFen95Public] = useState<Fen95PublicValues>(emptyFen95PublicValues)
   const [fen95PropertyValues, setFen95PropertyValues] = useState<Record<string, string>>({})
-  // 商品属性区平台页签：eBay 动态属性与 95分类目属性分开展示
-  const [aspectTab, setAspectTab] = useState<"ebay" | "fen95">("ebay")
+  const [mpAttrs, setMpAttrs] = useState<MpAttributes>(emptyMpAttributes)
+  const [mpSeriesOptions, setMpSeriesOptions] = useState<{ id: string; name: string }[]>([])
+  const [mpCategoryOptions, setMpCategoryOptions] = useState<{ id: string; name: string }[]>([])
+  const [mpNewSpec, setMpNewSpec] = useState("")
+  const [aspectTab, setAspectTab] = useState<"ebay" | "fen95" | "wechat_mp">("ebay")
   const [primaryChoice, setPrimaryChoice] = useState<PrimaryChoice | null>(null)
   const [detailItems, setDetailItems] = useState<DetailItem[]>([])
   const [removedImageIds, setRemovedImageIds] = useState<number[]>([])
@@ -209,6 +224,22 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const fen95Attributes = fen95State.categoryId === activeCategoryId ? fen95State.attributes : []
   const fen95Qualities = fen95State.categoryId === activeCategoryId ? fen95State.qualities : []
   const fen95Warning = fen95State.categoryId === activeCategoryId ? fen95State.warning : ""
+  useEffect(() => {
+    if (!editing) return
+    let cancelled = false
+    void api<{ list: { id: string; name: string }[] }>("/procurements/miniprogram-categories")
+      .then((result) => { if (!cancelled) setMpCategoryOptions(result.code === 0 ? result.data.list ?? [] : []) })
+      .catch(() => { if (!cancelled) setMpCategoryOptions([]) })
+    return () => { cancelled = true }
+  }, [editing])
+  useEffect(() => {
+    if (!editing || !form.brandId) { queueMicrotask(() => setMpSeriesOptions([])); return }
+    let cancelled = false
+    void api<{ list: { id: string; name: string }[] }>(`/procurements/miniprogram-series?brand_id=${encodeURIComponent(form.brandId)}`)
+      .then((result) => { if (!cancelled) setMpSeriesOptions(result.code === 0 ? result.data.list ?? [] : []) })
+      .catch(() => { if (!cancelled) setMpSeriesOptions([]) })
+    return () => { cancelled = true }
+  }, [editing, form.brandId])
   useEffect(() => {
     if (!activeCategoryId) return
     let cancelled = false
@@ -456,6 +487,16 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
     setExtraAspects(savedAspects)
     setFen95PropertyValues(product.fen95_properties ?? {})
     setFen95Public(fen95PublicFromApi(product.fen95_public))
+    setMpAttrs({
+      condition: product.wechat_mp_condition ?? "",
+      specs: Array.isArray(product.wechat_mp_specs) ? product.wechat_mp_specs : [],
+      accessories: typeof product.accessories === "string" ? product.accessories : "",
+      careNote: product.care_note ?? "",
+      seriesId: product.wechat_mp_series_id ?? "",
+      seriesName: product.wechat_mp_series_name ?? "",
+      categoryId: product.wechat_mp_category_id ?? "",
+      categoryName: product.wechat_mp_category_name ?? "",
+    })
     setAspectTab("ebay")
     setRecognizeNote("")
     setRecognizing(false)
@@ -605,6 +646,16 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
         ),
         // 95分公共属性：整体提交（空字段不传，空对象表示清空）
         fen95_public: fen95PublicPayload(fen95Public),
+        wechat_mp_attributes: {
+          condition: mpAttrs.condition || null,
+          specs: mpAttrs.specs.filter((item) => item.label.trim() && item.value.trim()),
+          accessories: mpAttrs.accessories.trim() || null,
+          care_note: mpAttrs.careNote.trim() || null,
+          series_id: mpAttrs.seriesId || null,
+          series_name: mpAttrs.seriesId ? mpAttrs.seriesName : null,
+          category_id: mpAttrs.categoryId || null,
+          category_name: mpAttrs.categoryId ? mpAttrs.categoryName : null,
+        },
       }
       const imageOps = {
         remove_image_ids: removedImageIds,
@@ -767,8 +818,8 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
           <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {editing ? <>
               {formField("商品标题", "title", "product-title", { wide: true })}
-              <div><Label className="mb-1.5 block text-xs text-muted-foreground">品牌</Label><SearchableSelect value={form.brandId} selectedLabel={product.brand ?? ""} placeholder="选择品牌" loadOptions={loadBrandOptions} onValueChange={(value) => setForm((current) => ({ ...current, brandId: value }))} /></div>
-              <div><Label className="mb-1.5 block text-xs text-muted-foreground">类目</Label><SearchableSelect value={form.categoryId} selectedLabel={product.category ?? ""} placeholder="选择类目" loadOptions={loadCategoryOptions} onValueChange={(value) => { if (value !== form.categoryId) setFen95PropertyValues({}); setForm((current) => ({ ...current, categoryId: value })) }} /></div>
+              <div><Label className="mb-1.5 block text-xs text-muted-foreground">品牌</Label><SearchableSelect value={form.brandId} selectedLabel={product.brand ?? ""} placeholder="选择品牌" loadOptions={loadBrandOptions} onValueChange={(value) => { if (value !== form.brandId) setMpAttrs((current) => ({ ...current, seriesId: "", seriesName: "" })); setForm((current) => ({ ...current, brandId: value })) }} /></div>
+              <div><Label className="mb-1.5 block text-xs text-muted-foreground">类目</Label><SearchableSelect value={form.categoryId} selectedLabel={product.category ?? ""} placeholder="选择类目" loadOptions={loadCategoryOptions} onValueChange={(value) => { if (value !== form.categoryId) { setFen95PropertyValues({}); setMpAttrs((current) => ({ ...current, categoryId: "", categoryName: "" })) } setForm((current) => ({ ...current, categoryId: value })) }} /></div>
             </> : <>
               {showField("商品标题", product.title, true)}{showField("品牌", product.brand)}{showField("类目", product.category)}{showField("成色", conditionLabel(product.condition_grade || product.condition))}
             </>}
@@ -776,7 +827,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
         </Section>
         <Section title="商品属性">
           <div role="tablist" aria-label="商品属性平台" className="mb-4 flex gap-4 border-b text-sm">
-            {([["ebay", "eBay"], ["fen95", "95分"]] as const).map(([key, label]) => (
+            {([["ebay", "eBay"], ["fen95", "95分"], ["wechat_mp", "小程序"]] as const).map(([key, label]) => (
               <button
                 key={key}
                 type="button"
@@ -816,7 +867,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
               </> : null}
               {!editing && attributes.filter((item) => !catalogNames.has(item.label)).slice(0, 24).map((item, index) => <Field key={`${item.label}-${index}`} label={item.label} value={item.value} />)}
             </div>
-          ) : (
+          ) : aspectTab === "fen95" ? (
             editing ? (
               <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -847,6 +898,68 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
                   <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>{fen95Warning || "当前类目暂无 95分属性"}</p>
                 )}
               </div>
+            )
+          ) : (
+            editing ? (
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label>商品款式</Label>
+                  <SearchableSelect
+                    value={mpAttrs.seriesId}
+                    selectedLabel={mpAttrs.seriesName || undefined}
+                    disabled={!form.brandId}
+                    placeholder={form.brandId ? "选择品牌关联的款式" : "请先选择品牌"}
+                    loadOptions={async (query) => mpSeriesOptions.filter((item) => !query || item.name.includes(query)).map((item) => ({ value: item.id, label: item.name }))}
+                    onValueChange={(value) => {
+                      const selected = mpSeriesOptions.find((item) => item.id === value)
+                      setMpAttrs((current) => ({ ...current, seriesId: value, seriesName: selected?.name || "" }))
+                    }}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>小程序类目</Label>
+                  <SearchableSelect
+                    value={mpAttrs.categoryId}
+                    selectedLabel={mpAttrs.categoryName || undefined}
+                    placeholder="选择小程序类目"
+                    loadOptions={async (query) => mpCategoryOptions.filter((item) => !query || item.name.includes(query)).map((item) => ({ value: item.id, label: item.name }))}
+                    onValueChange={(value) => {
+                      const selected = mpCategoryOptions.find((item) => item.id === value)
+                      setMpAttrs((current) => ({ ...current, categoryId: value, categoryName: selected?.name || "" }))
+                    }}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>成色等级</Label>
+                  <FilterSelect label="成色等级" value={mpAttrs.condition} onValueChange={(value) => setMpAttrs((current) => ({ ...current, condition: value }))} className="w-full" options={[{ value: "", label: "选择成色等级" }, ...MP_CONDITIONS.map((value) => ({ value, label: value }))]} />
+                </div>
+                <div className="space-y-2 sm:col-span-2">
+                  <Label>规格参数</Label>
+                  <div className="flex flex-wrap gap-3">
+                    {Array.from(new Set([...MP_PRESET_SPECS, ...mpAttrs.specs.map((item) => item.label)])).map((label) => (
+                      <label key={label} className="flex items-center gap-1.5 text-sm">
+                        <input type="checkbox" checked={mpAttrs.specs.some((item) => item.label === label)} onChange={(event) => setMpAttrs((current) => ({ ...current, specs: event.target.checked ? [...current.specs, { label, value: "" }] : current.specs.filter((item) => item.label !== label) }))} />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                  <div className="flex max-w-sm gap-2"><Input aria-label="自定义规格名称" value={mpNewSpec} maxLength={64} placeholder="添加自定义规格" onChange={(event) => setMpNewSpec(event.target.value)} /><Button type="button" variant="outline" onClick={() => { const label = mpNewSpec.trim(); if (label && mpAttrs.specs.length < 30 && !mpAttrs.specs.some((item) => item.label === label)) setMpAttrs((current) => ({ ...current, specs: [...current.specs, { label, value: "" }] })); setMpNewSpec("") }}>添加</Button></div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {mpAttrs.specs.map((item) => <div key={item.label} className="space-y-1"><Label>{item.label}</Label><Input value={item.value} maxLength={512} placeholder={`输入${item.label}`} onChange={(event) => setMpAttrs((current) => ({ ...current, specs: current.specs.map((row) => row.label === item.label ? { ...row, value: event.target.value } : row) }))} /></div>)}
+                  </div>
+                </div>
+                <div className="space-y-1.5 sm:col-span-2"><Label>配件清单</Label><textarea className="w-full rounded-md border bg-background px-3 py-2 text-sm" rows={3} maxLength={1000} value={mpAttrs.accessories} onChange={(event) => setMpAttrs((current) => ({ ...current, accessories: event.target.value }))} /></div>
+                <div className="space-y-1.5 sm:col-span-2"><Label>保养说明</Label><textarea className="w-full rounded-md border bg-background px-3 py-2 text-sm" rows={3} maxLength={1000} value={mpAttrs.careNote} onChange={(event) => setMpAttrs((current) => ({ ...current, careNote: event.target.value }))} /></div>
+              </div>
+            ) : (
+              <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                <Field label="商品款式" value={product.wechat_mp_series_name} />
+                <Field label="小程序类目" value={product.wechat_mp_category_name} />
+                <Field label="成色等级" value={product.wechat_mp_condition} />
+                {(product.wechat_mp_specs ?? []).map((item) => <Field key={item.label} label={item.label} value={item.value} />)}
+                <Field label="配件清单" value={product.accessories} />
+                <Field label="保养说明" value={product.care_note} />
+              </dl>
             )
           )}
         </Section>

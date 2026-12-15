@@ -114,6 +114,66 @@ def test_build_wechat_mp_payload_maps_listing_fields():
     assert payload["accessories"] == "防尘袋"
 
 
+def test_build_wechat_mp_payload_maps_extra_attributes():
+    product = _product(
+        attributes={"accessories": "防尘袋", "care_note": "避免暴晒", "authenticated": True}
+    )
+    payload = _build_payload(product)
+    assert payload["accessories"] == "防尘袋"
+    assert payload["careNote"] == "避免暴晒"
+    assert payload["authenticated"] is True
+
+
+def test_build_wechat_mp_payload_maps_specs():
+    product = _product(
+        attributes={
+            "wechat_mp_specs": [
+                {"label": "颜色", "value": "黑色"},
+                {"label": "尺寸", "value": "25cm"},
+                {"label": "颜色", "value": "重复丢弃"},
+                {"label": "材质", "value": " "},
+            ]
+        }
+    )
+    payload = _build_payload(product)
+    assert payload["specs"] == [
+        {"label": "颜色", "value": "黑色"},
+        {"label": "尺寸", "value": "25cm"},
+    ]
+
+
+def test_build_wechat_mp_payload_maps_series_id():
+    product = _product(
+        attributes={"wechat_mp_series_id": " cf-medium ", "wechat_mp_series_name": "Classic Flap 中号"}
+    )
+    payload = _build_payload(product)
+    assert payload["seriesId"] == "cf-medium"
+    # 未选择款式时不下发 seriesId，避免远端清空已有款式
+    assert "seriesId" not in _build_payload(_product(attributes={}))
+
+
+def test_build_wechat_mp_payload_maps_category_id():
+    product = _product(
+        attributes={"wechat_mp_category_id": " cat-bags ", "wechat_mp_category_name": "包袋"}
+    )
+    payload = _build_payload(product)
+    assert payload["categoryId"] == "cat-bags"
+    # 未手动关联小程序类目时不下发 categoryId，由适配器按类目名自动匹配
+    assert "categoryId" not in _build_payload(_product(attributes={}))
+
+
+def test_get_brand_requests_encoded_brand_detail():
+    client = adapter_module.MiniProgramOpenClient("http://mp.test/api/v1", "pat_test")
+    with patch.object(
+        adapter_module.MiniProgramOpenClient,
+        "_request",
+        return_value={"id": "chanel", "name": "香奈儿", "series": [{"id": "cf", "name": "Classic Flap"}]},
+    ) as request:
+        detail = client.get_brand("a b/c")
+    request.assert_called_once_with("GET", "/open/brands/a%20b%2Fc")
+    assert detail["series"][0]["id"] == "cf"
+
+
 def test_build_wechat_mp_payload_requires_brand():
     with pytest.raises(PublishingError):
         _build_payload(_product(brand_id=None))
@@ -142,6 +202,14 @@ def test_build_wechat_mp_payload_rejects_zero_price():
 def test_wechat_mp_condition_parsing(text, expected):
     product = SimpleNamespace(condition_grade=text, attributes={})
     assert _wechat_mp_condition(product) == expected
+
+
+def test_wechat_mp_condition_prefers_saved_rank():
+    # 小程序页签保存的成色等级（9.8/9.5/9.0/8.5）优先于商品 eBay 成色换算
+    product = _product(condition_grade="USED_EXCELLENT", attributes={"wechat_mp_condition": "9.8"})
+    assert _wechat_mp_condition(product) == 9.8
+    payload = _build_payload(product)
+    assert payload["condition"] == 9.8
 
 
 def test_yuan_to_cents_rounds_half_up():
@@ -183,6 +251,34 @@ def test_publish_maps_brand_and_category_by_name():
     sent = client.sync_calls[0][0]
     assert sent["brandId"] == "chanel"
     assert sent["categoryId"] == "bags"
+
+
+def test_publish_prefers_explicit_category_id():
+    """采购单手动关联的小程序类目（显式 categoryId）优先，不被类目名匹配覆盖。"""
+    client = _FakeClient(
+        catalog={
+            "brands": [{"id": "chanel", "name": "香奈儿", "nameEn": "Chanel"}],
+            "categories": [{"id": "bags", "name": "包袋"}],
+        }
+    )
+    adapter = MiniProgramAdapter(client=client)
+    result = adapter.publish_product(
+        None,
+        {
+            "externalId": "SKU-1",
+            "title": "Chanel 口盖包",
+            "brandName": "Chanel",
+            "categoryLabel": "包袋",
+            "categoryId": "cat-4335",
+            "price": 100,
+            "stock": 1,
+            "status": "listed",
+        },
+    )
+    assert result["success"] is True
+    sent = client.sync_calls[0][0]
+    assert sent["categoryId"] == "cat-4335"
+    assert sent["categoryLabel"] == "包袋"
 
 
 def test_publish_maps_brand_in_english_pipe_chinese_form():

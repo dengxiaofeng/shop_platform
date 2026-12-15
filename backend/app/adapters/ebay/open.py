@@ -210,6 +210,7 @@ class EbayOpenClient:
         *,
         json_body: dict[str, Any] | list[Any] | None = None,
         query: dict[str, str] | None = None,
+        return_location: bool = False,
     ) -> dict[str, Any] | list[Any] | None:
         path = path if path.startswith("/") else f"/{path}"
         url = f"{self.api_base}{path}"
@@ -229,6 +230,8 @@ class EbayOpenClient:
         request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                if return_location:
+                    return {"location": response.headers.get("Location", ""), "status": response.status}
                 raw = response.read().decode()
                 if not raw.strip():
                     return None
@@ -647,3 +650,25 @@ class EbayOpenClient:
             raise EbayOpenError("order_id 不能为空")
         payload = self._api_request("GET", f"/sell/fulfillment/v1/order/{encoded}", access_token)
         return payload if isinstance(payload, dict) else {}
+
+    def get_shipping_fulfillments(self, access_token: str, order_id: str) -> dict[str, Any]:
+        encoded = urllib.parse.quote(str(order_id or "").strip(), safe="")
+        if not encoded:
+            raise EbayOpenError("order_id 不能为空")
+        payload = self._api_request("GET", f"/sell/fulfillment/v1/order/{encoded}/shipping_fulfillment", access_token)
+        return payload if isinstance(payload, dict) else {}
+
+    def create_shipping_fulfillment(self, access_token: str, order_id: str, body: dict[str, Any]) -> str:
+        encoded = urllib.parse.quote(str(order_id or "").strip(), safe="")
+        if not encoded:
+            raise EbayOpenError("order_id 不能为空")
+        result = self._api_request(
+            "POST", f"/sell/fulfillment/v1/order/{encoded}/shipping_fulfillment",
+            access_token, json_body=body, return_location=True,
+        )
+        if not isinstance(result, dict) or result.get("status") != 201:
+            raise EbayOpenError("eBay 未确认发货记录创建成功")
+        location = str(result.get("location") or "").rstrip("/")
+        if not location:
+            raise EbayOpenError("eBay 已接受发货请求但未返回履约 ID，请先查询平台记录再重试")
+        return location.rsplit("/", 1)[-1]

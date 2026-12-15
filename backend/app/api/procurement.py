@@ -236,6 +236,53 @@ def _apply_fen95_properties(product: Product, profile: dict) -> None:
     product.attributes = attrs
 
 
+def _apply_wechat_mp_attributes(product: Product, profile: dict) -> None:
+    """把采购表单填写的小程序挂售属性写入 attributes（成色/规格参数/配件/保养说明/款式/类目），挂售时直接复用。"""
+    raw = profile.get("wechat_mp_attributes")
+    if not isinstance(raw, dict):
+        return
+    attrs = dict(product.attributes or {})
+    for key, limit in (
+        ("condition", 16),
+        ("accessories", 1000),
+        ("care_note", 1000),
+        ("series_id", 64),
+        ("series_name", 128),
+        ("category_id", 64),
+        ("category_name", 128),
+    ):
+        if key not in raw:
+            continue
+        target = f"wechat_mp_{key}" if key.startswith(("series_", "category_")) or key == "condition" else key
+        text = str(raw.get(key) or "").strip()[:limit]
+        if text:
+            attrs[target] = text
+        else:
+            attrs.pop(target, None)
+    if "specs" in raw:
+        specs = raw.get("specs")
+        entries: list[dict[str, str]] = []
+        if isinstance(specs, list):
+            for item in specs:
+                if not isinstance(item, dict):
+                    continue
+                label = str(item.get("label") or "").strip()[:64]
+                value = str(item.get("value") or "").strip()[:512]
+                if label and value and not any(entry["label"] == label for entry in entries):
+                    entries.append({"label": label, "value": value})
+        if entries:
+            attrs["wechat_mp_specs"] = entries[:30]
+        else:
+            attrs.pop("wechat_mp_specs", None)
+    if "authenticated" in raw:
+        value = raw.get("authenticated")
+        if isinstance(value, bool):
+            attrs["authenticated"] = value
+        else:
+            attrs.pop("authenticated", None)
+    product.attributes = attrs
+
+
 def _parse_image_keys(raw: Any) -> tuple[list[str], str | None]:
     """解析先上传图片的对象键列表（数组或 JSON 字符串），去重且保序。"""
     if raw in (None, ""):
@@ -304,6 +351,7 @@ def _sync_procurement_product(
             product.category_id = None
         _apply_ebay_aspects(product, profile)
         _apply_fen95_properties(product, profile)
+        _apply_wechat_mp_attributes(product, profile)
     sku = db.session.get(ProductSku, order.sku_id) if order.sku_id else None
     if sku is not None:
         sku.cost_price = order.unit_cost
@@ -423,6 +471,7 @@ def _create_product_from_image(
     if profile:
         _apply_ebay_aspects(product, profile)
         _apply_fen95_properties(product, profile)
+        _apply_wechat_mp_attributes(product, profile)
     return product, sku, None
 
 
@@ -554,6 +603,28 @@ def register_procurement_routes(bp: Blueprint) -> None:
             translate_aspect=(request.args.get("translate_aspect") or "").strip()[:128] or None,
         )
         return ok(payload)
+
+    @bp.get("/procurements/miniprogram-series")
+    @permission_required("menu.procurement", "product.create", "product.update", "publishing.publish", mode="any")
+    def procurement_miniprogram_series():
+        """按本地品牌加载小程序品牌款式库，供采购表单选择商品款式（seriesId）。"""
+        from app.services.catalog_associations import miniprogram_brand_series
+
+        brand_id = request.args.get("brand_id", type=int)
+        if not brand_id:
+            return fail("brand_id 必填", 42201, 422)
+        brand = db.session.get(ProductBrand, brand_id)
+        if brand is None:
+            return fail("品牌不存在", 40400, 404)
+        return ok(miniprogram_brand_series(brand))
+
+    @bp.get("/procurements/miniprogram-categories")
+    @permission_required("menu.procurement", "product.create", "product.update", mode="any")
+    def procurement_miniprogram_categories():
+        """加载小程序启用分类，供采购表单关联小程序类目（categoryId）。"""
+        from app.services.catalog_associations import miniprogram_categories
+
+        return ok(miniprogram_categories())
 
     @bp.get("/procurements/fen95-attributes")
     @permission_required("menu.procurement", "product.create", mode="any")

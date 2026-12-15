@@ -105,7 +105,7 @@ def map_ebay_order_status(remote: dict[str, Any]) -> tuple[str, str]:
         paid = "paid" if payment == "PARTIALLY_REFUNDED" else "unpaid"
         return paid, "unfulfilled"
     if fulfillment == "FULFILLED":
-        return "paid", "completed"
+        return "paid", "shipped"
     if fulfillment == "IN_PROGRESS":
         return "paid", "shipped"
     if payment == "PAID":
