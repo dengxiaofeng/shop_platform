@@ -3008,7 +3008,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                     <p className="text-[11px] text-muted-foreground">提交时自动调整为 9 结尾价格</p>
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label>主图 first_img</Label>
+                    <Label>主图</Label>
                     <div className="flex flex-wrap items-center gap-2">
                       {fen95Edit.firstImg ? (
                         <div className="size-24 overflow-hidden rounded-lg border bg-white">
@@ -3051,7 +3051,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <Label>轮播图 general_imgs</Label>
+                      <Label>轮播图</Label>
                       <span className="text-[11px] text-muted-foreground">
                         {fen95Edit.generalImgs.length}/{MAX_FEN95_LISTING_IMAGES}
                       </span>

@@ -230,7 +230,7 @@ export function Fen95PublicFieldItems({
   return (
     <>
       <div className="space-y-1.5">
-        <Label htmlFor={`${idPrefix}-public-quality`}>成色 quality</Label>
+        <Label htmlFor={`${idPrefix}-public-quality`}>成色</Label>
         {qualities.length ? (
           <FilterSelect
             id={`${idPrefix}-public-quality`}
@@ -254,7 +254,7 @@ export function Fen95PublicFieldItems({
         )}
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor={`${idPrefix}-public-fit`}>适合人群 fit_id</Label>
+        <Label htmlFor={`${idPrefix}-public-fit`}>适合人群</Label>
         <FilterSelect
           id={`${idPrefix}-public-fit`}
           label="适合人群"
@@ -265,7 +265,7 @@ export function Fen95PublicFieldItems({
         />
       </div>
       <div className="space-y-1.5">
-        <Label htmlFor={`${idPrefix}-public-bargain`}>是否开启还价 support_bargain</Label>
+        <Label htmlFor={`${idPrefix}-public-bargain`}>是否开启还价</Label>
         <FilterSelect
           id={`${idPrefix}-public-bargain`}
           label="是否开启还价"
@@ -306,7 +306,7 @@ export function Fen95PublicFieldItems({
       ))}
       <div className="space-y-1.5 sm:col-span-2">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <Label>瑕疵图 flaw_imgs</Label>
+          <Label>瑕疵图</Label>
           <span className="text-[11px] text-muted-foreground">
             {flawImages.length}/{MAX_FLAW_IMAGES}
           </span>
