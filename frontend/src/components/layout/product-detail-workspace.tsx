@@ -739,7 +739,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
       <p className="mt-1 text-xs">{syncFieldLabels ? `变更字段：${syncFieldLabels}。` : ""}小程序 / eBay 重新挂售即可覆盖；95分需先在挂售记录下架，再修改商品信息提交审核。</p>
     </div>}
     <div className="min-w-0 space-y-5">
-      <Section title="商品图片" description="商品图与商品细节图">
+      <Section title="商品图片">
           {editing ? (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
@@ -763,19 +763,18 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
           )}
         </Section>
         {product.flaw_images.length > 0 && <Section title="瑕疵图片"><div className="grid grid-cols-4 gap-2 sm:grid-cols-6 xl:grid-cols-8">{product.flaw_images.map((item) => <a key={item.url} href={item.url} target="_blank" rel="noopener noreferrer" className="aspect-square overflow-hidden rounded border"><Image src={item.url} alt={item.label || "瑕疵图"} width={80} height={80} unoptimized className="size-full object-cover" /></a>)}</div></Section>}
-        <Section title="基础属性" description="商品识别与分类资料">
+        <Section title="基础属性">
           <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
             {editing ? <>
               {formField("商品标题", "title", "product-title", { wide: true })}
               <div><Label className="mb-1.5 block text-xs text-muted-foreground">品牌</Label><SearchableSelect value={form.brandId} selectedLabel={product.brand ?? ""} placeholder="选择品牌" loadOptions={loadBrandOptions} onValueChange={(value) => setForm((current) => ({ ...current, brandId: value }))} /></div>
               <div><Label className="mb-1.5 block text-xs text-muted-foreground">类目</Label><SearchableSelect value={form.categoryId} selectedLabel={product.category ?? ""} placeholder="选择类目" loadOptions={loadCategoryOptions} onValueChange={(value) => { if (value !== form.categoryId) setFen95PropertyValues({}); setForm((current) => ({ ...current, categoryId: value })) }} /></div>
-              <div><Label htmlFor="product-condition" className="mb-1.5 block text-xs font-medium text-muted-foreground">成色 <span className="font-normal">eBay Condition</span></Label><FilterSelect id="product-condition" label="成色" value={form.conditionGrade} onValueChange={(value) => setForm((current) => ({ ...current, conditionGrade: value }))} className="w-full" options={[{ value: "", label: "选择成色" }, ...EBAY_CONDITION_OPTIONS.map((option) => ({ value: option.value, label: option.label }))]} /></div>
             </> : <>
               {showField("商品标题", product.title, true)}{showField("品牌", product.brand)}{showField("类目", product.category)}{showField("成色", conditionLabel(product.condition_grade || product.condition))}
             </>}
           </dl>
         </Section>
-        <Section title="商品属性" description="按商品类目维护的属性与补充信息">
+        <Section title="商品属性">
           <div role="tablist" aria-label="商品属性平台" className="mb-4 flex gap-4 border-b text-sm">
             {([["ebay", "eBay"], ["fen95", "95分"]] as const).map(([key, label]) => (
               <button
@@ -811,6 +810,10 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
                 </div>
               })}
               {localAttributeFields.filter((item) => !mappedFields.has(item.key) && (editing || item.key !== "series")).map((item) => editing ? formField(item.label, item.key, `product-${item.key}`) : <Field key={item.key} label={item.label} value={product[item.productKey]} />)}
+              {editing ? <>
+                <div><Label htmlFor="product-condition" className="mb-1.5 block text-xs font-medium text-muted-foreground">成色</Label><FilterSelect id="product-condition" label="成色" value={form.conditionGrade} onValueChange={(value) => setForm((current) => ({ ...current, conditionGrade: value }))} className="w-full" options={[{ value: "", label: "选择成色" }, ...EBAY_CONDITION_OPTIONS.map((option) => ({ value: option.value, label: option.label }))]} /></div>
+                {formField("瑕疵说明", "defects", "product-defects", { wide: true, multiline: true })}
+              </> : null}
               {!editing && attributes.filter((item) => !catalogNames.has(item.label)).slice(0, 24).map((item, index) => <Field key={`${item.label}-${index}`} label={item.label} value={item.value} />)}
             </div>
           ) : (
@@ -847,16 +850,16 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
             )
           )}
         </Section>
-        <Section title="价格与库存" description="金额以商品原币种展示；库存由库存管理维护">
+        <Section title="价格与库存">
           <dl className="grid gap-4 sm:grid-cols-2">
             {editing ? <>{formField("参考价", "marketPrice", "product-market-price", { price: true })}{formField("到手价", "settlementPrice", "product-settlement-price", { price: true })}{formField("采购价", "costPrice", "product-cost-price", { price: true })}{formField("售价", "salePrice", "product-sale-price", { price: true })}</> : <>{showField("参考价", money(product.market_price))}{showField("到手价", money(product.settlement_price))}{showField("采购价", money(sku?.cost_price, sku?.currency))}{showField("售价", money(sku?.sale_price, sku?.currency))}</>}
             {showField("可售库存", product.stock?.available ?? 0)}{showField("在库 / 锁定", `${product.stock?.on_hand ?? 0} / ${product.stock?.reserved ?? 0}`)}
           </dl>
           {permissions.includes("menu.inventory") && <Link href={`/inventory?q=${encodeURIComponent(product.product_no)}`} className="mt-4 inline-flex text-sm text-primary hover:underline">查看库存记录</Link>}
         </Section>
-        <Section title="成色与描述" description="商品描述、瑕疵和随附信息">
+        <Section title="商品描述与其他信息">
           <dl className="grid gap-4 sm:grid-cols-2">
-            {editing ? <>{formField("商品描述", "description", "product-description", { wide: true, multiline: true })}{formField("瑕疵说明（eBay Condition Description）", "defects", "product-defects", { wide: true, multiline: true })}</> : <>{showField("商品描述", product.description, true)}{showField("瑕疵说明", product.defects, true)}</>}
+            {editing ? formField("商品描述", "description", "product-description", { wide: true, multiline: true }) : <>{showField("商品描述", product.description, true)}{showField("瑕疵说明", product.defects, true)}</>}
             {showField("随附附件", product.accessories)}{showField("维修 / 处理记录", product.maintenance)}{showField("鉴定日期", product.inspected_at?.slice(0, 10))}{showField("鉴定详情", product.inspection_details)}
           </dl>
         </Section>
