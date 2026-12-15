@@ -8,6 +8,7 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { api } from "@/lib/api"
+import { formatClock, localDayKey, parseServerTime } from "@/lib/datetime"
 import { cn } from "@/lib/utils"
 
 type NoticeCategory = "order" | "listing" | "inventory" | "system"
@@ -125,7 +126,7 @@ export function NotificationsWorkspace() {
   const groups = useMemo(() => {
     const map = new Map<string, { label: string; rows: NotificationItem[] }>()
     for (const item of data?.items ?? []) {
-      const key = item.created_at?.slice(0, 10) || "unknown"
+      const key = localDayKey(item.created_at) || "unknown"
       const group = map.get(key) ?? { label: dayLabel(item.created_at), rows: [] }
       group.rows.push(item)
       map.set(key, group)
@@ -400,22 +401,19 @@ function metaText(item: NotificationItem) {
 }
 
 function clock(value: string | null) {
-  if (!value || value.length < 16) return "—"
-  return value.slice(11, 16)
+  return formatClock(value)
 }
 
 function dayLabel(value: string | null) {
-  const key = value?.slice(0, 10)
-  if (!key || key.length !== 10) return "时间未知"
-  const [year, month, day] = key.split("-").map((part) => Number(part))
-  const date = new Date(year, (month || 1) - 1, day || 1)
-  if (Number.isNaN(date.getTime())) return key
+  const date = parseServerTime(value)
+  if (!date) return "时间未知"
+  const day = new Date(date.getFullYear(), date.getMonth(), date.getDate())
   const now = new Date()
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  const diffDays = Math.round((today.getTime() - date.getTime()) / 86400000)
-  const week = "日一二三四五六"[date.getDay()]
-  const base = `${date.getMonth() + 1}月${date.getDate()}日 周${week}`
+  const diffDays = Math.round((today.getTime() - day.getTime()) / 86400000)
+  const week = "日一二三四五六"[day.getDay()]
+  const base = `${day.getMonth() + 1}月${day.getDate()}日 周${week}`
   if (diffDays === 0) return `今天 · ${base}`
   if (diffDays === 1) return `昨天 · ${base}`
-  return date.getFullYear() === now.getFullYear() ? base : `${date.getFullYear()}年${base}`
+  return day.getFullYear() === now.getFullYear() ? base : `${day.getFullYear()}年${base}`
 }

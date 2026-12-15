@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import secrets
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 
 from app.adapters import get_adapter
 from app.adapters.fen95 import yuan_int
@@ -16,14 +20,57 @@ from app.common.time import utcnow
 from app.extensions import db
 from app.models.entities import Platform, PlatformAccount, PlatformProduct, PlatformProductLog, Product, ProductSku
 
+logger = logging.getLogger(__name__)
+
 
 class PublishingError(Exception):
     pass
 
 
+def _commit_publish_result(
+    listing: PlatformProduct,
+    log: PlatformProductLog,
+    *,
+    listing_values: dict[str, Any],
+    log_values: dict[str, Any],
+) -> None:
+    """提交刊登结果；数据库连接被服务端断开（MySQL 2006 gone away）时改用新连接重放。
+
+    远端已发布成功时，本地写回因连接断开而失败会留下「远端已发布但本地 failed」
+    的脏状态，所以对 disconnect 类错误重放一次幂等写回。
+    """
+    listing_id = listing.id
+    log_row = {
+        "platform_product_id": listing_id,
+        "action": log.action,
+        "request_id": log.request_id,
+        "idempotency_key": log.idempotency_key,
+        "error_category": log.error_category,
+        "attempt": log.attempt or 1,
+        "actor_id": log.actor_id,
+        "started_at": log.started_at,
+        "request_snapshot": log.request_snapshot,
+        **log_values,
+    }
+    try:
+        db.session.commit()
+        return
+    except OperationalError as exc:
+        db.session.rollback()
+        if not getattr(exc, "connection_invalidated", False):
+            raise
+        logger.warning("刊登结果写回时数据库连接已断开，改用新连接重放 listing=%s", listing_id, exc_info=True)
+        db.session.execute(
+            update(PlatformProduct).where(PlatformProduct.id == listing_id).values(**listing_values)
+        )
+        # 新建的发布日志随断开的事务一起回滚了，重新插入
+        db.session.execute(PlatformProductLog.__table__.insert().values(**log_row))
+        db.session.commit()
+
+
 SALES_CHANNELS = ("wechat_mp", "fen95", "ebay", "hongbulin")
 
-_REMOTE_STATUSES = {"draft", "publishing", "active", "unpublishing", "inactive", "sold", "failed", "unknown"}
+_REMOTE_STATUSES = {"draft", "publishing", "active", "unpublishing", "inactive", "sold", "ordered", "failed", "unknown"}
 
 
 def normalize_remote_status(value: Any) -> str:
@@ -462,6 +509,56 @@ def _fen95_price_ending_nine(price_yuan: int) -> int:
     return max(value - ((value + 1) % 10), 9)
 
 
+# 95分 公共属性（挂售接口固定字段，不随类目变化）文本长度上限
+FEN95_PUBLIC_TEXT_LIMITS: dict[str, int] = {"size": 128, "parts": 32, "code": 64, "remark": 64, "flaw_desc": 64}
+# 适合人群：1通用 2男 3女 4儿童 5婴童 6中童 7大童
+FEN95_FIT_IDS = frozenset({1, 2, 3, 4, 5, 6, 7})
+FEN95_PUBLIC_KEYS: tuple[str, ...] = (*FEN95_PUBLIC_TEXT_LIMITS, "quality", "flaw_imgs", "fit_id", "support_bargain")
+
+
+def clean_fen95_public(raw: Any) -> dict[str, Any]:
+    """规范化 95分 公共属性（成色/尺码/配件/货号/备注/瑕疵/适合人群/还价），非法值直接丢弃。"""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key, limit in FEN95_PUBLIC_TEXT_LIMITS.items():
+        value = raw.get(key)
+        if value in (None, ""):
+            continue
+        text = str(value).strip()
+        if text:
+            cleaned[key] = text[:limit]
+    for key, allowed in (("quality", None), ("fit_id", FEN95_FIT_IDS), ("support_bargain", frozenset({0, 1}))):
+        value = raw.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if allowed is not None and number not in allowed:
+            continue
+        cleaned[key] = number
+    flaw_imgs = raw.get("flaw_imgs")
+    if isinstance(flaw_imgs, list):
+        urls = [str(url).strip() for url in flaw_imgs if str(url).strip().startswith("https://")]
+        if urls:
+            cleaned["flaw_imgs"] = list(dict.fromkeys(urls))[:15]
+    return cleaned
+
+
+def fen95_public_from_publish(publish: Any) -> dict[str, Any]:
+    """从 attributes.fen95_publish 取出公共属性（不含类目属性 properties）。"""
+    if not isinstance(publish, dict):
+        return {}
+    return {key: publish[key] for key in FEN95_PUBLIC_KEYS if publish.get(key) not in (None, "", [])}
+
+
+def _fen95_auto_code() -> str:
+    """95分货号自动生成（N 开头：N + 日期 + 6 位随机数字），未填写时兜底。"""
+    return f"N{date.today():%Y%m%d}{secrets.randbelow(1_000_000):06d}"
+
+
 def _fen95_property_list(raw: Any) -> list[dict[str, Any]]:
     """规范化 95分 property_list：[{id, name, property_type, value}]。"""
     if not isinstance(raw, list):
@@ -587,6 +684,9 @@ def build_fen95_listing_payload(
     for optional, limit in limits.items():
         if fields.get(optional):
             payload[optional] = str(fields[optional])[:limit]
+    if not payload.get("code"):
+        # 95分货号在平台侧为自动生成的 N 开头编号，本地为空时兜底生成
+        payload["code"] = _fen95_auto_code()
     flaw_imgs = _fen95_flaw_images(fields, product)
     if flaw_imgs:
         payload["flaw_imgs"] = flaw_imgs
@@ -653,6 +753,26 @@ def _ebay_item_aspects(product: Product, extra: dict[str, Any]) -> dict[str, lis
                 values = [str(value).strip()] if str(value).strip() else []
             if values:
                 aspects[name] = values
+
+    # Brand 只允许拉丁文本：剥离中文段（如「CHANEL | 香奈儿」→ CHANEL），避免中文进入 item specific
+    brand_values = aspects.get("Brand")
+    if brand_values:
+        cleaned: list[str] = []
+        for value in brand_values:
+            if not contains_cjk(value):
+                cleaned.append(value)
+                continue
+            parts = [part.strip() for part in re.split(r"[|｜/／、,，;；]+", value)]
+            english = next((part for part in parts if part and not contains_cjk(part)), "")
+            if not english:
+                english = re.sub(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+", " ", value)
+                english = re.sub(r"\s+", " ", english).strip(" |｜/／、,，;；")
+            if english:
+                cleaned.append(english)
+        if cleaned:
+            aspects["Brand"] = cleaned
+        else:
+            aspects.pop("Brand", None)
 
     brand = str(extra.get("brand") or extra.get("brand_name") or "").strip()
     if not brand and product.brand_id:
@@ -1004,7 +1124,23 @@ def publish_platform_product(
         log.result = "failed"
         log.error = str(result.get("message") or "发布失败")[:1000]
         # 先提交失败结果再发通知：通知写入异常不能把已记录的失败状态一起回滚
-        db.session.commit()
+        _commit_publish_result(
+            listing,
+            log,
+            listing_values={
+                "desired_status": "failed",
+                "remote_status": "failed",
+                "title": listing.title,
+                "price": listing.price,
+                "currency": listing.currency,
+            },
+            log_values={
+                "result": "failed",
+                "error": log.error,
+                "finished_at": log.finished_at,
+                "response_snapshot": result,
+            },
+        )
         _notify_listing(
             "listing.publish_failed",
             f"{platform.name}上架失败：{product.title}",
@@ -1034,7 +1170,27 @@ def publish_platform_product(
     listing.remote_stock = available
     # 先提交刊登结果再发通知：通知写入异常不能把已成功的刊登一起回滚（曾导致
     # eBay 已发布但本地记录停在 failed、丢失刊登 ID）
-    db.session.commit()
+    _commit_publish_result(
+        listing,
+        log,
+        listing_values={
+            "external_listing_id": external_id,
+            "external_sku": inventory_sku,
+            "desired_status": "active",
+            "remote_status": listing.remote_status,
+            "payload": payload_meta,
+            "last_synced_at": listing.last_synced_at,
+            "remote_stock": available,
+            "title": listing.title,
+            "price": listing.price,
+            "currency": listing.currency,
+        },
+        log_values={
+            "result": "succeeded",
+            "finished_at": log.finished_at,
+            "response_snapshot": result,
+        },
+    )
     _notify_listing(
         "listing.published",
         f"{platform.name}上架成功：{product.title}",
@@ -1160,6 +1316,43 @@ def _fen95_listing_editable(listing: PlatformProduct) -> tuple[bool, str]:
     return False, ""
 
 
+def _fen95_listing_update_payload(
+    listing: PlatformProduct,
+    account: PlatformAccount,
+    sku: ProductSku,
+    product: Product,
+    *,
+    incoming_fields: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """构造 95分 updateOrderGoods 请求（修改商品信息与已下架重新上架共用）。
+
+    返回 (合并后的 fen95 字段快照, 完整上架 payload, updateOrderGoods body)。
+    """
+    meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+    fen95_fields = dict(meta.get("fen95") or {}) if isinstance(meta.get("fen95"), dict) else {}
+    for key, value in (incoming_fields or {}).items():
+        if value in (None, "", []):
+            continue
+        fen95_fields[key] = value
+    # 价格：未传入时沿用最近一次挂售价（单位元，必须以 9 结尾由构建器自动调整）
+    try:
+        price_yuan = int(fen95_fields.get("price") or yuan_int(listing.price))
+    except (TypeError, ValueError):
+        raise PublishingError("价格须为整数（单位元）") from None
+
+    payload = build_fen95_listing_payload(
+        sku, product, price_yuan=price_yuan, fen95_fields=fen95_fields, account_id=account.id
+    )
+    payload["goods_sn"] = str(listing.external_listing_id or payload.get("goods_sn") or "").strip()
+    if not payload["goods_sn"]:
+        raise PublishingError("刊登记录缺少 95分 商品编号 goods_sn")
+    if payload.get("l2_category_id") in (None, ""):
+        # updateOrderGoods 平台强制要求二级类目（实测报「必须提供二级类目id」）
+        raise PublishingError("修改商品信息需要 l2_category_id（95分两级类目，可在 fen95 字段传入）")
+    update_payload = {key: payload[key] for key in _FEN95_UPDATE_FIELDS if key in payload}
+    return fen95_fields, payload, update_payload
+
+
 def update_platform_product_info(
     listing_id: int,
     fields: dict[str, Any] | None,
@@ -1189,28 +1382,13 @@ def update_platform_product_info(
         raise PublishingError("刊登记录缺少商品信息")
 
     meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
-    fen95_fields = dict(meta.get("fen95") or {}) if isinstance(meta.get("fen95"), dict) else {}
-    incoming = fields if isinstance(fields, dict) else {}
-    for key, value in incoming.items():
-        if value in (None, "", []):
-            continue
-        fen95_fields[key] = value
-    # 价格：未传入时沿用最近一次挂售价（单位元，必须以 9 结尾由构建器自动调整）
-    try:
-        price_yuan = int(fen95_fields.get("price") or yuan_int(listing.price))
-    except (TypeError, ValueError):
-        raise PublishingError("价格须为整数（单位元）") from None
-
-    payload = build_fen95_listing_payload(
-        sku, product, price_yuan=price_yuan, fen95_fields=fen95_fields, account_id=account.id
+    fen95_fields, _payload, update_payload = _fen95_listing_update_payload(
+        listing,
+        account,
+        sku,
+        product,
+        incoming_fields=fields if isinstance(fields, dict) else None,
     )
-    payload["goods_sn"] = str(listing.external_listing_id or payload.get("goods_sn") or "").strip()
-    if not payload["goods_sn"]:
-        raise PublishingError("刊登记录缺少 95分 商品编号 goods_sn")
-    if payload.get("l2_category_id") in (None, ""):
-        # updateOrderGoods 平台强制要求二级类目（实测报「必须提供二级类目id」）
-        raise PublishingError("修改商品信息需要 l2_category_id（95分两级类目，可在 fen95 字段传入）")
-    update_payload = {key: payload[key] for key in _FEN95_UPDATE_FIELDS if key in payload}
 
     adapter = get_adapter(platform.code)
     result = adapter.update_product(account, update_payload)
@@ -1247,7 +1425,7 @@ def update_platform_product_info(
 
 
 def republish_platform_product(listing_id: int, *, actor_id: int | None = None) -> PlatformProduct:
-    """已下架的刊登重新上架：eBay 重发 Offer，小程序重新上架，95分用快照重提交。"""
+    """已下架的刊登重新上架：eBay 重发 Offer，小程序重新上架，95分走 updateOrderGoods 重提审核。"""
     listing = db.session.get(PlatformProduct, listing_id)
     if listing is None:
         raise PublishingError("刊登记录不存在")
@@ -1266,6 +1444,8 @@ def republish_platform_product(listing_id: int, *, actor_id: int | None = None) 
     listing_title = product.title if product is not None else f"刊登 #{listing.id}"
     payload_meta = listing.payload if isinstance(listing.payload, dict) else {}
     adapter = get_adapter(platform.code)
+    fen95_fields: dict[str, Any] = {}
+    fen95_update_payload: dict[str, Any] | None = None
     if platform.code == "ebay":
         offer_id = (listing.external_listing_id or str(payload_meta.get("ebay_offer_id") or "")).strip()
         if not offer_id:
@@ -1277,10 +1457,17 @@ def republish_platform_product(listing_id: int, *, actor_id: int | None = None) 
             raise PublishingError("缺少小程序商品编号，无法重新上架")
         remote_body = {"externalIds": [external]}
     elif platform.code == "fen95":
-        fen95_snapshot = payload_meta.get("fen95")
-        if not isinstance(fen95_snapshot, dict) or not fen95_snapshot:
-            raise PublishingError("缺少 95分上架快照，无法重新上架，请到多平台挂售重新提交")
-        remote_body = {"fen95": fen95_snapshot}
+        # 95分审核模式：已下架商品重新上架需走 updateOrderGoods 重提审核，
+        # addOrderGoods（新增商品）对已存在的 goods_sn 不会恢复展示。
+        goods_sn = (listing.external_listing_id or "").strip()
+        if not goods_sn:
+            raise PublishingError("缺少 95分商品编号 goods_sn，无法重新上架")
+        if sku is None or product is None:
+            raise PublishingError("刊登记录缺少商品信息，无法重新上架")
+        fen95_fields, _fen95_payload, fen95_update_payload = _fen95_listing_update_payload(
+            listing, account, sku, product
+        )
+        remote_body = {"fen95": fen95_update_payload}
     else:
         raise PublishingError(f"{platform.name} 为人工渠道，暂不支持一键重新上架")
 
@@ -1291,14 +1478,15 @@ def republish_platform_product(listing_id: int, *, actor_id: int | None = None) 
         result="running",
         actor_id=actor_id,
         started_at=utcnow(),
-        request_snapshot=remote_body,
+        request_snapshot=fen95_update_payload if platform.code == "fen95" else remote_body,
     )
     db.session.add(log)
-    result = (
-        adapter.publish_listing(account, remote_body)
-        if platform.code == "wechat_mp"
-        else adapter.publish_product(account, remote_body)
-    )
+    if platform.code == "fen95" and fen95_update_payload is not None:
+        result = adapter.update_product(account, fen95_update_payload)
+    elif platform.code == "wechat_mp":
+        result = adapter.publish_listing(account, remote_body)
+    else:
+        result = adapter.publish_product(account, remote_body)
     log.finished_at = utcnow()
     log.response_snapshot = result
     if not result.get("success"):
@@ -1332,11 +1520,23 @@ def republish_platform_product(listing_id: int, *, actor_id: int | None = None) 
             updated["ebay_listing_id"] = new_listing_id
             updated["ebay_view_item_url"] = ebay_view_item_url(env, new_listing_id)
         listing.payload = updated
+    elif platform.code == "fen95" and fen95_update_payload is not None:
+        updated = dict(payload_meta)
+        updated["fen95"] = {
+            **fen95_fields,
+            "goods_sn": fen95_update_payload["goods_sn"],
+            "price": fen95_update_payload.get("price"),
+        }
+        updated["fen95_update_snapshot"] = fen95_update_payload
+        updated.pop(_SYNC_STATE_KEY, None)
+        listing.payload = updated
+        listing.title = str(fen95_update_payload.get("title") or listing.title or "")[:255]
+        listing.price = Decimal(str(fen95_update_payload.get("price") or listing.price or 0))
     listing.last_synced_at = utcnow()
     log.result = "succeeded"
     _notify_listing(
         "listing.republished",
-        f"{platform.name}重新上架成功：{listing_title}",
+        f"{platform.name}{'重新上架已提交审核' if platform.code == 'fen95' else '重新上架成功'}：{listing_title}",
         account=account,
         platform=platform,
         sku=sku,
@@ -1359,7 +1559,7 @@ def reconcile_platform_product(listing_id: int) -> PlatformProduct:
     result = get_adapter(platform.code).get_product_status(account, listing.external_listing_id)
     if not result.get("success"):
         raise PublishingError(str(result.get("message") or "核对失败"))
-    listing.remote_status = str(result.get("remote_status") or listing.remote_status)
+    listing.remote_status = normalize_remote_status(result.get("remote_status") or listing.remote_status)
     if platform.code == "ebay":
         offer = result.get("data") if isinstance(result.get("data"), dict) else {}
         listing_block = offer.get("listing") if isinstance(offer.get("listing"), dict) else {}

@@ -618,14 +618,32 @@ def _register_catalog(bp: Blueprint) -> None:
                 images.setdefault(image.product_id, image)
         stock_by_sku = stock_totals([sku.id for sku in skus.values()])
         channel_by_product, channel_platform_names = _product_channel_listings(skus)
+        from app.models.entities import Platform, PlatformAccount, PlatformProduct
+
         summary = {
             "total": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), *origin_conditions)) or 0,
             "available": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), Product.lifecycle_status == "available", confirmed_status, *origin_conditions)) or 0,
             "sold": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), Product.lifecycle_status == "sold", *origin_conditions)) or 0,
             "archived": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_not(None), *origin_conditions)) or 0,
             "unknown": db.session.scalar(select(func.count(Product.id)).where(Product.archived_at.is_(None), source_status == "unknown", *origin_conditions)) or 0,
+            # 上架总数：未归档商品当前在各销售渠道挂售中（remote_status=active）的刊登数
+            "listed": db.session.scalar(
+                select(func.count(PlatformProduct.id))
+                .join(ProductSku, ProductSku.id == PlatformProduct.sku_id)
+                .join(Product, Product.id == ProductSku.product_id)
+                .join(PlatformAccount, PlatformAccount.id == PlatformProduct.account_id)
+                .join(Platform, Platform.id == PlatformAccount.platform_id)
+                .where(
+                    Product.archived_at.is_(None),
+                    PlatformProduct.remote_status == "active",
+                    Platform.code.in_(CATALOG_SALES_CHANNELS),
+                    *origin_conditions,
+                )
+            )
+            or 0,
         }
         from app.services.product_media_storage import product_image_access_url
+        from app.services.publishing import fen95_public_from_publish
 
         items = []
         for product, brand_name, category_name in rows:
@@ -657,6 +675,7 @@ def _register_catalog(bp: Blueprint) -> None:
                 "sku_code": sku.sku_code if sku is not None else None,
                 "source_sku": platform_sku if isinstance(platform_sku, str) and platform_sku.strip() else None,
                 "fen95_properties": fen95_publish.get("properties") if isinstance(fen95_publish.get("properties"), dict) else {},
+                "fen95_public": fen95_public_from_publish(fen95_publish),
                 "ebay_aspects": ebay_publish.get("aspects") if isinstance(ebay_publish.get("aspects"), dict) else {},
                 "cost_price": str(sku.cost_price) if sku is not None else None,
                 "sale_price": str(sku.sale_price) if sku is not None else None,
@@ -859,27 +878,44 @@ def _register_catalog(bp: Blueprint) -> None:
                     42201,
                     422,
                 )
-        procurement_orders = db.session.scalar(
-            select(func.count(ProcurementOrder.id)).where(ProcurementOrder.product_id == product_id)
-        ) or 0
+        procurement_orders = db.session.scalars(
+            select(ProcurementOrder)
+            .where(
+                ProcurementOrder.product_id == product_id,
+                ProcurementOrder.status != "cancelled",
+            )
+            .with_for_update()
+        ).all()
         product.archived_at = utcnow()
         product.lifecycle_status = "archived"
         attributes["platform_status"] = "offline"
         product.attributes = attributes
+        # 商品删除后，关联采购单同步取消（采购管理状态与商品保持一致；库存流水保留不回退）
+        for order in procurement_orders:
+            previous_status = order.status
+            order.status = "cancelled"
+            record_event(
+                "procurement",
+                order.id,
+                "procurement.cancelled",
+                entity_no=order.procurement_no,
+                message=f"采购单已取消（商品删除）：{product.title}",
+                detail={"previous_status": previous_status, "reason": "product_archived"},
+            )
         record_event(
             "product",
             product.id,
             "product.archive",
             entity_no=product.product_no,
             message=f"删除商品（归档）：{product.title}",
-            detail={"procurement_orders": procurement_orders},
+            detail={"procurement_orders": len(procurement_orders)},
         )
         db.session.commit()
         message = "商品已删除"
         if procurement_orders:
-            message = f"商品已删除（归档），关联的 {procurement_orders} 张采购单保留在采购管理中"
+            message = f"商品已删除（归档），关联的 {len(procurement_orders)} 张采购单已同步取消"
         return ok(
-            {"id": product.id, "archived": True, "procurement_orders": procurement_orders},
+            {"id": product.id, "archived": True, "procurement_orders": len(procurement_orders)},
             message=message,
         )
 
@@ -1087,6 +1123,25 @@ def _register_catalog(bp: Blueprint) -> None:
                 attributes.pop("fen95_publish", None)
             updated_fields.append("fen95_properties")
 
+        if "fen95_public" in body:
+            raw_public = body["fen95_public"]
+            if not isinstance(raw_public, dict):
+                return fail("95分公共属性格式无效", 42201, 422)
+            from app.services.publishing import FEN95_PUBLIC_KEYS, clean_fen95_public
+
+            cleaned_public = clean_fen95_public(raw_public)
+            fen95_publish = attributes.get("fen95_publish")
+            fen95_publish = dict(fen95_publish) if isinstance(fen95_publish, dict) else {}
+            # 整体替换公共属性：未填的字段从 fen95_publish 移除
+            for key in FEN95_PUBLIC_KEYS:
+                fen95_publish.pop(key, None)
+            fen95_publish.update(cleaned_public)
+            if fen95_publish:
+                attributes["fen95_publish"] = fen95_publish
+            else:
+                attributes.pop("fen95_publish", None)
+            updated_fields.append("fen95_public")
+
         for key, model_cls, label in (
             ("brand_id", ProductBrand, "品牌"),
             ("category_id", ProductCategory, "类目"),
@@ -1254,6 +1309,8 @@ def _register_catalog(bp: Blueprint) -> None:
         product, brand_name, category_name = row
         skus = db.session.scalars(select(ProductSku).where(ProductSku.product_id == product_id).order_by(ProductSku.id)).all()
         images = db.session.scalars(select(ProductImage).where(ProductImage.product_id == product_id).order_by(ProductImage.is_primary.desc(), ProductImage.sort_order, ProductImage.id)).all()
+        from app.services.publishing import fen95_public_from_publish
+
         attributes = product.attributes or {}
         source_record = attributes.get("source_record") or {}
         source_detail = attributes.get("source_detail") or {}
@@ -1320,6 +1377,7 @@ def _register_catalog(bp: Blueprint) -> None:
             "details": attributes.get("detail_attributes") or source_detail.get("attributes") or {},
             "ebay_aspects": ebay_publish.get("aspects") if isinstance(ebay_publish.get("aspects"), dict) else {},
             "fen95_properties": fen95_publish.get("properties") if isinstance(fen95_publish.get("properties"), dict) else {},
+            "fen95_public": fen95_public_from_publish(fen95_publish),
             "maintenance": source_detail.get("maintenance"),
             "inspection_details": source_detail.get("inspection_details"),
             "inspected_at": source_detail.get("inspected_at"),
@@ -1894,6 +1952,33 @@ def _register_publishing(bp: Blueprint) -> None:
     from app.extensions import db
     from app.models.entities import Platform, PlatformAccount, PlatformProduct, Product, ProductImage, ProductSku
 
+    FEN95_ENVIRONMENT_BASE_URLS = {
+        "sandbox": "http://t1.95fenapp.com",
+        "production": "https://www.95fenapp.com",
+    }
+
+    def _fen95_account_environment(config: dict | None) -> str:
+        """95分店铺运行环境：优先读取已保存值，历史数据按 API 基址推断。"""
+        config = config if isinstance(config, dict) else {}
+        environment = str(config.get("environment") or "").strip().lower()
+        if environment in FEN95_ENVIRONMENT_BASE_URLS:
+            return environment
+        base_url = str(config.get("base_url") or "").strip().lower()
+        if "t1.95fenapp.com" in base_url or "test" in base_url or "sandbox" in base_url:
+            return "sandbox"
+        if "95fenapp.com" in base_url:
+            return "production"
+        return "sandbox"
+
+    def _fen95_environment_snapshot(config: dict, creds: dict) -> dict:
+        return {
+            "base_url": str(config.get("base_url") or ""),
+            "erp_header_name": str(config.get("erp_header_name") or creds.get("erp_header_name") or ""),
+            "merchant_header_name": str(config.get("merchant_header_name") or creds.get("merchant_header_name") or ""),
+            "erp_secret": str(creds.get("erp_secret") or ""),
+            "merchant_secret": str(creds.get("merchant_secret") or ""),
+        }
+
     @bp.get("/platforms")
     @permission_required("menu.platforms")
     def list_platforms():
@@ -1926,7 +2011,11 @@ def _register_publishing(bp: Blueprint) -> None:
                               "status": account.status,
                               "health": account.health_status, "currency": account.currency,
                               "market": account.market,
-                              "environment": str((account.config or {}).get("environment") or "") or None,
+                              "environment": (
+                                  _fen95_account_environment(account.config)
+                                  if platform_code == "fen95"
+                                  else str((account.config or {}).get("environment") or "")
+                              ) or None,
                               "user_authorized": _user_authorized(account),
                               "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None}
                              for account, platform_name, platform_code in rows], "total": len(rows)})
@@ -1965,7 +2054,7 @@ def _register_publishing(bp: Blueprint) -> None:
     @bp.get("/platforms/accounts/<int:account_id>/config")
     @permission_required("menu.platforms", "account.authorize", mode="any")
     def get_platform_account_config(account_id):
-        """店铺配置详情（凭据与敏感字段仅回显掩码）。?ebay_listing_setup=1 时附带 eBay 政策检测。"""
+        """店铺配置详情（凭据与敏感字段仅回显掩码；95 分密钥需完整回显供编辑查看）。?ebay_listing_setup=1 时附带 eBay 政策检测。"""
         from flask import request
 
         from app.common.credentials import CredentialError, decrypt_credentials, mask_secret
@@ -1987,15 +2076,20 @@ def _register_publishing(bp: Blueprint) -> None:
             except CredentialError as exc:
                 creds_error = str(exc)
 
-        environment = str(config.get("environment") or "").strip()
+        environment = (
+            _fen95_account_environment(config)
+            if platform.code == "fen95"
+            else str(config.get("environment") or "").strip()
+        )
         config_items = []
         for key, value in config.items():
             if key in _ACCOUNT_CONFIG_INTERNAL or value in (None, ""):
                 continue
-            text = str(value)
+            # 环境已作为 environment_label 在基础信息展示，不在平台配置里重复
             if key == "environment":
-                text = _ACCOUNT_CONFIG_ENV_LABELS.get(text, text)
-            elif any(word in key.lower() for word in _ACCOUNT_CONFIG_SENSITIVE):
+                continue
+            text = str(value)
+            if any(word in key.lower() for word in _ACCOUNT_CONFIG_SENSITIVE):
                 text = mask_secret(text)
             config_items.append({
                 "key": key,
@@ -2018,10 +2112,8 @@ def _register_publishing(bp: Blueprint) -> None:
             ):
                 value = str(creds.get(key) or "").strip()
                 if value:
-                    credential_items.append({
-                        "label": label,
-                        "value": value if key.endswith("_header_name") else mask_secret(value),
-                    })
+                    # 95 分标签与密钥均在编辑弹窗完整回显（接口已受 menu.platforms/account.authorize 权限控制）
+                    credential_items.append({"label": label, "value": value})
         else:
             for key, label in (("app_id", "App ID"), ("cert_id", "Cert ID"), ("dev_id", "Dev ID")):
                 value = str(creds.get(key) or "").strip()
@@ -2060,6 +2152,33 @@ def _register_publishing(bp: Blueprint) -> None:
                 }
 
             environments_payload = {env: _environment_payload(env) for env in ("sandbox", "production")}
+        elif platform.code == "fen95":
+            current_environment = environment or "sandbox"
+            snapshots = creds.get("environment_snapshots")
+            snapshots = snapshots if isinstance(snapshots, dict) else {}
+
+            def _fen95_environment_payload(env: str) -> dict:
+                if env == current_environment:
+                    return _fen95_environment_snapshot(config, creds)
+                snap = snapshots.get(env)
+                snap = snap if isinstance(snap, dict) else {}
+                return {
+                    "base_url": str(snap.get("base_url") or ""),
+                    "erp_header_name": str(snap.get("erp_header_name") or ""),
+                    "merchant_header_name": str(snap.get("merchant_header_name") or ""),
+                    "erp_secret": str(snap.get("erp_secret") or ""),
+                    "merchant_secret": str(snap.get("merchant_secret") or ""),
+                }
+
+            environments_payload = {
+                env: _fen95_environment_payload(env) for env in ("sandbox", "production")
+            }
+
+        environment_labels = (
+            {"sandbox": "测试", "production": "生产"}
+            if platform.code == "fen95"
+            else _ACCOUNT_CONFIG_ENV_LABELS
+        )
 
         payload = {
             "id": account.id,
@@ -2071,7 +2190,7 @@ def _register_publishing(bp: Blueprint) -> None:
             "currency": account.currency,
             "market": account.market,
             "environment": environment or None,
-            "environment_label": _ACCOUNT_CONFIG_ENV_LABELS.get(environment) if environment else None,
+            "environment_label": environment_labels.get(environment) if environment else None,
             "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None,
             "last_synced_at": account.last_synced_at.isoformat() if account.last_synced_at else None,
             "created_at": account.created_at.isoformat() if account.created_at else None,
@@ -2168,7 +2287,9 @@ def _register_publishing(bp: Blueprint) -> None:
         status = str(body.get("status") or "enabled").strip()
         if not shop_name or not external_shop_id:
             return fail("店铺名称与外部店铺 ID 必填", 42201, 422)
-        if platform_code != "fen95" and environment not in ("sandbox", "production"):
+        if platform_code == "fen95" and not environment:
+            environment = "sandbox"
+        if environment not in ("sandbox", "production"):
             return fail("environment 须为 sandbox 或 production", 42201, 422)
         if (status_error := _validate_account_status(status)) is not None:
             return fail(status_error, 42201, 422)
@@ -2222,6 +2343,8 @@ def _register_publishing(bp: Blueprint) -> None:
             default_currency, default_market = "USD", "US"
         elif platform_code == "fen95":
             base_url = str(body.get("base_url") or "").strip().rstrip("/")
+            if not base_url:
+                base_url = FEN95_ENVIRONMENT_BASE_URLS.get(environment, "")
             erp_header_name = str(body.get("erp_header_name") or "").strip()
             erp_secret = str(body.get("erp_secret") or "").strip()
             merchant_header_name = str(body.get("merchant_header_name") or "").strip()
@@ -2231,6 +2354,7 @@ def _register_publishing(bp: Blueprint) -> None:
             if not erp_header_name or not erp_secret:
                 return fail("ERP 标识与 ERP 密钥必填", 42201, 422)
             config = {
+                "environment": environment,
                 "base_url": base_url,
                 "erp_header_name": erp_header_name,
                 "merchant_header_name": merchant_header_name,
@@ -2242,6 +2366,15 @@ def _register_publishing(bp: Blueprint) -> None:
             }
             if merchant_secret:
                 creds["merchant_secret"] = merchant_secret
+            creds["environment_snapshots"] = {
+                environment: {
+                    "base_url": base_url,
+                    "erp_header_name": erp_header_name,
+                    "merchant_header_name": merchant_header_name,
+                    "erp_secret": erp_secret,
+                    "merchant_secret": merchant_secret,
+                }
+            }
             credentials_hint = mask_secret(merchant_header_name or erp_header_name)
             default_currency, default_market = "CNY", ""
         else:
@@ -2298,12 +2431,16 @@ def _register_publishing(bp: Blueprint) -> None:
         body = request.get_json(silent=True) or {}
         config = dict(account.config or {})
 
-        environment = (
-            str(body.get("environment") or "").strip().lower()
-            if "environment" in body
-            else str(config.get("environment") or "sandbox").strip().lower()
-        )
-        if platform.code != "fen95" and environment not in ("sandbox", "production"):
+        raw_environment = str(body.get("environment") or "").strip().lower()
+        if "environment" in body and raw_environment:
+            environment = raw_environment
+        elif platform.code == "fen95":
+            environment = _fen95_account_environment(config)
+        elif "environment" in body:
+            environment = raw_environment
+        else:
+            environment = str(config.get("environment") or "sandbox").strip().lower()
+        if environment not in ("sandbox", "production"):
             return fail("environment 须为 sandbox 或 production", 42201, 422)
 
         creds: dict = {}
@@ -2398,20 +2535,55 @@ def _register_publishing(bp: Blueprint) -> None:
             creds["environment_snapshots"] = snapshots
             credentials_hint = mask_secret(app_id)
         elif platform.code == "fen95":
+            current_environment = _fen95_account_environment(config)
+            switching = environment != current_environment
+            snapshots = creds.get("environment_snapshots")
+            snapshots = dict(snapshots) if isinstance(snapshots, dict) else {}
+            # 切换前保存当前环境配置；切到目标环境时载入该环境快照（无快照则使用默认基址）
+            snapshots[current_environment] = _fen95_environment_snapshot(config, creds)
+            previous = snapshots.get(environment)
+            previous = previous if isinstance(previous, dict) else {}
+            if switching:
+                for key in ("base_url", "erp_header_name", "merchant_header_name", "environment"):
+                    config.pop(key, None)
+                for key in ("erp_secret", "merchant_secret", "erp_header_name", "merchant_header_name"):
+                    creds.pop(key, None)
+                target_base_url = str(previous.get("base_url") or "").strip()
+                if not target_base_url:
+                    target_base_url = FEN95_ENVIRONMENT_BASE_URLS.get(environment, "")
+                if target_base_url:
+                    config["base_url"] = target_base_url
+                for key in ("erp_header_name", "merchant_header_name"):
+                    name = str(previous.get(key) or "").strip()
+                    if name:
+                        config[key] = name
+                        creds[key] = name
+                for key in ("erp_secret", "merchant_secret"):
+                    secret = str(previous.get(key) or "").strip()
+                    if secret:
+                        creds[key] = secret
+
             base_url = str(body.get("base_url") or "").strip().rstrip("/")
             if base_url:
                 if not base_url.startswith(("http://", "https://")):
                     return fail("API 基址需以 http:// 或 https:// 开头", 42201, 422)
                 config["base_url"] = base_url
+            elif not str(config.get("base_url") or "").strip():
+                config["base_url"] = FEN95_ENVIRONMENT_BASE_URLS.get(environment, "")
             if "erp_header_name" in body:
                 erp_header_name = str(body.get("erp_header_name") or "").strip()
                 config["erp_header_name"] = erp_header_name
                 if erp_header_name:
                     creds["erp_header_name"] = erp_header_name
+                else:
+                    creds.pop("erp_header_name", None)
             if "merchant_header_name" in body:
                 merchant_header_name = str(body.get("merchant_header_name") or "").strip()
                 config["merchant_header_name"] = merchant_header_name
-                creds["merchant_header_name"] = merchant_header_name
+                if merchant_header_name:
+                    creds["merchant_header_name"] = merchant_header_name
+                else:
+                    creds.pop("merchant_header_name", None)
             erp_secret = str(body.get("erp_secret") or "").strip()
             if erp_secret:
                 creds["erp_secret"] = erp_secret
@@ -2420,6 +2592,11 @@ def _register_publishing(bp: Blueprint) -> None:
                 creds["merchant_secret"] = merchant_secret
             if not str(creds.get("erp_secret") or "").strip():
                 return fail("ERP 密钥必填", 42201, 422)
+            if not str(config.get("erp_header_name") or creds.get("erp_header_name") or "").strip():
+                return fail("ERP 标识必填", 42201, 422)
+            config["environment"] = environment
+            snapshots[environment] = _fen95_environment_snapshot(config, creds)
+            creds["environment_snapshots"] = snapshots
             credentials_hint = mask_secret(
                 str(config.get("merchant_header_name") or config.get("erp_header_name") or "")
             )
@@ -2469,8 +2646,7 @@ def _register_publishing(bp: Blueprint) -> None:
                 return fail(status_error, 42201, 422)
             account.status = status
 
-        if platform.code != "fen95":
-            config["environment"] = environment
+        config["environment"] = environment
         account.config = {key: value for key, value in config.items() if value}
         account.credentials_ciphertext = encrypt_credentials(creds)
         account.credentials_hint = credentials_hint
@@ -2797,14 +2973,27 @@ def _register_publishing(bp: Blueprint) -> None:
                     "is_required": 1 if is_required == 1 else 0,
                 }
             )
+        from app.services.fen95_base_data import fen95_quality_options
+
         return ok(
             {
                 "child_category_id": child_id,
                 "l1_category_id": l1_id,
                 "l2_category_id": l2_id,
                 "list": rows,
+                # 当前类目业务线的 95分 成色候选，供挂售表单 quality 选择
+                "qualities": fen95_quality_options(account.id, l1_id, child_id),
             }
         )
+
+    @bp.get("/platforms/ebay/fx-rate")
+    @permission_required("menu.publishing")
+    def ebay_fx_rate():
+        # 挂售表单用：CNY 售价 → USD（eBay 定价）的换算汇率
+        from app.services.fx import usd_cny_rate
+
+        rate, source = usd_cny_rate()
+        return ok({"base": "USD", "quote": "CNY", "rate": str(rate), "source": source})
 
     @bp.get("/platforms/ebay/health")
     @permission_required("menu.platforms")
@@ -3425,6 +3614,82 @@ def _register_publishing(bp: Blueprint) -> None:
                 results.append({"listing_id": listing_id, "ok": False, "error": str(exc)})
         return ok({"results": results})
 
+    @bp.post("/platform-products/publish-snapshots")
+    @permission_required("publishing.publish")
+    def publish_snapshots():
+        """挂售表单回填：返回每个店铺+SKU 最近一次提交的 eBay 挂售内容。"""
+        from app.models.entities import EbayCategory, PlatformProductLog
+
+        body = _publish_body()
+        items = body.get("items")
+        if not isinstance(items, list) or not items:
+            return fail("items 需为非空数组（含 account_id、sku_id）", 42201, 422)
+        snapshots = []
+        for item in items[:200]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                account_id = int(item.get("account_id"))
+                sku_id = int(item.get("sku_id"))
+            except (TypeError, ValueError):
+                continue
+            listing = db.session.scalar(
+                select(PlatformProduct).where(
+                    PlatformProduct.account_id == account_id,
+                    PlatformProduct.sku_id == sku_id,
+                )
+            )
+            if listing is None:
+                continue
+            platform_code = db.session.scalar(
+                select(Platform.code)
+                .join(PlatformAccount, PlatformAccount.platform_id == Platform.id)
+                .where(PlatformAccount.id == account_id)
+            )
+            if platform_code != "ebay":
+                continue
+            log = db.session.scalar(
+                select(PlatformProductLog)
+                .where(
+                    PlatformProductLog.platform_product_id == listing.id,
+                    PlatformProductLog.action == "publish",
+                )
+                .order_by(PlatformProductLog.id.desc())
+            )
+            snapshot = log.request_snapshot if log is not None and isinstance(log.request_snapshot, dict) else {}
+            if not snapshot:
+                continue
+            category_id = str(snapshot.get("category_id") or "").strip()
+            category = None
+            if category_id:
+                category = db.session.scalar(
+                    select(EbayCategory)
+                    .where(EbayCategory.category_id == category_id)
+                    .order_by(EbayCategory.id.desc())
+                )
+            meta = listing.payload if isinstance(listing.payload, dict) else {}
+            snapshots.append(
+                {
+                    "account_id": account_id,
+                    "sku_id": sku_id,
+                    "platform_product_id": listing.id,
+                    "desired_status": listing.desired_status,
+                    "remote_status": listing.remote_status,
+                    "ebay_listing_id": meta.get("ebay_listing_id"),
+                    "ebay_view_item_url": meta.get("ebay_view_item_url"),
+                    "title_en": snapshot.get("title_en"),
+                    "description_en": snapshot.get("description_en"),
+                    "description_html": snapshot.get("description_html"),
+                    "price": snapshot.get("price"),
+                    "category_id": category_id or None,
+                    "category_name": category.name if category is not None else None,
+                    "category_name_zh": category.name_zh if category is not None else None,
+                    "aspects": snapshot.get("aspects") if isinstance(snapshot.get("aspects"), dict) else None,
+                    "image_urls": snapshot.get("image_urls") if isinstance(snapshot.get("image_urls"), list) else None,
+                }
+            )
+        return ok({"items": snapshots})
+
     @bp.post("/platform-products/reconcile")
     @permission_required("publishing.publish")
     def reconcile_platform_product_route():
@@ -4012,6 +4277,7 @@ def _register_orders(bp: Blueprint) -> None:
         shop_name: str,
         items: list[OrderItem],
         cover_by_sku: dict[str, str] | None = None,
+        platform_code: str | None = None,
     ) -> dict:
         lines = []
         sku_codes: set[str] = set()
@@ -4051,6 +4317,7 @@ def _register_orders(bp: Blueprint) -> None:
             "order_no": order.order_no,
             "external_order_id": order.external_order_id,
             "platform": platform_name,
+            "platform_code": platform_code or "",
             "shop": shop_name,
             "account_id": order.account_id,
             "buyer_name_masked": order.buyer_name_masked,
@@ -4165,7 +4432,7 @@ def _register_orders(bp: Blueprint) -> None:
             conditions.append(Order.created_at < end_at)
 
         join_clause = (
-            select(Order, Platform.name, PlatformAccount.shop_name)
+            select(Order, Platform.name, PlatformAccount.shop_name, Platform.code)
             .join(PlatformAccount, PlatformAccount.id == Order.account_id)
             .join(Platform, Platform.id == PlatformAccount.platform_id)
         )
@@ -4180,7 +4447,7 @@ def _register_orders(bp: Blueprint) -> None:
             .limit(page_size)
             .offset((page - 1) * page_size)
         ).all()
-        order_ids = [order.id for order, _, _ in rows]
+        order_ids = [order.id for order, _, _, _ in rows]
         items_by_order: dict[int, list[OrderItem]] = {}
         if order_ids:
             for item in db.session.scalars(select(OrderItem).where(OrderItem.order_id.in_(order_ids)).order_by(OrderItem.id)):
@@ -4249,8 +4516,9 @@ def _register_orders(bp: Blueprint) -> None:
                         shop_name,
                         items_by_order.get(order.id, []),
                         cover_by_sku=cover_by_sku,
+                        platform_code=platform_code,
                     )
-                    for order, platform_name, shop_name in rows
+                    for order, platform_name, shop_name, platform_code in rows
                 ],
                 "total": total,
                 "page": page,
@@ -4322,14 +4590,14 @@ def _register_orders(bp: Blueprint) -> None:
     @permission_required("menu.orders")
     def order_detail(order_id: int):
         row = db.session.execute(
-            select(Order, Platform.name, PlatformAccount.shop_name)
+            select(Order, Platform.name, PlatformAccount.shop_name, Platform.code)
             .join(PlatformAccount, PlatformAccount.id == Order.account_id)
             .join(Platform, Platform.id == PlatformAccount.platform_id)
             .where(Order.id == order_id)
         ).first()
         if row is None:
             return fail("订单不存在", 40400, 404)
-        order, platform_name, shop_name = row
+        order, platform_name, shop_name, platform_code = row
         items = list(db.session.scalars(select(OrderItem).where(OrderItem.order_id == order_id).order_by(OrderItem.id)).all())
         cover_by_sku = _order_line_cover_map(items)
         line_rows = []
@@ -4380,7 +4648,9 @@ def _register_orders(bp: Blueprint) -> None:
             }
             for row in db.session.scalars(select(OrderRefund).where(OrderRefund.order_id == order_id).order_by(OrderRefund.id)).all()
         ]
-        payload = _serialize_order_row(order, platform_name, shop_name, items, cover_by_sku=cover_by_sku)
+        payload = _serialize_order_row(
+            order, platform_name, shop_name, items, cover_by_sku=cover_by_sku, platform_code=platform_code
+        )
         payload["items"] = line_rows
         payload["shipments"] = shipments
         payload["refunds"] = refunds
@@ -4399,9 +4669,12 @@ def _register_orders(bp: Blueprint) -> None:
     @bp.post("/orders/<int:order_id>/ship")
     @permission_required("order.ship")
     def ship_order(order_id: int):
-        from flask import request
+        from flask import g, request
 
+        from app.adapters import get_adapter
         from app.common.time import utcnow
+        from app.models.entities import OrderItem, Platform, PlatformAccount, PlatformProduct
+        from app.services.inventory import InventoryError, clear_pending_stock_push, push_pending_stock, ship_order_stock
         from app.services.tracing import record_event
 
         order = db.session.get(Order, order_id)
@@ -4414,11 +4687,48 @@ def _register_orders(bp: Blueprint) -> None:
         body = request.get_json(silent=True) or {}
         carrier = str(body.get("carrier") or "").strip()[:64]
         tracking_no = str(body.get("tracking_no") or "").strip()[:128]
+        platform_code = (
+            db.session.scalar(
+                select(Platform.code)
+                .join(PlatformAccount, PlatformAccount.platform_id == Platform.id)
+                .where(PlatformAccount.id == order.account_id)
+            )
+            or ""
+        )
+        is_fen95 = platform_code == "fen95"
+        if is_fen95:
+            carrier = carrier or "顺丰速运"
         if not carrier or not tracking_no:
             return fail("请填写承运商与运单号", 42201, 422)
-        from flask import g
 
-        from app.services.inventory import InventoryError, clear_pending_stock_push, push_pending_stock, ship_order_stock
+        fen95_goods_sns: list[str] = []
+        account = None
+        if is_fen95:
+            account = db.session.get(PlatformAccount, order.account_id)
+            if account is None:
+                return fail("订单所属店铺不存在，无法发货到 95分平台", 42201, 422)
+            items = db.session.scalars(
+                select(OrderItem).where(OrderItem.order_id == order.id).order_by(OrderItem.id)
+            ).all()
+            for item in items:
+                snap = item.snapshot if isinstance(item.snapshot, dict) else {}
+                goods_sn = str(snap.get("sku_code") or snap.get("product_id") or "").strip()
+                if not goods_sn and item.sku_id:
+                    goods_sn = str(
+                        db.session.scalar(
+                            select(PlatformProduct.external_listing_id)
+                            .where(
+                                PlatformProduct.account_id == order.account_id,
+                                PlatformProduct.sku_id == item.sku_id,
+                            )
+                            .order_by(PlatformProduct.id)
+                        )
+                        or ""
+                    ).strip()
+                if goods_sn and goods_sn not in fen95_goods_sns:
+                    fen95_goods_sns.append(goods_sn)
+            if not fen95_goods_sns:
+                return fail("订单缺少 95分商品编码 goods_sn，无法发货到平台", 42201, 422)
 
         try:
             ship_order_stock(order, operator_id=getattr(g, "current_user_id", None))
@@ -4430,28 +4740,63 @@ def _register_orders(bp: Blueprint) -> None:
                 conflict.fulfillment_status = "inventory_conflict"
                 db.session.commit()
             return fail(exc.message, 42201, 422)
+
+        # 95分订单先调用平台 saveExpressNumber；失败则回滚本地库存与订单状态
+        fen95_remote_rows: list[dict] = []
+        if is_fen95:
+            address = body.get("address") if isinstance(body.get("address"), dict) else None
+            adapter = get_adapter("fen95")
+            for goods_sn in fen95_goods_sns:
+                result = adapter.ship_order(
+                    account,
+                    {
+                        "goods_sn": goods_sn,
+                        "carrier": carrier,
+                        "tracking_no": tracking_no,
+                        "express_type": 1,
+                        "address": address,
+                    },
+                )
+                if not result.get("success"):
+                    clear_pending_stock_push()
+                    db.session.rollback()
+                    message = str(result.get("message") or "未知错误")
+                    return fail(f"95分发货失败：{message}", 50202, 502)
+                fen95_remote_rows.append({"goods_sn": goods_sn, "data": result.get("data")})
+
         shipment = OrderShipment(
             order_id=order.id,
             carrier=carrier,
             tracking_no=tracking_no,
             status="shipped",
             shipped_at=utcnow(),
+            payload=(
+                {"platform_code": "fen95", "goods_sns": fen95_goods_sns, "remote": fen95_remote_rows}
+                if is_fen95
+                else None
+            ),
         )
         db.session.add(shipment)
         order.fulfillment_status = "shipped"
+        event_message = f"95分发货到平台：{carrier} {tracking_no}" if is_fen95 else f"订单发货：{carrier} {tracking_no}"
+        event_detail: dict = {"carrier": carrier, "tracking_no": tracking_no, "fulfillment_status": "shipped"}
+        if is_fen95:
+            event_detail.update({"platform_code": "fen95", "goods_sns": fen95_goods_sns, "remote_submitted": True})
         record_event(
             "order",
             order.id,
             "order.shipped",
             entity_no=order.order_no,
-            message=f"订单发货：{carrier} {tracking_no}",
-            detail={"carrier": carrier, "tracking_no": tracking_no, "fulfillment_status": "shipped"},
+            message=event_message,
+            detail=event_detail,
         )
         db.session.commit()
         push_pending_stock()
         return ok(
             {
                 "order_id": order.id,
+                "platform_code": platform_code,
+                "remote_submitted": is_fen95,
                 "fulfillment_status": order.fulfillment_status,
                 "shipment": {
                     "id": shipment.id,
@@ -4925,6 +5270,24 @@ def _register_stubs(bp: Blueprint) -> None:
         )
 
 
+def _fen95_callback_request():
+    """读取 95分回调请求：文档要求 application/x-www-form-urlencoded（PHP 风格嵌套键），
+    兼容 JSON 请求体；请求头统一小写便于匹配 erp/商家标识。"""
+    from flask import request
+
+    from app.services.fen95_webhook import parse_callback_body
+
+    flat: dict = {}
+    if request.form:
+        flat.update(request.form.to_dict(flat=True))
+    json_body = request.get_json(silent=True)
+    if isinstance(json_body, dict):
+        flat.update(json_body)
+    headers = {str(key).lower(): value for key, value in request.headers.items()}
+    query = request.args.to_dict(flat=True)
+    return headers, query, parse_callback_body(flat)
+
+
 def _register_webhooks(bp: Blueprint) -> None:
     @bp.post("/webhooks/<string:platform>")
     def webhook(platform: str):
@@ -4935,12 +5298,8 @@ def _register_webhooks(bp: Blueprint) -> None:
         if platform == "fen95":
             from app.services.fen95_webhook import handle_fen95_webhook
 
-            body = request.get_json(silent=True) or {}
-            response, status = handle_fen95_webhook(
-                headers={k: v for k, v in request.headers.items()},
-                query=request.args.to_dict(flat=True),
-                body=body if isinstance(body, dict) else {},
-            )
+            headers, query, body = _fen95_callback_request()
+            response, status = handle_fen95_webhook(headers=headers, query=query, body=body)
             return response, status
         if platform == "wechat_mp":
             from app.services.miniprogram_webhook import handle_miniprogram_webhook
@@ -4955,124 +5314,71 @@ def _register_webhooks(bp: Blueprint) -> None:
     @bp.post("/platforms/fen95/callback/order/create")
     def fen95_order_create_callback():
         """95分 4.1 买家下单回调：锁库存（按订单幂等，95分多人下单会重复回调）。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_order_create_callback
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_order_create_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_order_create_callback(headers=headers, query=query, body=body)
         return response, status
 
     @bp.post("/platforms/fen95/callback/order/paid")
     def fen95_order_paid_callback():
         """95分 4.2 买家支付成功回调：同步订单状态（支付后 30 分钟可发货，需幂等）。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_order_paid_callback
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_order_paid_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_order_paid_callback(headers=headers, query=query, body=body)
         return response, status
 
     @bp.post("/platforms/fen95/callback/order/cancel")
     def fen95_order_cancel_callback():
         """95分 4.3 买家取消订单回调：未支付订单全部取消时释放锁定库存（需幂等）。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_order_cancel_callback
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_order_cancel_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_order_cancel_callback(headers=headers, query=query, body=body)
         return response, status
 
     @bp.post("/platforms/fen95/callback/order/refund")
     def fen95_order_refund_callback():
         """95分 4.4 买家退款回调：已支付订单全部取消时释放库存并补退款记录（需幂等）。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_order_refund_callback
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_order_refund_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_order_refund_callback(headers=headers, query=query, body=body)
         return response, status
 
     @bp.post("/platforms/fen95/callback/seller/ship")
     def fen95_seller_ship_callback():
         """95分 4.7 卖家发货通知回调：同步订单履约状态为已发货（需幂等）。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_seller_ship_callback
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_seller_ship_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_seller_ship_callback(headers=headers, query=query, body=body)
         return response, status
 
     @bp.post("/platforms/fen95/callback/platform/ship")
     def fen95_platform_ship_callback():
         """95分 4.8 平台发货通知回调：平台出仓发货给买家，同步订单履约状态（需幂等）。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_platform_ship_callback
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_platform_ship_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_platform_ship_callback(headers=headers, query=query, body=body)
         return response, status
 
     @bp.post("/platforms/fen95/callback/aftersale/push")
     def fen95_aftersale_push_callback():
         """95分 4.9 通知售后订单推送：买家退货退回卖家，释放库存锁并同步售后状态（需幂等）。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_aftersale_push_callback
 
-        body = request.get_json(silent=True) or {}
-        response, status = handle_fen95_aftersale_push_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body if isinstance(body, dict) else {},
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_aftersale_push_callback(headers=headers, query=query, body=body)
         return response, status
 
     @bp.post("/platforms/fen95/callback/audit/result")
     def fen95_audit_result_callback():
         """95分 4.6 审核结果通知：form-urlencoded 提交，retrieve_info 为 PHP 风格嵌套参数。"""
-        from flask import request
-
         from app.services.fen95_webhook import handle_fen95_audit_result_callback
 
-        # 95分文档明确真实请求为 application/x-www-form-urlencoded；JSON 请求也兼容
-        flat_form = request.form.to_dict(flat=True) if request.form else {}
-        json_body = request.get_json(silent=True)
-        body = dict(flat_form)
-        if isinstance(json_body, dict):
-            body.update(json_body)
-        response, status = handle_fen95_audit_result_callback(
-            headers={k: v for k, v in request.headers.items()},
-            query=request.args.to_dict(flat=True),
-            body=body,
-        )
+        headers, query, body = _fen95_callback_request()
+        response, status = handle_fen95_audit_result_callback(headers=headers, query=query, body=body)
         return response, status

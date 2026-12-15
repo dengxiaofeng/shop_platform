@@ -5,6 +5,9 @@ export type AuthUser = {
   must_change_password: boolean
   roles: { code: string; name: string }[]
   permissions: string[]
+  hidden_menus?: string[]
+  // 菜单管理中修改的显示名称（permission code → name），覆盖导航默认文案
+  menu_titles?: Record<string, string>
   shop_scope: "all" | "restricted"
   platform_account_ids: number[]
 }

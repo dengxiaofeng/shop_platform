@@ -181,12 +181,26 @@ def _last_cursor(account_id: int) -> str | None:
     )
 
 
-def _sku_id_by_code(code: str | None, cache: dict[str, int | None]) -> int | None:
+def _sku_id_by_code(
+    code: str | None,
+    cache: dict[str, int | None],
+    account_id: int | None = None,
+) -> int | None:
     if not code:
         return None
     if code in cache:
         return cache[code]
     sku_id = db.session.scalar(select(ProductSku.id).where(ProductSku.sku_code == code))
+    if sku_id is None and account_id is not None:
+        # 95分挂售的 goods_sn 可能与 SKU 编码不同（如自定义 goods_sn），按刊登记录反查 SKU
+        sku_id = db.session.scalar(
+            select(PlatformProduct.sku_id)
+            .where(
+                PlatformProduct.account_id == account_id,
+                PlatformProduct.external_listing_id == code,
+            )
+            .order_by(PlatformProduct.id.desc())
+        )
     cache[code] = sku_id
     return sku_id
 
@@ -244,8 +258,13 @@ def _upsert_order(
     order.aftersale_status = aftersale
     order.amount = _money(remote.get("total"))
     order.currency = str(remote.get("currency") or "CNY").strip().upper() or "CNY"
-    order.buyer_name_masked = _mask_name(remote.get("buyer"))
-    order.buyer_contact_masked = _mask_phone(remote.get("phone"))
+    # 95分取消/退款后 buyer_info 会清空，保留已同步的买家信息
+    buyer_name = _mask_name(remote.get("buyer"))
+    if buyer_name:
+        order.buyer_name_masked = buyer_name
+    buyer_contact = _mask_phone(remote.get("phone"))
+    if buyer_contact:
+        order.buyer_contact_masked = buyer_contact
     paid_at = _parse_dt(remote.get("paidAt"))
     if paid_at is not None:
         order.paid_at = paid_at
@@ -268,8 +287,11 @@ def _upsert_order(
         item.quantity = max(1, int(line.get("quantity") or 1))
         item.unit_price = _money(line.get("price"))
         item.currency = order.currency
-        item.sku_id = _sku_id_by_code(code or None, sku_cache)
+        item.sku_id = _sku_id_by_code(code or None, sku_cache, account.id)
         ship_addr = str(remote.get("shipping_address") or "").strip()
+        previous_snap = item.snapshot if isinstance(item.snapshot, dict) else {}
+        if not ship_addr:
+            ship_addr = str(previous_snap.get("shipping_address") or "").strip()
         item.snapshot = {
             "title": str(line.get("title") or "").strip() or code or "商品行",
             "sku_code": code,
@@ -363,7 +385,7 @@ def sync_fen95_orders_for_goods_sn(account: PlatformAccount, goods_sn: str) -> d
     for remote in rows:
         try:
             with db.session.begin_nested():
-                outcome = _upsert_order(account, remote, sku_cache)
+                outcome = _upsert_order(account, remote, sku_cache, monotonic=True)
             stats[outcome] += 1
         except Exception:  # noqa: BLE001
             stats["failed"] += 1
@@ -431,7 +453,7 @@ def sync_account_orders(
                 for remote in rows:
                     try:
                         with db.session.begin_nested():
-                            outcome = _upsert_order(account, remote, sku_cache)
+                            outcome = _upsert_order(account, remote, sku_cache, monotonic=True)
                         stats[outcome] += 1
                     except Exception:  # noqa: BLE001
                         stats["failed"] += 1

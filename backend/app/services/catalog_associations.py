@@ -63,16 +63,16 @@ _LOCAL_FIELD_LABELS: dict[str, str] = {
     "conditionGrade": "成色等级",
 }
 
-# 本地商品字段 → 95分 发布字段（无独立字段时写入标题/描述）
-_FEN95_FIELD_TARGETS: dict[str, tuple[str | None, str]] = {
-    "series": (None, ""),
-    "articleNo": ("code", "编码"),
-    "modelName": (None, ""),
-    "color": (None, ""),
-    "material": (None, ""),
-    "specification": ("size", "尺码"),
-    "conditionGrade": ("quality", "成色"),
-}
+# 本地商品字段在 fields 列表中的展示顺序（仅关联 eBay 类目属性）
+_ATTRIBUTE_FIELDS: tuple[str, ...] = (
+    "series",
+    "articleNo",
+    "modelName",
+    "color",
+    "material",
+    "specification",
+    "conditionGrade",
+)
 
 _MAPPING_PROMPT = (
     "你是 eBay US 类目匹配专家。根据本地商品类目路径（可能为中文），给出最匹配的 eBay 叶子类目"
@@ -543,7 +543,7 @@ def build_attribute_associations(
     values: dict[str, str] | None = None,
     translate_aspect: str | None = None,
 ) -> dict[str, Any]:
-    """系列/货号/型号/颜色/材质/规格/成色 → eBay 类目属性与 95分 发布字段的只读关联。"""
+    """系列/货号/型号/颜色/材质/规格/成色 → eBay 类目属性的只读关联。"""
     market = str(marketplace_id or DEFAULT_MARKETPLACE)
     provided = values or {}
     payload: dict[str, Any] = {
@@ -575,7 +575,7 @@ def build_attribute_associations(
         if not aspects:
             payload["ebay_category_note"] = "该类目属性尚未缓存，在挂售面板打开一次后可同步"
     assigned = _assign_dynamic_aspects(aspects)
-    for field in _FEN95_FIELD_TARGETS:
+    for field in _ATTRIBUTE_FIELDS:
         raw = str(provided.get(field) or "").strip()
         aspect = assigned.get(field)
         if aspect is not None:
@@ -595,13 +595,7 @@ def build_attribute_associations(
             }
         else:
             ebay = None
-        target, label = _FEN95_FIELD_TARGETS.get(field, (None, ""))
-        fen95 = {
-            "field": target,
-            "label": label,
-            "note": "" if target else "写入标题/描述",
-        }
-        payload["fields"].append({"field": field, "ebay": ebay, "fen95": fen95})
+        payload["fields"].append({"field": field, "ebay": ebay})
     # 动态属性列表：该类目实际配置的属性（排除 Brand/Condition，品牌与成色由独立字段处理）
     assigned_fields = {str(aspect.get("name") or ""): field for field, aspect in assigned.items()}
     dynamic: list[dict[str, Any]] = []
@@ -615,7 +609,6 @@ def build_attribute_associations(
             continue
         values = [str(value) for value in (aspect.get("values") or [])]
         values_zh = aspect.get("values_zh") if isinstance(aspect.get("values_zh"), dict) else {}
-        target, label = _FEN95_FIELD_TARGETS.get(local_field or "", (None, ""))
         dynamic.append(
             {
                 "name": name,
@@ -633,11 +626,6 @@ def build_attribute_associations(
                 ],
                 "local_field": local_field,
                 "local_field_label": _LOCAL_FIELD_LABELS.get(local_field or "", ""),
-                "fen95": (
-                    {"field": target, "label": label, "note": "" if target else "写入标题/描述"}
-                    if local_field
-                    else None
-                ),
             }
         )
     dynamic.sort(

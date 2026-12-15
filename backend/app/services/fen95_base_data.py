@@ -158,6 +158,38 @@ def fen95_quality_ids(account_id: int | None, biz_line: str) -> set[int]:
     return {int(remote_id) for remote_id in rows}
 
 
+def fen95_quality_options(
+    account_id: int | None,
+    l1_remote_id: int | None = None,
+    child_remote_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """某业务线的 95分 成色候选 [{id, name}]（按一级类目推导，未知时用叶子类目反查/直接匹配）。"""
+    if not account_id:
+        return []
+    l1 = l1_remote_id
+    if l1 in (None, "") and child_remote_id not in (None, ""):
+        l1 = db.session.scalar(
+            select(Fen95BaseData.parent_remote_id).where(
+                Fen95BaseData.account_id == account_id,
+                Fen95BaseData.data_type == "category",
+                Fen95BaseData.remote_id == int(child_remote_id),
+            )
+        )
+    biz_line = fen95_category_biz_line(l1) or fen95_category_biz_line(child_remote_id)
+    if not biz_line:
+        return []
+    rows = db.session.scalars(
+        select(Fen95BaseData)
+        .where(
+            Fen95BaseData.account_id == account_id,
+            Fen95BaseData.data_type == "quality",
+            Fen95BaseData.biz_line == biz_line,
+        )
+        .order_by(Fen95BaseData.sort_order, Fen95BaseData.remote_id)
+    )
+    return [{"id": int(item.remote_id), "name": item.name} for item in rows]
+
+
 def match_quality_from_condition(biz_line: str, value: Any) -> int | None:
     """本地成色（S/A/B/C/D 等级或「9.5新」等文本）→ 95分 成色 ID。"""
     if not biz_line or value in (None, ""):

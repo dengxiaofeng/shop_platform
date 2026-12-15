@@ -11,6 +11,7 @@ import json
 import re
 import time
 from typing import Any
+from uuid import uuid4
 
 from flask import g, has_request_context, request
 from sqlalchemy import text
@@ -171,6 +172,62 @@ def _response_payload(response) -> str | None:
     except ValueError:
         return _truncate(raw)
     return _truncate(json.dumps(_sanitize(parsed), ensure_ascii=False))
+
+
+def record_model_call(
+    *,
+    provider: str,
+    model: str,
+    status: str,
+    duration_ms: int,
+    status_code: int = 200,
+    request_summary: Any | None = None,
+    response_summary: Any | None = None,
+    error: str | None = None,
+) -> None:
+    """记录一次模型接口调用（出站请求）到 api_traces，独立连接，失败静默。
+
+    path 以 model:// 开头与入口 API 请求区分：model://{provider}/{model}；
+    调用发生在某次 API 请求内时，request_id 与该请求（X-Request-Id）关联，
+    便于在接口追踪里把“请求 → 模型调用”串起来。
+    """
+    try:
+        request_id = _request_id() or f"model-{uuid4().hex[:16]}"
+        user_id, username = _current_actor()
+        request_text = None
+        if request_summary is not None:
+            request_text = _truncate(json.dumps(_sanitize(request_summary), ensure_ascii=False))
+        response_text = None
+        if response_summary is not None:
+            response_text = _truncate(json.dumps(_sanitize(response_summary), ensure_ascii=False))
+        elif error:
+            response_text = _truncate(json.dumps({"error": str(error)[:800]}, ensure_ascii=False))
+        with db.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO api_traces "
+                    "(request_id, method, path, status_code, duration_ms, user_id, username, client_ip, "
+                    "request_query, request_body, response_body, created_at) "
+                    "VALUES (:request_id, :method, :path, :status_code, :duration_ms, :user_id, :username, :client_ip, "
+                    ":request_query, :request_body, :response_body, :created_at)"
+                ),
+                {
+                    "request_id": request_id[:64],
+                    "method": "POST",
+                    "path": f"model://{provider}/{model}"[:255],
+                    "status_code": int(status_code),
+                    "duration_ms": max(int(duration_ms), 0),
+                    "user_id": user_id,
+                    "username": username[:64] if username else None,
+                    "client_ip": None,
+                    "request_query": None,
+                    "request_body": request_text,
+                    "response_body": response_text,
+                    "created_at": utcnow(),
+                },
+            )
+    except Exception:  # noqa: BLE001 - 追踪写入失败不能影响业务
+        pass
 
 
 def persist_api_trace(response) -> None:

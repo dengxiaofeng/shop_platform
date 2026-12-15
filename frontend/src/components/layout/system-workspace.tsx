@@ -7,6 +7,7 @@ import { RolesPanel } from "@/components/layout/system-roles-panel"
 import { SettingsPanel } from "@/components/layout/system-settings-panel"
 import { TracesPanel } from "@/components/layout/system-traces-panel"
 import { UsersPanel } from "@/components/layout/system-users-panel"
+import { WebhooksPanel } from "@/components/layout/system-webhooks-panel"
 import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { api } from "@/lib/api"
@@ -49,6 +50,7 @@ export function SystemWorkspace({ pathname }: { pathname: string }) {
       {pathname === "/system/logs" ? <LogsPanel /> : null}
       {pathname === "/system/settings" ? <SettingsPanel /> : null}
       {pathname === "/system/traces" ? <TracesPanel /> : null}
+      {pathname === "/system/webhooks" ? <WebhooksPanel /> : null}
     </div>
   )
 }

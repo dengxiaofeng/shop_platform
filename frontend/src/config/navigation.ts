@@ -256,6 +256,7 @@ export const navigation: NavGroup[] = [
     items: [
       { title: "操作日志", href: "/system/logs", permission: "menu.system.logs", description: "关键操作审计。普通管理员不能修改历史日志。" },
       { title: "接口追踪", href: "/system/traces", permission: "menu.system.traces", description: "API 请求耗时与上下架、订单操作的业务链路。" },
+            { title: "Webhook 回调", href: "/system/webhooks", permission: "menu.system.webhooks", description: "95分等平台回调事件的接收、验签与处理结果。" },
     ],
   },
 ]

@@ -76,7 +76,7 @@ const registrations: WorkspaceRegistration[] = [
     render: () => <CatalogTaxonomyWorkspace pathname="/products/categories" />,
   },
   {
-    paths: ["/system/users", "/system/roles", "/system/menus", "/system/logs", "/system/settings", "/system/traces"],
+    paths: ["/system/users", "/system/roles", "/system/menus", "/system/logs", "/system/settings", "/system/traces", "/system/webhooks"],
     render: (pathname) => <SystemWorkspace pathname={pathname} />,
   },
   {

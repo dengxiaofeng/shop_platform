@@ -1,5 +1,5 @@
 from app import create_app
-from app.api.procurement import _apply_ebay_aspects, _read_upload_images
+from app.api.procurement import _apply_ebay_aspects, _apply_fen95_properties, _read_upload_images
 from app.models.entities import Product
 
 
@@ -65,6 +65,36 @@ def test_apply_ebay_aspects_merges_and_clears():
     _apply_ebay_aspects(product, {"ebay_aspects": {}})
     assert "aspects" not in product.attributes["ebay_publish"]
     assert product.attributes["ebay_publish"]["fulfillment_policy_id"] == "f1"
+
+
+def test_apply_fen95_properties_saves_public_fields():
+    product = Product()
+    product.attributes = {"fen95_publish": {"properties": {"776": "M"}}}
+    _apply_fen95_properties(
+        product,
+        {
+            "fen95_public": {
+                "quality": "50",
+                "size": "38.5",
+                "fit_id": "3",
+                "support_bargain": "0",
+                "flaw_imgs": ["https://cdn.example.com/f.jpg"],
+            }
+        },
+    )
+    publish = product.attributes["fen95_publish"]
+    assert publish["properties"] == {"776": "M"}
+    assert publish["quality"] == 50
+    assert publish["size"] == "38.5"
+    assert publish["fit_id"] == 3
+    assert publish["support_bargain"] == 0
+    assert publish["flaw_imgs"] == ["https://cdn.example.com/f.jpg"]
+    # 再次保存空对象：清空公共属性，保留类目属性
+    _apply_fen95_properties(product, {"fen95_public": {}})
+    assert product.attributes["fen95_publish"] == {"properties": {"776": "M"}}
+    # 只传类目属性时不动公共属性
+    _apply_fen95_properties(product, {"fen95_properties": {"884": "黑色"}})
+    assert product.attributes["fen95_publish"]["properties"] == {"884": "黑色"}
 
 
 def test_apply_ebay_aspects_ignores_missing_payload():

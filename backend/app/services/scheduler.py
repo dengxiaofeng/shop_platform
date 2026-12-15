@@ -112,6 +112,12 @@ def _run_ping(_parameters: dict[str, Any]) -> dict[str, Any]:
     return {"pong": True, "at": datetime.now().isoformat(timespec="seconds")}
 
 
+def _run_reconcile_fen95_listing_statuses(_parameters: dict[str, Any]) -> dict[str, Any]:
+    from app.tasks.publishing import _reconcile_fen95_listing_statuses
+
+    return _reconcile_fen95_listing_statuses()
+
+
 def ensure_task_registered(task_key: str) -> dict[str, Any] | None:
     """按 task_key 取注册项；订单同步类任务若缺失则惰性补注册（便于 worker 热更新后自愈）。"""
     key = str(task_key or "").strip()
@@ -140,6 +146,13 @@ def _build_task_registry() -> dict[str, dict[str, Any]]:
         "description": "仅用于验证调度链路是否正常，不访问外部服务。",
         "params": [],
         "runner": _run_ping,
+    }
+    registry["publishing.reconcile_fen95"] = {
+        "label": "核对 95 分挂售状态",
+        "group": "挂售",
+        "description": "调用 95 分 goodsInfo 核对挂售中/待核对商品的实际状态，修正回调未到达导致的状态滞留。",
+        "params": [],
+        "runner": _run_reconcile_fen95_listing_statuses,
     }
     return registry
 

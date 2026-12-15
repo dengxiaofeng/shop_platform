@@ -1,4 +1,4 @@
-"""挂售 Celery 任务：异步执行平台刊登。"""
+"""挂售 Celery 任务：异步执行平台刊登与状态核对。"""
 
 from __future__ import annotations
 
@@ -92,3 +92,66 @@ def _mark_listing_failed(item, message: str) -> None:
         )
     )
     db.session.commit()
+
+
+@celery.task(name="app.tasks.reconcile_fen95_listing_statuses")
+def reconcile_fen95_listing_statuses():
+    """定时核对 95分挂售记录状态：兜底回调未到达导致滞留在挂售中的 listing。"""
+    ctx = push_app_context()
+    try:
+        return _reconcile_fen95_listing_statuses()
+    finally:
+        if ctx is not None:
+            ctx.pop()
+
+
+def _reconcile_fen95_listing_statuses() -> dict:
+    from sqlalchemy import select
+
+    from app.extensions import db
+    from app.models.entities import Platform, PlatformAccount, PlatformProduct
+    from app.services.publishing import PublishingError, reconcile_platform_product
+
+    rows = db.session.execute(
+        select(PlatformProduct.id, PlatformProduct.remote_status)
+        .join(PlatformAccount, PlatformAccount.id == PlatformProduct.account_id)
+        .join(Platform, Platform.id == PlatformAccount.platform_id)
+        .where(
+            Platform.code == "fen95",
+            PlatformProduct.external_listing_id.isnot(None),
+            PlatformProduct.external_listing_id != "",
+            PlatformProduct.remote_status.in_(("publishing", "pending", "unknown", "ordered")),
+        )
+        .order_by(PlatformProduct.id)
+    ).all()
+    checked = 0
+    updated = 0
+    failed = 0
+    changes: list[dict] = []
+    errors: list[dict] = []
+    for listing_id, before_status in rows:
+        checked += 1
+        try:
+            listing = reconcile_platform_product(int(listing_id))
+            after_status = listing.remote_status
+            if after_status != before_status:
+                updated += 1
+                changes.append(
+                    {"listing_id": int(listing_id), "from": before_status, "to": after_status}
+                )
+        except PublishingError as exc:
+            db.session.rollback()
+            failed += 1
+            errors.append({"listing_id": int(listing_id), "error": str(exc)[:200]})
+        except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余记录
+            logger.exception("95分挂售状态核对失败 listing=%s", listing_id)
+            db.session.rollback()
+            failed += 1
+            errors.append({"listing_id": int(listing_id), "error": str(exc)[:200]})
+    return {
+        "checked": checked,
+        "updated": updated,
+        "failed": failed,
+        "changes": changes[:50],
+        "errors": errors[:10],
+    }

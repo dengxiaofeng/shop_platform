@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.signals import worker_process_init
 
 from app.config import Config
 
@@ -28,3 +29,21 @@ def bind_flask_app(app) -> None:
                 return self.run(*args, **kwargs)
 
     celery.Task = ContextTask
+
+
+@worker_process_init.connect
+def _reset_worker_db_pool(**_kwargs) -> None:
+    """prefork 子进程不继承父进程创建的数据库连接池，避免跨进程共享 socket（MySQL 2006）。"""
+    from app.tasks import context as task_context
+
+    app = getattr(task_context, "_worker_app", None)
+    if app is None:
+        return
+    try:
+        from app.extensions import db
+
+        with app.app_context():
+            db.engine.dispose()
+    except Exception:  # noqa: BLE001 - 重置失败不影响任务执行
+        pass
+    task_context._worker_app = None

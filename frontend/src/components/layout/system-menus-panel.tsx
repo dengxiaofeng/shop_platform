@@ -149,6 +149,8 @@ export function MenusPanel() {
         return
       }
       toast.success("菜单已删除")
+      // 通知后台骨架重新拉取会话，同步左侧导航的名称/隐藏状态
+      window.dispatchEvent(new Event("access:changed"))
       void load()
     } catch {
       toast.error("删除失败，请检查服务连接")
@@ -478,6 +480,8 @@ function MenuFormDialog({
         return
       }
       toast.success(node ? "菜单已更新" : "菜单已创建")
+      // 通知后台骨架重新拉取会话，同步左侧导航的名称/隐藏状态
+      window.dispatchEvent(new Event("access:changed"))
       onSaved()
       onClose()
     } catch {

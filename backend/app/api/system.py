@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta
 
 from flask import Blueprint, g, request
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 from werkzeug.security import generate_password_hash
 
 from app.common.auth import permission_required
@@ -18,15 +18,25 @@ from app.models.entities import (
     BusinessEvent,
     OperationLog,
     Permission,
+    Platform,
+    PlatformAccount,
     Role,
     RolePermission,
     SystemConfig,
     User,
     UserRole,
+    WebhookEvent,
 )
 from app.services.tracing import serialize_event
 
 PERM_TYPE_LABEL = {"menu": "菜单", "button": "按钮", "api": "接口", "data": "数据"}
+WEBHOOK_STATUS_LABELS = {
+    "received": "已接收",
+    "processed": "已处理",
+    "ignored": "已忽略",
+    "failed": "处理失败",
+    "rejected": "验签/参数拒绝",
+}
 PERM_TYPES = set(PERM_TYPE_LABEL)
 PERM_STATUSES = {"active", "disabled"}
 
@@ -659,6 +669,7 @@ def register_system_routes(bp: Blueprint) -> None:
         start = utcnow() - timedelta(hours=windows[range_key])
         method = (request.args.get("method") or "").strip().upper()[:10]
         status = (request.args.get("status") or "all").strip()
+        source = (request.args.get("source") or "all").strip()
         path_keyword = (request.args.get("path") or "").strip()[:100]
         page = max(request.args.get("page", 1, type=int), 1)
         page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
@@ -674,6 +685,13 @@ def register_system_routes(bp: Blueprint) -> None:
             conditions.append(ApiTrace.duration_ms >= 500)
         elif status not in {"all", ""}:
             return fail("状态筛选无效", 42201, 422)
+        # 来源：入口 API 请求 / 模型调用（出站，path 为 model:// 前缀）
+        if source == "model":
+            conditions.append(ApiTrace.path.like("model://%"))
+        elif source == "api":
+            conditions.append(~ApiTrace.path.like("model://%"))
+        elif source not in {"all", ""}:
+            return fail("来源筛选无效", 42201, 422)
         if path_keyword:
             conditions.append(ApiTrace.path.like(f"%{path_keyword}%"))
 
@@ -746,6 +764,7 @@ def register_system_routes(bp: Blueprint) -> None:
                 "page": page,
                 "page_size": page_size,
                 "range": range_key,
+                "source": source or "all",
                 "summary": {
                     "requests": requests_total,
                     "errors": errors_total,
@@ -782,6 +801,114 @@ def register_system_routes(bp: Blueprint) -> None:
                 "response_body": trace.response_body,
                 "created_at": trace.created_at.isoformat() if trace.created_at else None,
                 "items": [serialize_event(event) for event in events],
+            }
+        )
+
+    @bp.get("/system/webhooks")
+    @permission_required("menu.system.webhooks")
+    def list_webhook_events():
+        range_key = (request.args.get("range") or "7d").strip()
+        windows = {"1h": 1, "24h": 24, "7d": 24 * 7, "30d": 24 * 30}
+        if range_key not in windows:
+            return fail("时间范围无效", 42201, 422)
+        start = utcnow() - timedelta(hours=windows[range_key])
+        platform_code = (request.args.get("platform") or "").strip()[:32]
+        status = (request.args.get("status") or "all").strip()
+        if status not in {"all", "", *WEBHOOK_STATUS_LABELS}:
+            return fail("状态筛选无效", 42201, 422)
+        event_type = (request.args.get("event_type") or "").strip()[:64]
+        keyword = (request.args.get("q") or "").strip()[:100]
+        page = max(request.args.get("page", 1, type=int), 1)
+        page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
+
+        joined = (
+            select(WebhookEvent, PlatformAccount.shop_name, Platform.code)
+            .join(PlatformAccount, PlatformAccount.id == WebhookEvent.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+        )
+        conditions = [WebhookEvent.created_at >= start]
+        if platform_code:
+            conditions.append(Platform.code == platform_code)
+        if status not in {"all", ""}:
+            conditions.append(WebhookEvent.status == status)
+        if event_type:
+            conditions.append(WebhookEvent.event_type == event_type)
+        if keyword:
+            pattern = f"%{keyword}%"
+            conditions.append(
+                or_(
+                    WebhookEvent.external_event_id.like(pattern),
+                    WebhookEvent.event_type.like(pattern),
+                    WebhookEvent.error.like(pattern),
+                    cast(WebhookEvent.payload, String).like(pattern),
+                )
+            )
+        count_stmt = (
+            select(func.count(WebhookEvent.id))
+            .select_from(WebhookEvent)
+            .join(PlatformAccount, PlatformAccount.id == WebhookEvent.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(*conditions)
+        )
+        total = db.session.scalar(count_stmt) or 0
+        rows = db.session.execute(
+            joined.where(*conditions)
+            .order_by(WebhookEvent.id.desc())
+            .limit(page_size)
+            .offset((page - 1) * page_size)
+        ).all()
+
+        window_conditions = [WebhookEvent.created_at >= start]
+        if platform_code:
+            window_conditions.append(Platform.code == platform_code)
+        status_counts = dict(
+            db.session.execute(
+                select(WebhookEvent.status, func.count(WebhookEvent.id))
+                .select_from(WebhookEvent)
+                .join(PlatformAccount, PlatformAccount.id == WebhookEvent.account_id)
+                .join(Platform, Platform.id == PlatformAccount.platform_id)
+                .where(*window_conditions)
+                .group_by(WebhookEvent.status)
+            ).all()
+        )
+        event_type_rows = db.session.scalars(
+            select(WebhookEvent.event_type).distinct().order_by(WebhookEvent.event_type)
+        ).all()
+        return ok(
+            {
+                "items": [
+                    {
+                        "id": event.id,
+                        "account_id": event.account_id,
+                        "shop_name": shop_name,
+                        "platform_code": code,
+                        "external_event_id": event.external_event_id,
+                        "event_type": event.event_type,
+                        "status": event.status,
+                        "status_label": WEBHOOK_STATUS_LABELS.get(event.status, event.status),
+                        "error": event.error,
+                        "payload": event.payload,
+                        "created_at": event.created_at.isoformat() if event.created_at else None,
+                        "processed_at": event.processed_at.isoformat() if event.processed_at else None,
+                    }
+                    for event, shop_name, code in rows
+                ],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "range": range_key,
+                "filters": {
+                    "event_types": [row for row in event_type_rows],
+                    "status_labels": WEBHOOK_STATUS_LABELS,
+                },
+                "summary": {
+                    "total": sum(int(count) for count in status_counts.values()),
+                    "processed": int(status_counts.get("processed", 0)),
+                    "ignored": int(status_counts.get("ignored", 0)),
+                    "failed": int(status_counts.get("failed", 0)),
+                    "rejected": int(status_counts.get("rejected", 0)),
+                    "received": int(status_counts.get("received", 0)),
+                },
             }
         )
 

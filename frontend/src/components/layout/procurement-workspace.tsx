@@ -8,6 +8,7 @@ import { toast } from "sonner"
 import { BrandSearchSelect } from "@/components/layout/brand-search-select"
 import { BAG_CATEGORY_ROOT_CODE, CategorySearchSelect } from "@/components/layout/category-search-select"
 import { useConfirm } from "@/components/layout/confirm-provider"
+import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
 import { CONDITION_OPTIONS, ENTRY_TEXTAREA_CLASS } from "@/components/layout/product-entry-ui"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { usePermissions } from "@/components/layout/permissions-context"
@@ -40,6 +41,8 @@ type ProductDetail = {
   ebay_aspects?: Record<string, string[] | string>
   /** 已保存的 95分类目属性值：键为 95分属性 id */
   fen95_properties?: Record<string, string>
+  /** 已保存的 95分公共属性（成色/尺码/配件/货号等） */
+  fen95_public?: Fen95PublicApi
   images?: { id: number; is_primary: boolean; url?: string | null }[]
   detail_images?: { url: string; label: string }[]
 }
@@ -164,6 +167,8 @@ type Fen95Attribute = {
 type Fen95Attributes = {
   child_category_id: number | null
   list: Fen95Attribute[]
+  /** 当前类目业务线的成色候选（quality 下拉） */
+  qualities?: Fen95QualityOption[]
   warning: string | null
 }
 type RecognitionPayload = {
@@ -249,7 +254,6 @@ type AttributeEbayLink = {
 type AttributeFieldLink = {
   field: string
   ebay: AttributeEbayLink | null
-  fen95: { field: string | null; label: string; note: string } | null
 }
 
 type CatalogAttributeRow = {
@@ -263,7 +267,6 @@ type CatalogAttributeRow = {
   sample_values: { value: string; value_zh: string }[]
   local_field: string | null
   local_field_label: string
-  fen95: { field: string | null; label: string; note: string } | null
 }
 
 type CatalogAttributes = {
@@ -313,7 +316,6 @@ async function findCategoryId(hints: Array<string | null>) {
 function FieldPlatformHint({ link }: { link?: AttributeFieldLink }) {
   if (!link) return null
   const ebay = link.ebay
-  const fen95 = link.fen95
   const usageText =
     ebay?.usage === "REQUIRED"
       ? " · 必填"
@@ -348,15 +350,6 @@ function FieldPlatformHint({ link }: { link?: AttributeFieldLink }) {
       ) : (
         <span>eBay：该类目无对应属性</span>
       )}
-      {fen95 ? (
-        <>
-          <span className="px-1.5 text-muted-foreground/50">|</span>
-          <span>
-            95分 {fen95.field ? fen95.label : "无独立属性"}
-            {fen95.note ? `（${fen95.note}）` : ""}
-          </span>
-        </>
-      ) : null}
     </p>
   )
 }
@@ -411,15 +404,6 @@ function AspectValueHint({ row, value }: { row: CatalogAttributeRow; value: stri
           <span>：自由填写</span>
         )}
       </span>
-      {row.fen95 ? (
-        <>
-          <span className="px-1.5 text-muted-foreground/50">|</span>
-          <span>
-            95分 {row.fen95.field ? row.fen95.label : "无独立属性"}
-            {row.fen95.note ? `（${row.fen95.note}）` : ""}
-          </span>
-        </>
-      ) : null}
     </p>
   )
 }
@@ -724,6 +708,9 @@ export function ProcurementWorkspace() {
   // 95分类目属性（销售/基础属性）及其录入值，保存时写入 fen95_publish.properties
   const [fen95Attributes, setFen95Attributes] = useState<Fen95Attribute[]>([])
   const [fen95PropertyValues, setFen95PropertyValues] = useState<Record<string, string>>({})
+  // 95分公共属性（不随类目变化）与当前类目业务线的成色候选
+  const [fen95Public, setFen95Public] = useState<Fen95PublicValues>(emptyFen95PublicValues)
+  const [fen95Qualities, setFen95Qualities] = useState<Fen95QualityOption[]>([])
   const [fen95Warning, setFen95Warning] = useState("")
   const fen95SeqRef = useRef(0)
   // 商品属性区平台页签：eBay 动态属性与 95分类目属性分开展示
@@ -965,6 +952,7 @@ export function ProcurementWorkspace() {
     if (!dialogOpen || !productDraft.categoryId) {
       setFen95Attributes([])
       setFen95Warning("")
+      setFen95Qualities([])
       return
     }
     const seq = fen95SeqRef.current + 1
@@ -976,6 +964,7 @@ export function ProcurementWorkspace() {
           if (result.code !== 0 || !result.data) return
           setFen95Attributes(result.data.list ?? [])
           setFen95Warning(result.data.warning || "")
+          setFen95Qualities(result.data.qualities ?? [])
         })
         .catch(() => {})
     }, 400)
@@ -1143,6 +1132,8 @@ export function ProcurementWorkspace() {
     setExtraAspectValues({})
     setFen95Attributes([])
     setFen95PropertyValues({})
+    setFen95Public(emptyFen95PublicValues())
+    setFen95Qualities([])
     setFen95Warning("")
     attributeSeqRef.current += 1
     aspectTranslateAt.current.clear()
@@ -1576,8 +1567,9 @@ export function ProcurementWorkspace() {
       }
     }
     setExtraAspectValues(storedAspects)
-    // 回填已保存的 95分类目属性值（保存时写入 fen95_publish.properties）
+    // 回填已保存的 95分类目属性值与公共属性（保存时写入 fen95_publish）
     setFen95PropertyValues(product?.fen95_properties ?? {})
+    setFen95Public(fen95PublicFromApi(product?.fen95_public))
     setProductDraft(product ? {
       categoryId: product.category_id ? String(product.category_id) : "",
       brandId: product.brand_id ? String(product.brand_id) : "",
@@ -1720,6 +1712,7 @@ export function ProcurementWorkspace() {
       sale_price: productDraft.salePrice.trim() || null,
       ebay_aspects: Object.keys(ebayAspectValues).length ? ebayAspectValues : undefined,
       fen95_properties: Object.keys(fen95Values).length ? fen95Values : undefined,
+      fen95_public: fen95PublicPayload(fen95Public),
       recognized: Boolean(createProfile),
     }
     const body = {
@@ -2444,6 +2437,7 @@ export function ProcurementWorkspace() {
                 ))}
               </div>
               {aspectTab === "ebay" ? (
+                <>
                 <div className="grid gap-4 sm:grid-cols-2">
                   {catalogAttributes.length ? (
                     <>
@@ -2500,58 +2494,7 @@ export function ProcurementWorkspace() {
                     </>
                   )}
                 </div>
-              ) : fen95Attributes.length ? (
-                <div className="space-y-3">
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    {fen95Attributes.map((row) => {
-                      const optionLoader = fen95Loaders[String(row.id)]
-                      return (
-                        <div key={row.id} className="space-y-2">
-                          <Label htmlFor={`procurement-fen95-${row.id}`}>
-                            {row.name}
-                            {row.is_required === 1 ? <span className="ml-0.5 text-red-500">*</span> : null}
-                            <span className="ml-1 text-[10px] font-normal text-muted-foreground">
-                              {row.property_type === 0 ? "销售属性" : "基础属性"}
-                            </span>
-                          </Label>
-                          {optionLoader ? (
-                            <SearchableSelect
-                              id={`procurement-fen95-${row.id}`}
-                              value={fen95PropertyValues[String(row.id)] ?? ""}
-                              onValueChange={(value) =>
-                                setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: value }))
-                              }
-                              placeholder={`选择或输入${row.name}`}
-                              searchPlaceholder="搜索属性值，或直接输入"
-                              loadOptions={optionLoader}
-                              allowCustom
-                              emptyText="无匹配值，输入后回车保留"
-                            />
-                          ) : (
-                            <Input
-                              id={`procurement-fen95-${row.id}`}
-                              value={fen95PropertyValues[String(row.id)] ?? ""}
-                              placeholder="多个值用英文逗号分隔"
-                              onChange={(event) =>
-                                setFen95PropertyValues((current) => ({
-                                  ...current,
-                                  [String(row.id)]: event.target.value,
-                                }))
-                              }
-                            />
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                  {fen95Warning ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null}
-                </div>
-              ) : (
-                <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>
-                  {fen95Warning || "当前类目暂无 95分属性"}
-                </p>
-              )}
-              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-2">
                     <Label htmlFor="procurement-condition">成色等级</Label>
                     <FilterSelect
@@ -2580,94 +2523,163 @@ export function ProcurementWorkspace() {
                       className={ENTRY_TEXTAREA_CLASS}
                     />
                   </div>
-              </div>
+                </div>
+                </>
+              ) : (
+                <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <Label>95分属性</Label>
+                    <span className="text-xs text-muted-foreground">
+                      挂售接口固定字段，不随类目变化；售价按挂售价格自动以 9 结尾
+                    </span>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Fen95PublicFieldItems
+                      values={fen95Public}
+                      onChange={setFen95Public}
+                      qualities={fen95Qualities}
+                      idPrefix="procurement"
+                    />
+                    {fen95Attributes.map((row) => {
+                      const optionLoader = fen95Loaders[String(row.id)]
+                      return (
+                        <div key={row.id} className="space-y-1.5">
+                          <Label htmlFor={`procurement-fen95-${row.id}`}>
+                            {row.name}
+                            {row.is_required === 1 ? <span className="ml-0.5 text-red-500">*</span> : null}
+                            <span className="ml-1 text-[10px] font-normal text-muted-foreground">
+                              {row.property_type === 0 ? "销售属性" : "基础属性"}
+                            </span>
+                          </Label>
+                          {optionLoader ? (
+                            <SearchableSelect
+                              id={`procurement-fen95-${row.id}`}
+                              value={fen95PropertyValues[String(row.id)] ?? ""}
+                              onValueChange={(value) =>
+                                setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: value }))
+                              }
+                              placeholder={`选择或输入${row.name}`}
+                              searchPlaceholder="搜 索属性值，或直接输入"
+                              loadOptions={optionLoader}
+                              allowCustom
+                              emptyText="无匹配值， 输入后回车保留"
+                            />
+                          ) : (
+                            <Input
+                              id={`procurement-fen95-${row.id}`}
+                              value={fen95PropertyValues[String(row.id)] ?? ""}
+                              placeholder="多个值用 英文逗号分隔"
+                              onChange={(event) =>
+                                setFen95PropertyValues((current) => ({
+                                  ...current,
+                                  [String(row.id)]: event.target.value,
+                                }))
+                              }
+                            />
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                  {fen95Attributes.length ? (
+                    fen95Warning ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null
+                  ) : (
+                    <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>
+                      {fen95Warning || "当前类目暂无 95 分属性"}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
             ) : null}
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <Label>供应商</Label>
-                  <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>
+            <div className="space-y-4">
+              <h3 className="text-sm font-semibold">采购信息</h3>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label>供应商</Label>
+                    <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>
+                  </div>
+                  <SearchableSelect
+                    value={form.supplierId}
+                    onValueChange={handleSupplierChange}
+                    placeholder="搜索并选择供应商"
+                    searchPlaceholder="输入供应商名称或联系人…"
+                    loadOptions={loadSupplierOptions}
+                    selectedLabel={form.supplierLabel || undefined}
+                  />
                 </div>
-                <SearchableSelect
-                  value={form.supplierId}
-                  onValueChange={handleSupplierChange}
-                  placeholder="搜索并选择供应商"
-                  searchPlaceholder="输入供应商名称或联系人…"
-                  loadOptions={loadSupplierOptions}
-                  selectedLabel={form.supplierLabel || undefined}
+                <div className="space-y-2">
+                  <Label htmlFor="procurement-contact">联系人（可选）</Label>
+                  <Input id="procurement-contact" value={form.supplierContact} onChange={(event) => setForm((current) => ({ ...current, supplierContact: event.target.value }))} placeholder="姓名或电话" />
+                </div>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="procurement-quantity">采购数量</Label>
+                  <Input id="procurement-quantity" type="number" min={1} step={1} value={form.quantity} onChange={(event) => setForm((current) => ({ ...current, quantity: event.target.value }))} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="procurement-cost">成本价</Label>
+                  <Input id="procurement-cost" type="number" min={0} step="0.01" value={form.unitCost} onChange={(event) => setForm((current) => ({ ...current, unitCost: event.target.value }))} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="procurement-sale">参考售价</Label>
+                  <Input id="procurement-sale" type="number" min={0} step="0.01" value={productDraft.salePrice} onChange={(event) => setProductDraft((current) => ({ ...current, salePrice: event.target.value }))} placeholder="0.00" />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="procurement-currency">币种</Label>
+                  <FilterSelect
+                    id="procurement-currency"
+                    label="币种"
+                    value={form.currency}
+                    highlight={false}
+                    onValueChange={(value) => setForm((current) => ({ ...current, currency: value }))}
+                    className="w-full"
+                    options={["CNY", "USD"].map((code) => ({ value: code, label: code }))}
+                  />
+                </div>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="procurement-expected">预计到货</Label>
+                  <DatePicker id="procurement-expected" value={form.expectedAt} onValueChange={(value) => setForm((current) => ({ ...current, expectedAt: value }))} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="procurement-status">状态</Label>
+                  <FilterSelect
+                    id="procurement-status"
+                    label="状态"
+                    value={form.status}
+                    highlight={false}
+                    onValueChange={(value) => setForm((current) => ({ ...current, status: value as EditableStatus }))}
+                    className="w-full"
+                    options={[
+                      { value: "ordered", label: "采购中", dot: "warning" },
+                      { value: "draft", label: "草稿", dot: "muted" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="procurement-remark">备注（可选）</Label>
+                <textarea
+                  id="procurement-remark"
+                  value={form.remark}
+                  onChange={(event) => setForm((current) => ({ ...current, remark: event.target.value }))}
+                  placeholder="到货要求、发票或付款说明..."
+                  className="min-h-24 w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 />
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="procurement-contact">联系人（可选）</Label>
-                <Input id="procurement-contact" value={form.supplierContact} onChange={(event) => setForm((current) => ({ ...current, supplierContact: event.target.value }))} placeholder="姓名或电话" />
-              </div>
-            </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="procurement-quantity">采购数量</Label>
-                <Input id="procurement-quantity" type="number" min={1} step={1} value={form.quantity} onChange={(event) => setForm((current) => ({ ...current, quantity: event.target.value }))} />
+              <div className="rounded-lg border bg-muted/25 px-4 py-3 text-sm">
+                <span className="text-muted-foreground">采购合计</span>
+                <span className="ml-2 font-semibold tabular-nums">{totalVisible ? money(previewTotal, form.currency) : "—"}</span>
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="procurement-cost">成本价</Label>
-                <Input id="procurement-cost" type="number" min={0} step="0.01" value={form.unitCost} onChange={(event) => setForm((current) => ({ ...current, unitCost: event.target.value }))} />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="procurement-sale">参考售价</Label>
-                <Input id="procurement-sale" type="number" min={0} step="0.01" value={productDraft.salePrice} onChange={(event) => setProductDraft((current) => ({ ...current, salePrice: event.target.value }))} placeholder="0.00" />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="procurement-currency">币种</Label>
-                <FilterSelect
-                  id="procurement-currency"
-                  label="币种"
-                  value={form.currency}
-                  highlight={false}
-                  onValueChange={(value) => setForm((current) => ({ ...current, currency: value }))}
-                  className="w-full"
-                  options={["CNY", "USD"].map((code) => ({ value: code, label: code }))}
-                />
-              </div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="procurement-expected">预计到货</Label>
-                <DatePicker id="procurement-expected" value={form.expectedAt} onValueChange={(value) => setForm((current) => ({ ...current, expectedAt: value }))} />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="procurement-status">状态</Label>
-                <FilterSelect
-                  id="procurement-status"
-                  label="状态"
-                  value={form.status}
-                  highlight={false}
-                  onValueChange={(value) => setForm((current) => ({ ...current, status: value as EditableStatus }))}
-                  className="w-full"
-                  options={[
-                    { value: "ordered", label: "采购中", dot: "warning" },
-                    { value: "draft", label: "草稿", dot: "muted" },
-                  ]}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="procurement-remark">备注（可选）</Label>
-              <textarea
-                id="procurement-remark"
-                value={form.remark}
-                onChange={(event) => setForm((current) => ({ ...current, remark: event.target.value }))}
-                placeholder="到货要求、发票或付款说明..."
-                className="min-h-24 w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              />
-            </div>
-
-            <div className="rounded-lg border bg-muted/25 px-4 py-3 text-sm">
-              <span className="text-muted-foreground">采购合计</span>
-              <span className="ml-2 font-semibold tabular-nums">{totalVisible ? money(previewTotal, form.currency) : "—"}</span>
             </div>
 
             <div className="mt-auto flex gap-2 border-t pt-4">

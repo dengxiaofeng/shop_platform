@@ -1,8 +1,11 @@
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from app import create_app
 from app.adapters.fen95.adapter import PATH_UPDATE_ORDER_GOODS, Fen95Adapter, Fen95OpenClient
-from app.services.publishing import _fen95_listing_editable
+from app.services.publishing import PublishingError, _fen95_listing_editable, _fen95_listing_update_payload
 
 
 def test_update_order_goods_uses_query_auth():
@@ -102,3 +105,51 @@ def test_update_info_route_registered():
         if "update-info" in str(rule)
     }
     assert ("/api/v1/platform-products/update-info", ("OPTIONS", "POST")) in rules
+
+
+def _fen95_republish_subjects(l2_category_id=30):
+    sku = MagicMock()
+    sku.sku_code = "SKU2334"
+    sku.attributes = {}
+    product = MagicMock()
+    product.title = "三奢集测试商品"
+    product.attributes = {}
+    product.brand_id = None
+    product.category_id = None
+    product.condition_grade = None
+    listing = MagicMock()
+    listing.external_listing_id = "OWN-20261214-5FB58D"
+    listing.price = Decimal("18000")
+    listing.payload = {
+        "fen95": {
+            "goods_sn": "OLD-GOODS-SN",
+            "title": "三奢集测试商品",
+            "brand_id": 968,
+            "l1_category_id": 25,
+            "l2_category_id": l2_category_id,
+            "first_img": "https://cdn.example.com/1.jpg",
+            "general_imgs": ["https://cdn.example.com/1.jpg", "https://cdn.example.com/2.jpg"],
+            "quality": 1,
+            "price": 17999,
+        }
+    }
+    account = MagicMock()
+    account.id = None
+    return listing, account, sku, product
+
+
+def test_fen95_update_payload_forces_listing_goods_sn_and_filters_fields():
+    listing, account, sku, product = _fen95_republish_subjects()
+    fen95_fields, payload, update_payload = _fen95_listing_update_payload(listing, account, sku, product)
+    assert fen95_fields["l2_category_id"] == 30
+    assert payload["goods_sn"] == "OWN-20261214-5FB58D"
+    assert update_payload["goods_sn"] == "OWN-20261214-5FB58D"
+    assert update_payload["l2_category_id"] == 30
+    assert update_payload["price"] == 17999
+    assert "goodsSn" not in update_payload and "goods_sn" in update_payload
+
+
+def test_fen95_update_payload_requires_l2_category():
+    listing, account, sku, product = _fen95_republish_subjects(l2_category_id=None)
+    with pytest.raises(PublishingError, match="l2_category_id"):
+        _fen95_listing_update_payload(listing, account, sku, product)

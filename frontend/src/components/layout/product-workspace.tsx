@@ -78,7 +78,7 @@ type ShelfResult = {
   channel_listings?: ChannelListing[]
   unpublish?: { platform?: string; ok: boolean; error?: string }[]
 }
-type ProductData = { items: ProductRow[]; total: number; page: number; page_size: number; summary: { total: number; available: number; sold: number; archived: number; unknown: number } }
+type ProductData = { items: ProductRow[]; total: number; page: number; page_size: number; summary: { total: number; available: number; sold: number; archived: number; unknown: number; listed: number } }
 const statusLabel: Record<string, string> = { available: "可售", sold: "已售", archived: "已归档" }
 function productStatusText(item: ProductRow) {
   if (item.platform_status === "offline") return "已下架"
@@ -557,7 +557,7 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
     }
     const confirmed = await confirm({
       title: "删除商品",
-      description: `确定删除商品「${item.title}」？删除后商品进入已归档；若来自采购管理，关联采购单会保留。`,
+      description: `确定删除商品「${item.title}」？删除后商品进入已归档；若来自采购管理，关联采购单将同步取消。`,
       confirmText: "删除",
       destructive: true,
     })
@@ -586,12 +586,13 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
   const metrics = [
     { label: "商品总数", value: summary?.total },
     { label: "可售商品", value: summary?.available },
+    { label: "上架总数", value: summary?.listed },
     { label: "已售商品", value: summary?.sold },
     { label: "状态待确认", value: summary?.unknown },
   ]
 
   return <div className="min-w-0 space-y-4">
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{metrics.map((metric) => <div key={metric.label} className="rounded-lg border bg-card p-4"><p className="text-xs text-muted-foreground">{metric.label}</p><p className="mt-3 text-2xl font-semibold tabular-nums">{metric.value ?? "—"}</p></div>)}</div>
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">{metrics.map((metric) => <div key={metric.label} className="rounded-lg border bg-card p-4"><p className="text-xs text-muted-foreground">{metric.label}</p><p className="mt-3 text-2xl font-semibold tabular-nums">{metric.value ?? "—"}</p></div>)}</div>
     <section className="min-w-0 w-full max-w-full overflow-hidden rounded-xl border bg-card shadow-xs">
       {isCatalog ? <CatalogSubNav pathname={pathname} /> : null}
       <div className="flex flex-wrap items-center gap-2 border-b p-4">

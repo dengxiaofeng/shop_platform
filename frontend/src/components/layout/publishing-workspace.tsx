@@ -11,6 +11,7 @@ import { stripHtmlText, type ListingTemplatePayload } from "@/lib/listing-templa
 import { parsePublishProductIds } from "@/lib/publishing-nav"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { useConfirm } from "@/components/layout/confirm-provider"
+import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
 import { FilterSelect } from "@/components/ui/filter-select"
@@ -43,6 +44,8 @@ type Product = {
   description?: string | null
   /** 已保存的 95分属性值（键为属性 id），挂售时作为默认值带出 */
   fen95_properties?: Record<string, string>
+  /** 已保存的 95分公共属性（成色/尺码/配件/货号等） */
+  fen95_public?: Fen95PublicApi
   /** 已保存的 eBay 类目属性（键为属性名，值为数组），挂售时作为默认值带出 */
   ebay_aspects?: Record<string, string[]>
   article_no?: string | null
@@ -101,6 +104,8 @@ type ProductDetail = {
   images?: { id: number }[]
   skus?: { id: number; sale_price: string; cost_price: string; code?: string }[]
   fen95_properties?: Record<string, string>
+  /** 已保存的 95分公共属性（成色/尺码/配件/货号等） */
+  fen95_public?: Fen95PublicApi
   ebay_aspects?: Record<string, string[]>
 }
 
@@ -113,6 +118,8 @@ type ListingDraft = {
   brandEn: string
   listingImageUrls: string[]
   fen95Properties: Record<string, string>
+  /** 95分公共属性草稿（成色/尺码/配件/货号等） */
+  fen95Public: Fen95PublicValues
   ebayCategoryId: string
   ebayCategoryLabel: string
   ebayAspects: Record<string, string>
@@ -131,6 +138,8 @@ type Fen95PropertyMeta = {
   error: string
   childCategoryId: number | null
   list: Fen95PropertyRow[]
+  /** 当前类目业务线的成色候选 */
+  qualities: Fen95QualityOption[]
 }
 
 type EbayAspectRow = {
@@ -182,6 +191,26 @@ type EbayCategoryMappingRow = {
   ebay_category_path_zh?: string
 }
 
+/** 上次挂售提交内容快照（再次挂售时回填表单） */
+type PublishSnapshot = {
+  account_id: number
+  sku_id: number
+  platform_product_id: number
+  desired_status: string
+  remote_status: string
+  ebay_listing_id: string | null
+  ebay_view_item_url: string | null
+  title_en: string | null
+  description_en: string | null
+  description_html: string | null
+  price: string | null
+  category_id: string | null
+  category_name: string | null
+  category_name_zh: string | null
+  aspects: Record<string, string[]> | null
+  image_urls: string[] | null
+}
+
 const CJK_PATTERN = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/
 
 const statusLabels: Record<string, string> = {
@@ -189,6 +218,7 @@ const statusLabels: Record<string, string> = {
   publishing: "挂售中",
   active: "已挂售",
   sold: "已售",
+  ordered: "已下单",
   inactive: "已下架",
   failed: "失败",
   unknown: "待核对",
@@ -236,9 +266,10 @@ function emptyListingDraft(product: Product, partial?: Partial<ListingDraft>): L
     titleEn: "",
     descriptionEn: "",
     descriptionZh: "",
-    brandEn: product.brand?.trim() || "",
+    brandEn: ebayBrandFromProduct(product.brand),
     listingImageUrls: [],
     fen95Properties: { ...(product.fen95_properties ?? {}) },
+    fen95Public: fen95PublicFromApi(product.fen95_public),
     ebayCategoryId: "",
     ebayCategoryLabel: "",
     ebayAspects: savedEbayAspects(product),
@@ -303,6 +334,18 @@ function hasCjk(text: string) {
   return CJK_PATTERN.test(text)
 }
 
+/** 商品品牌 → eBay 英文品牌：拆分「CHANEL | 香奈儿」等多语言写法，优先取不含中文的片段 */
+function ebayBrandFromProduct(brand: string | null | undefined): string {
+  const raw = (brand || "").trim()
+  if (!raw) return ""
+  for (const part of raw.split(/[|｜/／、,，;；]+/)) {
+    const text = part.trim()
+    if (text && !hasCjk(text)) return text
+  }
+  // 无分隔符或全部含中文：剔除中文字符，保留拉丁字母
+  return raw.replace(/[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+/g, " ").replace(/\s+/g, " ").trim()
+}
+
 function isEbayPlatform(code: string | undefined) {
   return code === "ebay"
 }
@@ -315,6 +358,13 @@ function defaultProductPrice(product: Product) {
     if (Number.isFinite(amount) && amount > 0) return text
   }
   return ""
+}
+
+/** 商品 CNY 售价 → eBay 美元定价：按 1 USD = rate CNY 换算，保留两位小数 */
+function convertCnyToUsd(price: string, usdCnyRate: number): string {
+  const amount = Number(price)
+  if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(usdCnyRate) || usdCnyRate <= 0) return ""
+  return (amount / usdCnyRate).toFixed(2)
 }
 
 function formatProductReferencePrice(product: Product) {
@@ -349,6 +399,7 @@ function productFromDetail(detail: ProductDetail): Product {
     sale_price: sku?.sale_price ?? null,
     lifecycle_status: detail.lifecycle_status,
     fen95_properties: detail.fen95_properties ?? {},
+    fen95_public: detail.fen95_public ?? {},
     ebay_aspects: detail.ebay_aspects ?? {},
   }
 }
@@ -580,6 +631,8 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [listAppliedQuery, setListAppliedQuery] = useState("")
   const [platformFilter, setPlatformFilter] = useState("all")
   const [listPlatforms, setListPlatforms] = useState<{ code: string; name: string }[]>([])
+  // eBay 美元定价折算汇率（1 USD = usdCnyRate CNY），由后端按 exchange_rates / 系统配置下发
+  const [usdCnyRate, setUsdCnyRate] = useState<number | null>(null)
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), query.trim() ? 300 : 0)
@@ -630,6 +683,22 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       cancelled = true
     }
   }, [isRecords, debouncedQuery, productPage])
+
+  useEffect(() => {
+    // eBay 挂售价格按美元定价：加载 CNY→USD 折算汇率（后台可维护 exchange_rates / fx.usd_cny_rate）
+    if (isRecords) return
+    let cancelled = false
+    api<{ base: string; quote: string; rate: string }>("/platforms/ebay/fx-rate")
+      .then((result) => {
+        if (cancelled || result.code !== 0 || !result.data) return
+        const rate = Number(result.data.rate)
+        if (Number.isFinite(rate) && rate > 0) setUsdCnyRate(rate)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [isRecords])
 
   useEffect(() => {
     if (!isRecords) return
@@ -710,8 +779,14 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
 
   const activePlatforms = useMemo(() => {
     if (!overview) return []
-    return overview.platforms.filter((platform) => isSellPlatformCode(platform.code))
-  }, [overview])
+    const sellable = overview.platforms.filter((platform) => isSellPlatformCode(platform.code))
+    // 外部链接带入平台（?platform=xxx）时，只展示该平台的挂售卡片
+    if (presetPlatform) {
+      const matched = sellable.filter((platform) => platform.code === presetPlatform)
+      if (matched.length) return matched
+    }
+    return sellable
+  }, [overview, presetPlatform])
 
   const presetPlatformName = useMemo(
     () => activePlatforms.find((platform) => platform.code === presetPlatform)?.name || presetPlatform,
@@ -807,21 +882,21 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     setFen95PropertyMap((current) => {
       const next = { ...current }
       for (const product of pending) {
-        next[product.id] = { loading: true, error: "", childCategoryId: null, list: [] }
+        next[product.id] = { loading: true, error: "", childCategoryId: null, list: [], qualities: [] }
       }
       return next
     })
     Promise.all(
       pending.map(async (product): Promise<[number, Fen95PropertyMeta]> => {
         try {
-          const result = await api<{ list: Fen95PropertyRow[]; child_category_id: number | null }>(
+          const result = await api<{ list: Fen95PropertyRow[]; child_category_id: number | null; qualities?: Fen95QualityOption[] }>(
             `/platforms/fen95/properties?account_id=${fen95AccountId}&sku_id=${product.sku_id}`,
           )
           if (result.code !== 0 || !result.data) {
             fen95RequestedRef.current.delete(product.id)
             return [
               product.id,
-              { loading: false, error: result.message || "属性加载失败", childCategoryId: null, list: [] },
+              { loading: false, error: result.message || "属性加载失败", childCategoryId: null, list: [], qualities: [] },
             ]
           }
           return [
@@ -831,11 +906,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               error: "",
               childCategoryId: result.data.child_category_id ?? null,
               list: Array.isArray(result.data.list) ? result.data.list : [],
+              qualities: Array.isArray(result.data.qualities) ? result.data.qualities : [],
             },
           ]
         } catch {
           fen95RequestedRef.current.delete(product.id)
-          return [product.id, { loading: false, error: "属性加载失败", childCategoryId: null, list: [] }]
+          return [product.id, { loading: false, error: "属性加载失败", childCategoryId: null, list: [], qualities: [] }]
         }
       }),
     ).then((pairs) => {
@@ -966,17 +1042,26 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         for (const accountId of selectedAccounts) {
           const key = draftKey(product.id, accountId)
           const fallbackPrice = defaultProductPrice(product)
+          // eBay 用美元定价：CNY 售价按汇率自动折算；汇率未就绪时留空等待，避免把人民币金额当美元提交
+          const target = accountMap.get(accountId)
+          const ebayAccount = target ? isEbayPlatform(target.platform.code) : false
+          const initialPrice = ebayAccount
+            ? usdCnyRate
+              ? convertCnyToUsd(fallbackPrice, usdCnyRate)
+              : ""
+            : fallbackPrice
           const existing = next[key]
           if (!existing) {
             next[key] = {
-              price: fallbackPrice,
+              price: initialPrice,
               titleZh: product.title,
               titleEn: "",
               descriptionEn: "",
               descriptionZh: "",
-              brandEn: product.brand?.trim() || "",
+              brandEn: ebayBrandFromProduct(product.brand),
               listingImageUrls: [],
               fen95Properties: { ...(product.fen95_properties ?? {}) },
+              fen95Public: fen95PublicFromApi(product.fen95_public),
               ebayCategoryId: "",
               ebayCategoryLabel: "",
               ebayAspects: savedEbayAspects(product),
@@ -984,15 +1069,15 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
             changed = true
             continue
           }
-          if ((!existing.price || Number(existing.price) <= 0) && fallbackPrice) {
-            next[key] = { ...existing, price: fallbackPrice }
+          if ((!existing.price || Number(existing.price) <= 0) && initialPrice) {
+            next[key] = { ...existing, price: initialPrice }
             changed = true
           }
         }
       }
       return changed ? next : current
     })
-  }, [accountMap, chosen, selectedAccounts])
+  }, [accountMap, chosen, selectedAccounts, usdCnyRate])
 
   // 选中商品后，按商品本地类目的映射自动预填 eBay 类目（不覆盖用户已选/已清空的值）
   useEffect(() => {
@@ -1027,12 +1112,98 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     }
   }, [accountMap, chosen, selectedAccounts])
 
+  const snapshotLoadedRef = useRef<Set<string>>(new Set())
+
+  // 已挂售过的商品再次进入挂售页：拉取上次提交的表单内容回填（标题/描述/价格/类目/属性），不覆盖用户已编辑的字段
+  useEffect(() => {
+    if (isRecords || !chosen.length || !selectedAccounts.length) return
+    const pending: Array<{ key: string; accountId: number; skuId: number; product: Product }> = []
+    for (const product of chosen) {
+      if (!product.sku_id) continue
+      for (const accountId of selectedAccounts) {
+        const target = accountMap.get(accountId)
+        if (!target || !isEbayPlatform(target.platform.code)) continue
+        const key = draftKey(product.id, accountId)
+        if (snapshotLoadedRef.current.has(key)) continue
+        snapshotLoadedRef.current.add(key)
+        pending.push({ key, accountId, skuId: product.sku_id, product })
+      }
+    }
+    if (!pending.length) return
+    void api<{ items: PublishSnapshot[] }>("/platform-products/publish-snapshots", {
+      method: "POST",
+      body: JSON.stringify({
+        items: pending.map((entry) => ({ account_id: entry.accountId, sku_id: entry.skuId })),
+      }),
+    })
+      .then((result) => {
+        const snapshots = result.code === 0 && result.data ? result.data.items : []
+        if (!Array.isArray(snapshots) || !snapshots.length) return
+        const byAccountSku = new Map(pending.map((entry) => [`${entry.accountId}:${entry.skuId}`, entry]))
+        setDrafts((current) => {
+          let changed = false
+          const next = { ...current }
+          for (const snapshot of snapshots) {
+            const entry = byAccountSku.get(`${snapshot.account_id}:${snapshot.sku_id}`)
+            if (!entry) continue
+            const row = next[entry.key]
+            if (!row) continue
+            const patch: Partial<ListingDraft> = {}
+            if (!row.titleEn.trim() && snapshot.title_en) patch.titleEn = snapshot.title_en
+            if (!row.descriptionEn.trim()) {
+              const description = (snapshot.description_html || snapshot.description_en || "").trim()
+              if (description) patch.descriptionEn = description
+            }
+            if (!row.listingImageUrls.length && Array.isArray(snapshot.image_urls) && snapshot.image_urls.length) {
+              patch.listingImageUrls = snapshot.image_urls
+            }
+            if (!row.ebayCategoryId && snapshot.category_id) {
+              const zh = (snapshot.category_name_zh || "").trim()
+              const name = (snapshot.category_name || "").trim()
+              patch.ebayCategoryId = snapshot.category_id
+              patch.ebayCategoryLabel = zh
+                ? `${zh}｜${name}（${snapshot.category_id}）`
+                : name
+                  ? `${name}（${snapshot.category_id}）`
+                  : snapshot.category_id
+            }
+            if (snapshot.aspects && typeof snapshot.aspects === "object") {
+              const merged = { ...row.ebayAspects }
+              let aspectChanged = false
+              for (const [name, values] of Object.entries(snapshot.aspects)) {
+                const text = (Array.isArray(values) ? String(values[0] ?? "") : String(values ?? "")).trim()
+                if (name.trim() && text && !(merged[name] || "").trim()) {
+                  merged[name] = text
+                  aspectChanged = true
+                }
+              }
+              if (aspectChanged) patch.ebayAspects = merged
+              const brand = (merged.Brand || "").trim()
+              if (brand && (!row.brandEn.trim() || hasCjk(row.brandEn))) patch.brandEn = brand
+            }
+            if (snapshot.price) {
+              // 价格：仍为空或仍等于自动折算值时，用上次挂售价（用户手动改过则保留）
+              const autoPrice = usdCnyRate ? convertCnyToUsd(defaultProductPrice(entry.product), usdCnyRate) : ""
+              if (!row.price || row.price === autoPrice) patch.price = snapshot.price
+            }
+            if (Object.keys(patch).length) {
+              next[entry.key] = { ...row, ...patch }
+              changed = true
+            }
+          }
+          return changed ? next : current
+        })
+      })
+      .catch(() => {})
+  }, [accountMap, chosen, selectedAccounts, usdCnyRate])
+
   const aspectPrefillRef = useRef<Set<string>>(new Set())
 
   // 类目属性加载完成后，用本地商品字段（品牌/颜色/材质/规格等）预填仍为空的属性；每个草稿+类目只预填一次
   useEffect(() => {
     if (isRecords) return
     const updates: Array<[string, Record<string, string>]> = []
+    const brandEnFills: Record<string, string> = {}
     for (const product of chosen) {
       for (const accountId of selectedAccounts) {
         const target = accountMap.get(accountId)
@@ -1050,22 +1221,29 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         const filled: Record<string, string> = {}
         const saved = savedEbayAspects(product)
         for (const aspectRow of meta.list) {
+          const isBrand = aspectRow.name.trim().toLowerCase() === "brand"
           if ((row.ebayAspects?.[aspectRow.name] || "").trim()) continue
           // 采购/商品编辑时保存的属性值优先，其次用本地商品字段预填
-          const fromSaved = saved[aspectRow.name]
+          const savedBrand = isBrand ? ebayBrandFromProduct(saved[aspectRow.name]) : ""
+          const fromSaved = isBrand ? matchAspectValue(aspectRow, savedBrand) || savedBrand : saved[aspectRow.name]
           if (fromSaved) {
             filled[aspectRow.name] = fromSaved
             continue
           }
-          const raw =
-            aspectRow.name.trim().toLowerCase() === "brand"
-              ? (row.brandEn || product.brand || "").trim()
-              : aspectLocalFieldValue(product, aspectRow.local_field)
+          // Brand 优先按 eBay 品牌库匹配：英文品牌取官方写法，纯中文品牌用中文候选反查
+          const raw = isBrand
+            ? (ebayBrandFromProduct(row.brandEn) || ebayBrandFromProduct(product.brand) || row.brandEn || product.brand || "").trim()
+            : aspectLocalFieldValue(product, aspectRow.local_field)
           if (!raw) continue
           const matched = matchAspectValue(aspectRow, raw)
-          if (matched) filled[aspectRow.name] = matched
+          if (!matched) continue
+          filled[aspectRow.name] = matched
+          if (isBrand && (!(row.brandEn || "").trim() || hasCjk(row.brandEn || ""))) {
+            // Brand 字段回写为 eBay 官方品牌（如 Chanel），避免中文进入 item specific
+            brandEnFills[key] = matched
+          }
         }
-        if (Object.keys(filled).length) updates.push([key, filled])
+        if (Object.keys(filled).length || brandEnFills[key]) updates.push([key, filled])
       }
     }
     if (!updates.length) return
@@ -1086,6 +1264,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           next[key] = { ...row, ebayAspects: aspects }
           changed = true
         }
+      }
+      for (const [key, brandEn] of Object.entries(brandEnFills)) {
+        const row = next[key]
+        if (!row || (row.brandEn || "").trim() === brandEn) continue
+        next[key] = { ...next[key], brandEn }
+        changed = true
       }
       return changed ? next : current
     })
@@ -1232,6 +1416,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           brandEn: "",
           listingImageUrls: [],
           fen95Properties: {},
+          fen95Public: emptyFen95PublicValues(),
           ebayCategoryId: "",
           ebayCategoryLabel: "",
           ebayAspects: {},
@@ -1266,6 +1451,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     setEbayAspectMap({})
     ebayAspectRequestedRef.current.clear()
     categoryPrefillRef.current.clear()
+    snapshotLoadedRef.current.clear()
   }
 
   function applyBulkListPrices() {
@@ -1273,8 +1459,16 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     setDrafts((current) => {
       const next = { ...current }
       for (const product of chosen) {
-        const listPrice = defaultProductPrice(product)
+        const cnyPrice = defaultProductPrice(product)
         for (const accountId of selectedAccounts) {
+          const target = accountMap.get(accountId)
+          const ebayAccount = target ? isEbayPlatform(target.platform.code) : false
+          // eBay 按美元定价：批量带入时同样按汇率折算
+          const listPrice = ebayAccount
+            ? usdCnyRate
+              ? convertCnyToUsd(cnyPrice, usdCnyRate)
+              : ""
+            : cnyPrice
           const key = draftKey(product.id, accountId)
           const row = next[key] || emptyListingDraft(product)
           next[key] = { ...row, price: listPrice || row.price }
@@ -1342,6 +1536,8 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
             title: draft.titleZh.trim(),
             // 95分 挂售不使用商品详情（图文 HTML），改为提交类目属性（property_list）
             fen95: {
+              // 95分公共属性（成色/尺码/配件/货号/瑕疵/适合人群/还价）随挂售一并提交
+              ...fen95PublicPayload(draft.fen95Public),
               property_list: propertyRows
                 .map((row) => ({
                   id: row.id,
@@ -1509,13 +1705,15 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               : "为每件商品按店铺分别配置文案与售价。国内渠道使用中文，eBay 须使用英文标题与描述。"}
           </p>
         </div>
-        <Link
-          href={isRecords ? "/publishing" : "/publishing/records"}
-          className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-2 text-sm hover:bg-muted"
-        >
-          {isRecords ? "返回多平台挂售" : "查看挂售任务"}
-          <ChevronRight className="size-4" />
-        </Link>
+        {!isRecords ? (
+          <Link
+            href="/publishing/records"
+            className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-3 py-2 text-sm hover:bg-muted"
+          >
+            查看挂售任务
+            <ChevronRight className="size-4" />
+          </Link>
+        ) : null}
       </div>
 
       {error ? <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">{error}</div> : null}
@@ -2111,6 +2309,16 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                         value={draft.price}
                                         onChange={(event) => updateDraft(product.id, accountId, { price: event.target.value })}
                                       />
+                                      {usdCnyRate && defaultProductPrice(product) ? (
+                                        <p className="text-xs text-muted-foreground">
+                                          售价 CNY{" "}
+                                          {Number(defaultProductPrice(product)).toLocaleString("zh-CN", {
+                                            minimumFractionDigits: 2,
+                                            maximumFractionDigits: 2,
+                                          })}{" "}
+                                          已按 1 USD = {usdCnyRate} CNY 自动换算
+                                        </p>
+                                      ) : null}
                                     </div>
                                   </div>
                                 ) : (
@@ -2126,22 +2334,34 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                     </div>
                                     {target.platform.code === "fen95" ? (
                                     <div className="space-y-3 rounded-lg border bg-muted/20 p-3 sm:col-span-2">
-                                      <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <Label>95分商品属性</Label>
+                                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                        <Label>95分属性</Label>
                                         <span className="text-xs text-muted-foreground">
                                           {fen95Meta?.childCategoryId ? `类目 ${fen95Meta.childCategoryId} · ` : ""}
                                           {fen95Meta?.loading ? "加载中…" : `${fen95Meta?.list.length ?? 0} 项`}
                                         </span>
                                       </div>
-                                      {fen95Meta?.error ? (
-                                        <p className="text-xs text-amber-700 dark:text-amber-300">{fen95Meta.error}</p>
-                                      ) : fen95Meta?.loading ? (
-                                        <p className="text-xs text-muted-foreground">属性加载中…</p>
-                                      ) : !fen95Meta || !fen95Meta.list.length ? (
-                                        <p className="text-xs text-muted-foreground">该类目暂无属性（可直接提交）</p>
-                                      ) : (
-                                        <div className="grid gap-3 sm:grid-cols-2">
-                                          {fen95Meta.list.map((row) => (
+                                      <div className="grid gap-3 sm:grid-cols-2">
+                                        <Fen95PublicFieldItems
+                                          values={draft.fen95Public ?? emptyFen95PublicValues()}
+                                          onChange={(next) =>
+                                            updateDraft(product.id, accountId, { fen95Public: next })
+                                          }
+                                          qualities={fen95Meta?.qualities ?? []}
+                                          idPrefix={`${key}-fen95`}
+                                        />
+                                        {fen95Meta?.error ? (
+                                          <p className="text-xs text-amber-700 dark:text-amber-300 sm:col-span-2">
+                                            {fen95Meta.error}
+                                          </p>
+                                        ) : fen95Meta?.loading ? (
+                                          <p className="text-xs text-muted-foreground sm:col-span-2">属性加载中…</p>
+                                        ) : !fen95Meta || !fen95Meta.list.length ? (
+                                          <p className="text-xs text-muted-foreground sm:col-span-2">
+                                            该类目暂无属性（可直接提交）
+                                          </p>
+                                        ) : (
+                                          fen95Meta.list.map((row) => (
                                             <div key={row.id} className="space-y-1.5">
                                               <Label htmlFor={`${key}-prop-${row.id}`}>
                                                 {row.name}
@@ -2171,9 +2391,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                                 </p>
                                               ) : null}
                                             </div>
-                                          ))}
-                                        </div>
-                                      )}
+                                          ))
+                                        )}
+                                      </div>
                                     </div>
                                     ) : null}
                                     <div className="space-y-1.5">

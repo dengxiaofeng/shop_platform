@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import time
 import urllib.error
@@ -17,6 +19,8 @@ import uuid
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from flask import current_app
 
 from app.adapters.base import PlatformAdapter
@@ -31,7 +35,38 @@ FEN95_ORDER_STATUS_MAP: dict[str, tuple[str, str]] = {
     "DONE": ("paid", "completed"),
     "COMPLETE": ("paid", "completed"),
     "CANCEL": ("cancelled", "cancelled"),
+    "CANCELLED": ("cancelled", "cancelled"),
     "CLOSED": ("cancelled", "cancelled"),
+}
+
+# 95分挂售订单状态码（一级状态码/二级状态码） -> (payment_status, fulfillment_status)
+# 0 待支付；1/100x 待上架；2/200x 出售中；3/300x 待发货；
+# 4/400x 已发货；5/500x 已售出/交易完成；6/600x 关闭/退回
+FEN95_ORDER_CODE_MAP: dict[str, tuple[str, str]] = {
+    "0": ("unpaid", "unfulfilled"),
+    "1": ("unpaid", "unfulfilled"),
+    "1001": ("unpaid", "unfulfilled"),
+    "1002": ("unpaid", "unfulfilled"),
+    "1003": ("unpaid", "unfulfilled"),
+    "2": ("unpaid", "unfulfilled"),
+    "2001": ("unpaid", "unfulfilled"),
+    "2002": ("unpaid", "unfulfilled"),
+    "3": ("paid", "pending_shipment"),
+    "3001": ("paid", "pending_shipment"),
+    "3002": ("paid", "pending_shipment"),
+    "4": ("paid", "shipped"),
+    "4001": ("paid", "shipped"),
+    "4002": ("paid", "shipped"),
+    "4003": ("paid", "shipped"),
+    "4004": ("paid", "shipped"),
+    "5": ("paid", "completed"),
+    "5001": ("paid", "completed"),
+    "6": ("cancelled", "cancelled"),
+    "6001": ("cancelled", "cancelled"),
+    "6002": ("cancelled", "cancelled"),
+    "6003": ("cancelled", "cancelled"),
+    "6004": ("cancelled", "cancelled"),
+    "6005": ("cancelled", "cancelled"),
 }
 
 # 商品 remote_status：goodsInfo.status
@@ -53,6 +88,10 @@ PATH_GET_ORDER_LIST = "/api_tob/getOrderList/v1.0"
 PATH_TOKEN_CHECK = "/api_tob/tokenCheck/v1.0"
 PATH_QUERY_PROPERTIES = "/api_tob/query_properties/v1.0"
 PATH_MERCHANT_ORDERS = "/api_tob/merchantOrderInfo/v1.0"
+PATH_SAVE_EXPRESS_NUMBER = "/api_tob/saveExpressNumber/v1.0"
+PATH_BUYER_ADDRESS = "/api_tob/order/buyerAddress"
+FEN95_EXPRESS_SF = 1
+FEN95_ADDRESS_KEYS = ("province", "city", "county", "street", "name", "mobile", "region")
 BATCH_GOODS_SN_LIMIT = 20
 
 
@@ -279,22 +318,199 @@ class Fen95OpenClient:
     def merchant_orders(self, **params: Any) -> dict:
         return self._request("POST", PATH_MERCHANT_ORDERS, payload=params)
 
+    def buyer_address(self, order_number: str) -> str:
+        """查询买家收货地址（AES-ECB 加密字符串）。"""
+        data = self._request("POST", PATH_BUYER_ADDRESS, payload={"order_number": order_number})
+        if isinstance(data, dict):
+            return str(data.get("address") or "").strip()
+        if isinstance(data, str):
+            return data.strip()
+        return ""
+
+    def save_express_number(
+        self,
+        goods_sn: str,
+        express_number: str,
+        *,
+        express_type: int = FEN95_EXPRESS_SF,
+        address: dict[str, Any] | None = None,
+    ) -> dict:
+        """发货到 95 分平台（saveExpressNumber）：仅支持顺丰，退回地址可选。"""
+        payload: dict[str, Any] = {
+            "goods_sn": goods_sn,
+            "express_number": express_number,
+            "express_type": int(express_type),
+        }
+        cleaned = clean_fen95_return_address(address)
+        if cleaned:
+            payload["address"] = cleaned
+        return self._request("POST", PATH_SAVE_EXPRESS_NUMBER, payload=payload)
+
 
 def yuan_int(value) -> int:
     amount = Decimal(str(value or 0)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     return int(amount)
 
 
+def clean_fen95_return_address(address: Any) -> dict[str, str] | None:
+    """清洗 saveExpressNumber 的可选退回地址；未填写任何字段时返回 None（使用 95分默认地址）。"""
+    if not isinstance(address, dict):
+        return None
+    cleaned: dict[str, str] = {}
+    for key in FEN95_ADDRESS_KEYS:
+        value = str(address.get(key) or "").strip()
+        if value:
+            cleaned[key] = value[:256]
+    if cleaned and "region" not in cleaned:
+        region = " ".join(part for part in (cleaned.get("province"), cleaned.get("city"), cleaned.get("county")) if part)
+        if region:
+            cleaned["region"] = region
+    return cleaned or None
+
+
 def _fen95_address_text(address: dict) -> str:
     if not isinstance(address, dict):
         return ""
-    parts = [
-        address.get("province"),
-        address.get("city"),
-        address.get("county") or address.get("district"),
-        address.get("detail") or address.get("address"),
-    ]
-    return "".join(str(part).strip() for part in parts if part not in (None, ""))
+    province = str(address.get("province") or "").strip()
+    city = str(address.get("city") or "").strip()
+    county = str(address.get("county") or address.get("district") or "").strip()
+    street = str(
+        address.get("street")
+        or address.get("detail")
+        or address.get("detail_address")
+        or address.get("address")
+        or ""
+    ).strip()
+    parts: list[str] = []
+    for part in (province, city, county):
+        if part and (not parts or parts[-1] != part):
+            parts.append(part)
+    text = "".join(parts)
+    if text:
+        if street:
+            text = f"{text}{street}"
+        return text
+    region = str(address.get("region") or "").strip()
+    fallback = " ".join(part for part in (region, street) if part)
+    return fallback
+
+
+def _fen95_address_key_map(obj: dict) -> dict[str, str]:
+    """把解密后的地址 JSON 键归一（忽略大小写/下划线/连字符）。"""
+    return {
+        str(key).strip().lower().replace("_", "").replace("-", ""): str(value or "").strip()
+        for key, value in obj.items()
+        if value not in (None, "")
+    }
+
+
+def parse_fen95_buyer_address(text: str) -> dict[str, str]:
+    """解析 buyerAddress 解密后的明文：支持 JSON 对象或普通地址文本。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        obj = None
+    if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+        obj = obj[0]
+    if isinstance(obj, dict):
+        if isinstance(obj.get("address"), dict):
+            obj = obj["address"]
+        mapping = _fen95_address_key_map(obj)
+        aliases: dict[str, tuple[str, ...]] = {
+            "name": ("name", "consignee", "receiver", "recipient", "receivername", "buyername"),
+            "mobile": ("mobile", "phone", "tel", "telephone", "receiverphone", "receiver mobile"),
+            "province": ("province", "receiverprovince"),
+            "city": ("city", "receivercity"),
+            "county": ("county", "district", "area", "receiverdistrict", "receivercounty"),
+            "street": (
+                "street",
+                "detail",
+                "detailaddress",
+                "addressdetail",
+                "address",
+                "receiveraddress",
+            ),
+            "region": ("region",),
+            "postcode": ("postcode", "zipcode", "zip"),
+        }
+        result: dict[str, str] = {}
+        for target, keys in aliases.items():
+            for key in keys:
+                normalized = key.replace("_", "").replace("-", "").replace(" ", "").lower()
+                value = mapping.get(normalized)
+                if value:
+                    result[target] = value
+                    break
+        if not result.get("street"):
+            # 有些返回把完整地址放在 detail / address 之外的自定义字段里，保留 region 兜底。
+            combined = mapping.get("fulladdress") or mapping.get("addressinfo")
+            if combined:
+                result["street"] = combined
+        return result
+    return {"street": raw}
+
+
+def decrypt_fen95_buyer_address(cipher_text: str, secret: str) -> dict[str, str]:
+    """解密 buyerAddress 返回的加密地址（AES-ECB + Base64 + PKCS#7）。"""
+    cipher_text = str(cipher_text or "").strip()
+    secret = str(secret or "")
+    if not cipher_text or not secret:
+        return {}
+    padded = cipher_text + "=" * (-len(cipher_text) % 4)
+    cipher_bytes = base64.b64decode(padded)
+    secret_bytes = secret.encode("utf-8")
+    candidates: list[bytes] = []
+    if len(secret_bytes) in (16, 24, 32):
+        candidates.append(secret_bytes)
+    candidates.append(hashlib.md5(secret_bytes).digest())
+    candidates.append(hashlib.md5(secret_bytes).hexdigest()[:16].encode("utf-8"))
+    for key in candidates:
+        try:
+            decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+            plain = decryptor.update(cipher_bytes) + decryptor.finalize()
+            unpadder = padding.PKCS7(128).unpadder()
+            data = unpadder.update(plain) + unpadder.finalize()
+            text = data.decode("utf-8").strip()
+        except Exception:  # noqa: BLE001 - 依次尝试候选密钥
+            continue
+        parsed = parse_fen95_buyer_address(text)
+        if parsed:
+            return parsed
+    return {}
+
+
+def _enrich_fen95_buyer_address(client: Fen95OpenClient, row: dict) -> dict:
+    """挂售订单 address_info 为空时，用买家地址查询接口补齐收货地址。"""
+    if not isinstance(row, dict):
+        return row
+    address_info = row.get("address_info") if isinstance(row.get("address_info"), dict) else {}
+    if _fen95_address_text(address_info):
+        return row
+    buyer_info = row.get("buyer_info") if isinstance(row.get("buyer_info"), dict) else {}
+    has_buyer = any(
+        str(buyer_info.get(key) or "").strip()
+        for key in ("pay_time", "buyer_order_number", "order_number")
+    )
+    sell_no = str(row.get("sell_order_number") or "").strip()
+    if not has_buyer or not sell_no:
+        return row
+    try:
+        cipher_text = client.buyer_address(sell_no)
+    except Exception:  # noqa: BLE001 - 地址补全失败不影响订单同步
+        return row
+    if not cipher_text:
+        return row
+    fetched = decrypt_fen95_buyer_address(cipher_text, client.merchant_secret)
+    if not fetched:
+        return row
+    merged = {**fetched}
+    for key, value in address_info.items():
+        if str(value or "").strip():
+            merged[key] = value
+    return {**row, "address_info": merged}
 
 
 def normalize_hang_sale_order(remote: dict) -> dict | None:
@@ -311,14 +527,24 @@ def normalize_hang_sale_order(remote: dict) -> dict | None:
     external_id = sell_no or str(buyer_info.get("buyer_order_number") or goods_sn)
     order_no = sell_no or external_id
     remote_status = str(goods_info.get("order_status") or "").strip().upper()
-    if not buyer_info.get("pay_time") and goods_info.get("status") == 1:
-        payment, fulfillment = "unpaid", "unfulfilled"
+    pay_time = str(buyer_info.get("pay_time") or "").strip()
+    buyer_order_number = str(buyer_info.get("buyer_order_number") or "").strip()
+    buyer_order_no = str(buyer_info.get("order_number") or "").strip()
+    has_buyer_order = bool(pay_time or buyer_order_number or buyer_order_no)
+    if remote_status in FEN95_ORDER_STATUS_MAP:
+        payment, fulfillment = FEN95_ORDER_STATUS_MAP[remote_status]
+    elif remote_status in FEN95_ORDER_CODE_MAP:
+        payment, fulfillment = FEN95_ORDER_CODE_MAP[remote_status]
+        # 95分部分环境支付后 order_status 仍为待上架/出售中类状态（如 "1"），
+        # 但 buyer_info 已有支付时间/订单号，应按已付款待发货处理。
+        if has_buyer_order and payment == "unpaid":
+            payment, fulfillment = "paid", "pending_shipment"
+    elif has_buyer_order:
+        payment, fulfillment = "paid", "pending_shipment"
     else:
-        payment, fulfillment = FEN95_ORDER_STATUS_MAP.get(remote_status, ("paid", "pending_shipment"))
-    try:
-        price_yuan = int(str(goods_info.get("price") or "0"))
-    except ValueError:
-        price_yuan = 0
+        # 未知状态且无买家支付信息时按未支付处理
+        payment, fulfillment = "unpaid", "unfulfilled"
+    price_yuan = yuan_int(goods_info.get("price"))
     title = str(goods_info.get("title") or "").strip()
     return {
         "id": external_id,
@@ -327,7 +553,7 @@ def normalize_hang_sale_order(remote: dict) -> dict | None:
         "payment_status": payment,
         "fulfillment_status": fulfillment,
         "total": price_yuan * 100,
-        "paidAt": buyer_info.get("pay_time"),
+        "paidAt": pay_time or None,
         "buyer": address.get("name"),
         "phone": address.get("mobile"),
         "remark": goods_info.get("desc") or "",
@@ -342,7 +568,7 @@ def normalize_hang_sale_order(remote: dict) -> dict | None:
                 "productId": goods_sn,
             }
         ],
-        "fen95": {"goods_sn": goods_sn, "order_status": remote_status},
+        "fen95": {"goods_sn": goods_sn, "order_status": remote_status, "goods_status": goods_info.get("status")},
     }
 
 
@@ -514,7 +740,7 @@ class Fen95Adapter(PlatformAdapter):
             for offset in range(0, len(goods_sn_list), BATCH_GOODS_SN_LIMIT):
                 chunk = goods_sn_list[offset : offset + BATCH_GOODS_SN_LIMIT]
                 for row in client.get_order_list(chunk):
-                    item = normalize_hang_sale_order(row)
+                    item = normalize_hang_sale_order(_enrich_fen95_buyer_address(client, row))
                     if item:
                         normalized.append(item)
         except Exception as exc:  # noqa: BLE001
@@ -527,13 +753,47 @@ class Fen95Adapter(PlatformAdapter):
     def get_order_detail(self, account, external_order_id) -> dict:
         goods_sn = str(external_order_id or "").strip()
         try:
-            rows = self.client_for(account).get_order_list([goods_sn])
+            client = self.client_for(account)
+            rows = client.get_order_list([goods_sn])
         except Exception as exc:  # noqa: BLE001
             return self._fail(exc, action="get_order_detail")
-        item = normalize_hang_sale_order(rows[0]) if rows else None
+        item = normalize_hang_sale_order(_enrich_fen95_buyer_address(client, rows[0])) if rows else None
         if item is None:
             return self._fail(RuntimeError("未找到订单"), action="get_order_detail")
         return self._ok("订单详情", data=item)
+
+    def ship_order(self, account, payload) -> dict:
+        """订单发货到 95 分平台：saveExpressNumber（express_type 固定 1 顺丰）。"""
+        goods_sn = self._goods_sn(payload)
+        if not goods_sn:
+            return self._fail(RuntimeError("95分发货需提供 goods_sn"), action="ship_order")
+        if not isinstance(payload, dict):
+            return self._fail(RuntimeError("payload 需为对象"), action="ship_order")
+        express_number = str(payload.get("tracking_no") or payload.get("express_number") or "").strip()
+        if not express_number:
+            return self._fail(RuntimeError("95分发货需填写顺丰运单号"), action="ship_order")
+        carrier = str(payload.get("carrier") or "").strip().lower()
+        if carrier and "顺丰" not in carrier and "sf" not in carrier:
+            return self._fail(RuntimeError("95分发货仅支持顺丰速运"), action="ship_order")
+        try:
+            express_type = int(payload.get("express_type") or FEN95_EXPRESS_SF)
+        except (TypeError, ValueError):
+            return self._fail(RuntimeError("快递类型无效"), action="ship_order")
+        if express_type != FEN95_EXPRESS_SF:
+            return self._fail(RuntimeError("95分发货仅支持顺丰（express_type=1）"), action="ship_order")
+        address = clean_fen95_return_address(payload.get("address"))
+        try:
+            data = self.client_for(account).save_express_number(
+                goods_sn, express_number, express_type=express_type, address=address
+            )
+        except Exception as exc:  # noqa: BLE001
+            return self._fail(exc, action="ship_order")
+        return self._ok(
+            "已发货到 95分平台",
+            remote_status="shipped",
+            external_id=goods_sn,
+            data=data,
+        )
 
     @staticmethod
     def _goods_sn(payload) -> str | None:

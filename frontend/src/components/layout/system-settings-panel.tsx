@@ -135,6 +135,7 @@ function hintOf(key: string, draft: DraftValue | undefined) {
   if (key === "task.batch_sku_limit") return `${number} 个 SKU`
   if (key === "upload.max_files") return `${number} 张图片`
   if (key === "ai.model.max_tokens") return `最多 ${number} tokens`
+  if (key === "fx.usd_cny_rate") return `1 USD = ${number} CNY`
   return null
 }
 
@@ -432,6 +433,16 @@ function SettingField({
           />
         ) : item.secret ? (
           <SecretInput value={String(draft)} disabled={disabled} onChange={onChange} />
+        ) : item.key === "fx.usd_cny_rate" ? (
+          // 汇率需支持小数：number 输入在部分浏览器/中文输入法下会吞掉小数点
+          <Input
+            aria-label={item.key}
+            inputMode="decimal"
+            placeholder="例如 7.2"
+            value={String(draft)}
+            disabled={disabled}
+            onChange={(event) => onChange(event.target.value)}
+          />
         ) : typeof item.value === "object" && item.value !== null ? (
           <JsonInput text={String(draft)} disabled={disabled} onChange={onChange} />
         ) : isNumber ? (

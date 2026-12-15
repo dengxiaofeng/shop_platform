@@ -465,10 +465,8 @@ def test_build_attribute_associations_maps_fields_and_values():
     assert fields["material"]["ebay"]["matched"]["value"] == "Leather"
     assert fields["specification"]["ebay"]["aspect_name"] == "Size"
     assert fields["conditionGrade"]["ebay"]["usage"] == "LISTING"
-    assert fields["articleNo"]["fen95"]["field"] == "code"
-    assert fields["specification"]["fen95"]["field"] == "size"
-    assert fields["conditionGrade"]["fen95"]["field"] == "quality"
-    assert fields["color"]["fen95"]["field"] is None
+    # 接口只返回 eBay 数据，不再嵌套 95 分字段映射
+    assert all("fen95" not in row for row in payload["fields"])
 
 
 def test_build_attribute_associations_without_mapping():
@@ -538,14 +536,14 @@ def test_build_attribute_associations_returns_dynamic_attribute_list():
     assert payload["attributes"][0]["name"] == "Dial Color"
     assert rows["Dial Color"]["local_field"] == "color"
     assert rows["Dial Color"]["local_field_label"] == "颜色"
-    assert rows["Dial Color"]["fen95"] == {"field": None, "label": "", "note": "写入标题/描述"}
+    assert "fen95" not in rows["Dial Color"]
     assert rows["Dial Color"]["values"] == [
         {"value": "Black", "value_zh": "黑色"},
         {"value": "Silver", "value_zh": ""},
     ]
     assert rows["Dial Color"]["sample_values"][0] == {"value": "Black", "value_zh": "黑色"}
     assert rows["Band Material"]["local_field"] == "material"
-    assert rows["Band Material"]["fen95"]["field"] is None
+    assert "fen95" not in rows["Band Material"]
 
 
 def test_search_categories_scope_bags_limits_to_bag_branches():

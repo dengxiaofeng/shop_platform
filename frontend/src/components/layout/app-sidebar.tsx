@@ -10,17 +10,27 @@ import { menuEntryMatches, menuSectionMatches, menuSections } from "@/config/men
 import { Sidebar, SidebarContent, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarRail, useSidebar } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-export function AppSidebar({ permissions }: { permissions: string[] }) {
+export function AppSidebar({ permissions, hiddenMenus, menuTitles }: { permissions: string[]; hiddenMenus?: string[]; menuTitles?: Record<string, string> }) {
   const pathname = usePathname()
   const router = useRouter()
   const { state } = useSidebar()
   const [openSection, setOpenSection] = useState<string | null>(null)
   const allowed = new Set(permissions)
+  // 菜单管理里设为「隐藏」的菜单不出现在导航（仅影响展示，权限与接口不受影响）
+  const hidden = new Set(hiddenMenus ?? [])
+  // 菜单管理里修改的显示名称优先于前端默认文案
+  const titleOf = (permission: string | undefined, fallback: string) =>
+    (permission && menuTitles?.[permission]) || fallback
   const sections = menuSections.map((section) => ({
     ...section,
+    title: titleOf(section.permission, section.title),
     entries: section.entries.flatMap((entry) => {
+      // 菜单管理里隐藏了主菜单时整项不展示（子路由权限不能把被隐藏的菜单「复活」）
+      if (hidden.has(findPage(entry.href)?.item.permission ?? "")) {
+        return []
+      }
       const permittedRoute = [entry.href, ...(entry.matches ?? [])].find((href) => allowed.has(findPage(href)?.item.permission ?? ""))
-      return permittedRoute ? [{ ...entry, href: permittedRoute }] : []
+      return permittedRoute ? [{ ...entry, href: permittedRoute, title: titleOf(findPage(entry.href)?.item.permission, entry.title) }] : []
     }),
   })).filter((section) => section.entries.length > 0)
   const activeSection = sections.find((section) => menuSectionMatches(section, pathname))?.title

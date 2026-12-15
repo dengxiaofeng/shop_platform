@@ -6,6 +6,7 @@ import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { api } from "@/lib/api"
+import { parseServerTime } from "@/lib/datetime"
 import { cn } from "@/lib/utils"
 
 type TraceRow = {
@@ -79,10 +80,17 @@ const RANGE_OPTIONS = [
 
 const METHOD_OPTIONS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 
+const SOURCE_OPTIONS = [
+  { value: "all", label: "全部来源", dot: "neutral" as const },
+  { value: "api", label: "接口请求" },
+  { value: "model", label: "模型调用", dot: "warning" as const },
+]
+
 export function TracesPanel() {
   const [range, setRange] = useState("24h")
   const [method, setMethod] = useState("")
   const [status, setStatus] = useState("all")
+  const [source, setSource] = useState("all")
   const [path, setPath] = useState("")
   const [page, setPage] = useState(1)
   const [loading, setLoading] = useState(true)
@@ -94,7 +102,7 @@ export function TracesPanel() {
 
   const load = useCallback(() => {
     setLoading(true)
-    const params = new URLSearchParams({ range, page: String(page), page_size: "20", status })
+    const params = new URLSearchParams({ range, page: String(page), page_size: "20", status, source })
     if (method) params.set("method", method)
     if (path.trim()) params.set("path", path.trim())
     return api<TraceList>(`/system/traces?${params}`)
@@ -109,7 +117,7 @@ export function TracesPanel() {
       })
       .catch(() => setError("无法加载接口追踪，请检查服务连接。"))
       .finally(() => setLoading(false))
-  }, [method, page, path, range, status])
+  }, [method, page, path, range, source, status])
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), path ? 300 : 0)
@@ -141,7 +149,7 @@ export function TracesPanel() {
   }
 
   const summary = data?.summary
-  const filtered = Boolean(method || status !== "all" || path.trim())
+  const filtered = Boolean(method || status !== "all" || source !== "all" || path.trim())
 
   return (
     <div className="space-y-4">
@@ -150,7 +158,7 @@ export function TracesPanel() {
           <div>
             <h1 className="text-lg font-semibold tracking-tight">接口追踪</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              API 请求的耗时与结果，以及上架、下架、订单同步等业务动作的链路。
+              API 请求与 AI 模型调用的耗时与结果，以及上架、下架、订单同步等业务动作的链路。
             </p>
           </div>
           <Button type="button" variant="outline" size="sm" onClick={refresh} disabled={loading}>
@@ -187,7 +195,7 @@ export function TracesPanel() {
       </section>
 
       <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-6">
           <FilterField label="时间范围">
             <FilterSelect
               label="时间范围"
@@ -196,6 +204,15 @@ export function TracesPanel() {
               onValueChange={(value) => { setRange(value); setPage(1) }}
               className="w-full"
               options={RANGE_OPTIONS}
+            />
+          </FilterField>
+          <FilterField label="来源">
+            <FilterSelect
+              label="来源筛选"
+              value={source}
+              onValueChange={(value) => { setSource(value); setPage(1) }}
+              className="w-full"
+              options={SOURCE_OPTIONS}
             />
           </FilterField>
           <FilterField label="请求方法">
@@ -224,7 +241,7 @@ export function TracesPanel() {
             <input aria-label="搜索路径" value={path} onChange={(event) => { setPath(event.target.value); setPage(1) }} placeholder="如 /orders 或 /settings" className={cn(toolbarFieldClass, "w-full px-3 font-mono")} />
           </FilterField>
           <div className="flex items-end">
-            <Button type="button" variant="ghost" className="h-9 w-full" disabled={!filtered} onClick={() => { setMethod(""); setStatus("all"); setPath(""); setPage(1) }}>
+            <Button type="button" variant="ghost" className="h-9 w-full" disabled={!filtered} onClick={() => { setMethod(""); setStatus("all"); setSource("all"); setPath(""); setPage(1) }}>
               重置条件
             </Button>
           </div>
@@ -254,6 +271,7 @@ export function TracesPanel() {
               {data.items.map((row) => {
                 const open = expandedId === row.id
                 const detail = details[row.id]
+                const isModelCall = row.path.startsWith("model://")
                 return (
                   <li key={row.id} className="border-b last:border-b-0">
                     <button
@@ -266,7 +284,12 @@ export function TracesPanel() {
                       </time>
                       <span className="flex flex-wrap items-center gap-2 sm:contents">
                         <MethodBadge method={row.method} />
-                        <span className="min-w-0 flex-1 truncate font-mono text-sm">{row.path}</span>
+                        <span className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+                          {isModelCall ? (
+                            <span className="shrink-0 rounded bg-violet-100 px-1.5 py-0.5 text-[11px] font-medium text-violet-900 dark:bg-violet-900/40 dark:text-violet-100">模型</span>
+                          ) : null}
+                          <span className="min-w-0 truncate font-mono text-sm">{row.path}</span>
+                        </span>
                       </span>
                       <span className="hidden text-right sm:block"><StatusBadge code={row.status_code} /></span>
                       <span className={cn("hidden text-right font-mono text-xs tabular-nums sm:block", row.duration_ms >= 500 ? "text-amber-600" : "text-muted-foreground")}>
@@ -402,8 +425,10 @@ function requestText(query?: string | null, body?: string | null) {
 }
 
 function traceClock(value: string | null) {
-  if (!value) return "—"
-  return value.slice(5, 19).replace("T", " ")
+  const date = parseServerTime(value)
+  if (!date) return "—"
+  const pad = (part: number) => String(part).padStart(2, "0")
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 function shortPath(value: string) {

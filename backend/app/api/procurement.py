@@ -199,26 +199,36 @@ def _apply_ebay_aspects(product: Product, profile: dict) -> None:
 
 
 def _apply_fen95_properties(product: Product, profile: dict) -> None:
-    """把采购表单填写的 95分 类目属性写入 attributes.fen95_publish.properties，挂售时默认带出。"""
+    """把采购表单填写的 95分 类目属性与公共属性写入 attributes.fen95_publish，挂售时默认带出。"""
     raw = profile.get("fen95_properties")
-    if not isinstance(raw, dict):
+    raw_public = profile.get("fen95_public")
+    if not isinstance(raw, dict) and not isinstance(raw_public, dict):
         return
     cleaned: dict[str, str] = {}
-    for property_id, value in raw.items():
-        try:
-            key = str(int(property_id))
-        except (TypeError, ValueError):
-            continue
-        text = str(value or "").strip()[:512]
-        if key and text:
-            cleaned[key] = text
+    if isinstance(raw, dict):
+        for property_id, value in raw.items():
+            try:
+                key = str(int(property_id))
+            except (TypeError, ValueError):
+                continue
+            text = str(value or "").strip()[:512]
+            if key and text:
+                cleaned[key] = text
     attrs = dict(product.attributes or {})
     publish = attrs.get("fen95_publish")
     publish = dict(publish) if isinstance(publish, dict) else {}
-    if cleaned:
-        publish["properties"] = cleaned
-    else:
-        publish.pop("properties", None)
+    if isinstance(raw, dict):
+        if cleaned:
+            publish["properties"] = cleaned
+        else:
+            publish.pop("properties", None)
+    if isinstance(raw_public, dict):
+        from app.services.publishing import FEN95_PUBLIC_KEYS, clean_fen95_public
+
+        # 整体替换公共属性：未填的字段从 fen95_publish 移除
+        for key in FEN95_PUBLIC_KEYS:
+            publish.pop(key, None)
+        publish.update(clean_fen95_public(raw_public))
     if publish:
         attrs["fen95_publish"] = publish
     else:
@@ -550,6 +560,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
     def procurement_fen95_attributes():
         """按本地类目（code=fen95-<id>）加载 95分 叶子类目属性，供采购表单录入 property_list。"""
         from app.adapters import get_adapter
+        from app.services.fen95_base_data import fen95_quality_options
         from app.services.order_sync import get_fen95_account
 
         category_id = request.args.get("category_id", type=int)
@@ -573,18 +584,40 @@ def register_procurement_routes(bp: Blueprint) -> None:
         if child_id is None and category.parent_id:
             child_id = _fen95_remote_id(db.session.get(ProductCategory, category.parent_id))
         if child_id is None:
-            return ok({"child_category_id": None, "list": [], "warning": "当前类目未映射 95分类目，无法加载 95分属性"})
-
-        cached = _FEN95_PROPERTY_CACHE.get(child_id)
-        if cached is not None and (time.monotonic() - cached[0]) < _FEN95_PROPERTY_TTL:
-            return ok({"child_category_id": child_id, "list": cached[1], "warning": None})
+            return ok(
+                {
+                    "child_category_id": None,
+                    "list": [],
+                    "qualities": [],
+                    "warning": "当前类目未映射 95分类目，无法加载 95分属性",
+                }
+            )
 
         account = get_fen95_account()
+        qualities = fen95_quality_options(account.id if account is not None else None, None, child_id)
+        cached = _FEN95_PROPERTY_CACHE.get(child_id)
+        if cached is not None and (time.monotonic() - cached[0]) < _FEN95_PROPERTY_TTL:
+            return ok({"child_category_id": child_id, "list": cached[1], "qualities": qualities, "warning": None})
+
         if account is None:
-            return ok({"child_category_id": child_id, "list": [], "warning": "没有可用的 95分 店铺，无法加载 95分属性"})
+            return ok(
+                {
+                    "child_category_id": child_id,
+                    "list": [],
+                    "qualities": qualities,
+                    "warning": "没有可用的 95分 店铺，无法加载 95分属性",
+                }
+            )
         result = get_adapter("fen95").query_category_properties(account, child_id)
         if not result.get("success"):
-            return ok({"child_category_id": child_id, "list": [], "warning": str(result.get("message") or "95分属性加载失败")})
+            return ok(
+                {
+                    "child_category_id": child_id,
+                    "list": [],
+                    "qualities": qualities,
+                    "warning": str(result.get("message") or "95分属性加载失败"),
+                }
+            )
         data = result.get("data") if isinstance(result.get("data"), dict) else {}
         raw_list = data.get("list") if isinstance(data.get("list"), list) else []
         rows: list[dict[str, Any]] = []
@@ -615,7 +648,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
                 }
             )
         _FEN95_PROPERTY_CACHE[child_id] = (time.monotonic(), rows)
-        return ok({"child_category_id": child_id, "list": rows, "warning": None})
+        return ok({"child_category_id": child_id, "list": rows, "qualities": qualities, "warning": None})
 
     @bp.get("/procurements")
     @permission_required("menu.procurement")
@@ -760,7 +793,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
         )
 
     @bp.post("/media/images")
-    @permission_required("menu.procurement", "menu.products", mode="any")
+    @permission_required("menu.procurement", "menu.products", "menu.publishing", "publishing.publish", mode="any")
     def upload_media_image():
         """先上传图片拿对象键，再在采购/商品提交里用 image_key / image_keys 引用。"""
         upload = request.files.get("image")
@@ -785,7 +818,7 @@ def register_procurement_routes(bp: Blueprint) -> None:
         )
 
     @bp.delete("/media/images")
-    @permission_required("menu.procurement", "menu.products", mode="any")
+    @permission_required("menu.procurement", "menu.products", "menu.publishing", "publishing.publish", mode="any")
     def delete_media_image():
         """删除未被引用的草稿图（前端移除已选图片时清理远端对象）。"""
         payload = request.get_json(silent=True) or {}

@@ -693,21 +693,23 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
         if account is None or platform is None or account.status != "enabled":
             results.append({"sku_id": sku_id, "listing_id": listing.id, "success": False, "message": "店铺未启用"})
             continue
-        if int(listing.remote_stock or -1) == available:
+        # 95分挂售为单件二手商品，库存接口只接受 0/1
+        desired_stock = min(available, 1) if platform.code == "fen95" else available
+        if int(listing.remote_stock or -1) == desired_stock:
             results.append(
                 {
                     "sku_id": sku_id,
                     "listing_id": listing.id,
                     "platform": platform.code,
                     "success": True,
-                    "stock": available,
+                    "stock": desired_stock,
                     "skipped": True,
                     "message": "库存未变化，已跳过",
                 }
             )
             continue
         if platform.code == "wechat_mp":
-            payload = {"externalId": listing.external_sku or external, "stock": available}
+            payload = {"externalId": listing.external_sku or external, "stock": desired_stock}
         elif platform.code == "ebay":
             payload_meta = listing.payload if isinstance(listing.payload, dict) else {}
             inventory_sku = (listing.external_sku or str(payload_meta.get("sku") or "")).strip()
@@ -716,11 +718,11 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
             payload = {
                 "sku": inventory_sku,
                 "offer_id": listing.external_listing_id,
-                "stock": available,
+                "stock": desired_stock,
                 "externalId": inventory_sku,
             }
         else:
-            payload = {"goods_sn": external, "stock": available, "externalId": listing.external_sku or external}
+            payload = {"goods_sn": external, "stock": desired_stock, "externalId": listing.external_sku or external}
         try:
             result = get_adapter(platform.code).update_stock(account, payload)
         except Exception as exc:  # noqa: BLE001
@@ -729,15 +731,15 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
         failure_repeat = False
         if not success:
             previous = _last_stock_push(listing.id)
-            failure_repeat = previous is not None and previous[0] == "failed" and previous[1] == available
+            failure_repeat = previous is not None and previous[0] == "failed" and previous[1] == desired_stock
         if success:
-            listing.remote_stock = available
+            listing.remote_stock = desired_stock
             listing.last_synced_at = utcnow()
         db.session.add(
             PlatformProductLog(
                 platform_product_id=listing.id,
                 action="update_stock",
-                idempotency_key=f"stock:{listing.id}:{available}",
+                idempotency_key=f"stock:{listing.id}:{desired_stock}",
                 result="succeeded" if success else "failed",
                 error=None if success else str(result.get("message") or "库存同步失败")[:1000],
                 request_snapshot=payload,
@@ -751,7 +753,7 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
                 listing,
                 account,
                 platform,
-                available,
+                desired_stock,
                 str(result.get("message") or "库存同步失败"),
             )
         results.append(
@@ -760,7 +762,7 @@ def push_sku_stock(sku_id: int, *, commit: bool = True) -> list[dict[str, Any]]:
                 "listing_id": listing.id,
                 "platform": platform.code,
                 "success": success,
-                "stock": available,
+                "stock": desired_stock,
                 "message": str(result.get("message") or ("已同步" if success else "库存同步失败")),
             }
         )

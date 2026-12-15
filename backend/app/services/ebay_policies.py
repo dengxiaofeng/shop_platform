@@ -12,7 +12,6 @@ from app.common.credentials import decrypt_credentials
 from app.models.entities import PlatformAccount
 
 EBAY_LISTING_CONFIG_KEYS = (
-    "category_id",
     "fulfillment_policy_id",
     "payment_policy_id",
     "return_policy_id",
@@ -270,13 +269,6 @@ def empty_ebay_listing_setup(*, message: str, marketplace_id: str = "EBAY_US", u
             "name": None,
             "policy_id": None,
         }
-    checks["category_id"] = {
-        "label": "刊登类目",
-        "configured": False,
-        "valid": False,
-        "name": None,
-        "policy_id": None,
-    }
     return {
         "marketplace_id": marketplace_id,
         "user_authorized": user_authorized,
@@ -370,22 +362,13 @@ def _listing_setup_payload(
         else:
             bucket["valid"] = False
 
-    category_id = configured.get("category_id", "")
-    checks["category_id"] = {
-        "label": "刊登类目",
-        "configured": bool(category_id),
-        "valid": bool(category_id),
-        "name": category_id or None,
-        "policy_id": category_id or None,
-    }
-
+    # 刊登类目由挂售表单按商品选择（或本地类目映射），不在店铺配置里固定
     policy_configured = all(checks[key]["configured"] for key, _, _ in _POLICY_FIELDS)
-    category_ready = bool(category_id)
     if fetch_error is None and refresh_token:
         policies_valid = all(checks[key]["valid"] is True for key, _, _ in _POLICY_FIELDS)
-        ready = policy_configured and category_ready and policies_valid
+        ready = policy_configured and policies_valid
     else:
-        ready = policy_configured and category_ready
+        ready = policy_configured
 
     return {
         "marketplace_id": marketplace_id,

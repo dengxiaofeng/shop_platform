@@ -14,13 +14,14 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SearchableSelect } from "@/components/ui/searchable-select"
 import { BAG_CATEGORY_ROOT_CODE } from "@/components/layout/category-search-select"
+import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicDisplayEntries, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
 import { cn } from "@/lib/utils"
 
 type SourceImage = { url: string; label: string }
 type CatalogAttribute = { name: string; name_zh: string; local_field: string | null; local_field_label: string; values: { value: string; value_zh: string }[] }
 /** 95分 叶子类目属性（获取类目属性接口返回） */
 type Fen95Attribute = { id: number; name: string; property_type: number; value_options: string[]; is_required: number }
-type Fen95Attributes = { child_category_id: number | null; list: Fen95Attribute[]; warning: string | null }
+type Fen95Attributes = { child_category_id: number | null; list: Fen95Attribute[]; qualities?: Fen95QualityOption[]; warning: string | null }
 type ChannelListing = { code: string; name: string; status: string; needs_sync?: boolean; sync_fields?: string[] }
 type RelistResult = {
   results: { listing_id: number; platform: string; platform_name: string; ok: boolean; skipped: boolean; error: string | null }[]
@@ -43,6 +44,8 @@ type ProductDetail = {
   ebay_aspects?: Record<string, string | string[]>;
   /** 已保存的 95分类目属性值：键为 95分属性 id */
   fen95_properties?: Record<string, string>;
+  /** 已保存的 95分公共属性（成色/尺码/配件/货号等） */
+  fen95_public?: Fen95PublicApi;
   origin: string; platform_status: string | null; lifecycle_status: string;
   source_sku: string | null; platform_item_id: string | null; store: string | null;
   release_date: string | null; sold_at: string | null; market_price: string | number | null;
@@ -174,7 +177,8 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const [recognizeNote, setRecognizeNote] = useState("")
   const recognitionSeqRef = useRef(0)
   // 95分类目属性（销售/基础属性）与录入值，保存时写入 fen95_publish.properties
-  const [fen95State, setFen95State] = useState<{ categoryId: string; attributes: Fen95Attribute[]; warning: string }>({ categoryId: "", attributes: [], warning: "" })
+  const [fen95State, setFen95State] = useState<{ categoryId: string; attributes: Fen95Attribute[]; qualities: Fen95QualityOption[]; warning: string }>({ categoryId: "", attributes: [], qualities: [], warning: "" })
+  const [fen95Public, setFen95Public] = useState<Fen95PublicValues>(emptyFen95PublicValues)
   const [fen95PropertyValues, setFen95PropertyValues] = useState<Record<string, string>>({})
   // 商品属性区平台页签：eBay 动态属性与 95分类目属性分开展示
   const [aspectTab, setAspectTab] = useState<"ebay" | "fen95">("ebay")
@@ -201,6 +205,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const activeCategoryId = editing ? form.categoryId : product?.category_id ? String(product.category_id) : ""
   const catalogAttributes = catalogState.categoryId === activeCategoryId ? catalogState.attributes : []
   const fen95Attributes = fen95State.categoryId === activeCategoryId ? fen95State.attributes : []
+  const fen95Qualities = fen95State.categoryId === activeCategoryId ? fen95State.qualities : []
   const fen95Warning = fen95State.categoryId === activeCategoryId ? fen95State.warning : ""
   useEffect(() => {
     if (!activeCategoryId) return
@@ -219,9 +224,9 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
       .then((result) => {
         if (cancelled) return
         const data = result.code === 0 ? result.data : null
-        setFen95State({ categoryId: activeCategoryId, attributes: data?.list ?? [], warning: data?.warning || "" })
+        setFen95State({ categoryId: activeCategoryId, attributes: data?.list ?? [], qualities: data?.qualities ?? [], warning: data?.warning || "" })
       })
-      .catch(() => { if (!cancelled) setFen95State({ categoryId: activeCategoryId, attributes: [], warning: "" }) })
+      .catch(() => { if (!cancelled) setFen95State({ categoryId: activeCategoryId, attributes: [], qualities: [], warning: "" }) })
     return () => { cancelled = true }
   }, [activeCategoryId])
 
@@ -448,6 +453,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
     }
     setExtraAspects(savedAspects)
     setFen95PropertyValues(product.fen95_properties ?? {})
+    setFen95Public(fen95PublicFromApi(product.fen95_public))
     setAspectTab("ebay")
     setRecognizeNote("")
     setRecognizing(false)
@@ -595,6 +601,8 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
         fen95_properties: Object.fromEntries(
           Object.entries(fen95PropertyValues).filter(([, value]) => value.trim()),
         ),
+        // 95分公共属性：整体提交（空字段不传，空对象表示清空）
+        fen95_public: fen95PublicPayload(fen95Public),
       }
       const imageOps = {
         remove_image_ids: removedImageIds,
@@ -713,6 +721,8 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
   const fen95ExtraRows = Object.entries(fen95ValueSource)
     .filter(([id, value]) => value.trim() && !fen95Attributes.some((row) => String(row.id) === id))
     .map(([id, value]) => ({ id, value }))
+  // 查看时展示 95分公共属性（成色/尺码/配件/货号等；未填显示 —）
+  const fen95SavedPublicEntries = fen95PublicDisplayEntries(product.fen95_public, fen95Qualities, true)
 
   return <div className="w-full min-w-0 space-y-5 pb-10">
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -790,17 +800,37 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
               {!editing && attributes.filter((item) => !catalogNames.has(item.label)).slice(0, 24).map((item, index) => <Field key={`${item.label}-${index}`} label={item.label} value={item.value} />)}
             </div>
           ) : (
-            <div className="space-y-3">
-              {fen95Attributes.length || fen95ExtraRows.length ? (
-                <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-                  {fen95Attributes.map((row) => <div key={row.id} className="min-w-0">{editing ? <><Label className="mb-1.5 block text-xs text-muted-foreground">{row.name}{row.is_required === 1 ? <span className="ml-0.5 text-red-500">*</span> : null}<span className="ml-1 text-[10px] font-normal">{row.property_type === 0 ? "销售属性" : "基础属性"}</span></Label><SearchableSelect value={fen95PropertyValues[String(row.id)] ?? ""} placeholder={`选择或输入${row.name}`} allowCustom loadOptions={loadFen95PropertyOptions(row)} onValueChange={(value) => setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: value }))} /></> : <Field label={row.name} value={fen95SavedProperties[String(row.id)] ?? ""} />}</div>)}
-                  {fen95ExtraRows.map((row) => <div key={row.id} className="min-w-0">{editing ? <><Label className="mb-1.5 block text-xs text-muted-foreground">属性 {row.id}</Label><Input value={fen95PropertyValues[row.id] ?? ""} onChange={(event) => setFen95PropertyValues((current) => ({ ...current, [row.id]: event.target.value }))} /></> : <Field label={`属性 ${row.id}`} value={row.value} />}</div>)}
+            editing ? (
+              <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <Label>95分属性</Label>
+                  <span className="text-xs text-muted-foreground">挂售接口固定字段，不随类目变化；售价按挂售价格自动以 9 结尾</span>
                 </div>
-              ) : (
-                <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>{fen95Warning || "当前类目暂无 95分属性"}</p>
-              )}
-              {fen95Warning && (fen95Attributes.length || fen95ExtraRows.length) ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null}
-            </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Fen95PublicFieldItems values={fen95Public} onChange={setFen95Public} qualities={fen95Qualities} idPrefix="product-detail" />
+                  {fen95Attributes.map((row) => <div key={row.id} className="min-w-0"><Label className="mb-1.5 block text-xs text-muted-foreground">{row.name}{row.is_required === 1 ? <span className="ml-0.5 text-red-500">*</span> : null}<span className="ml-1 text-[10px] font-normal">{row.property_type === 0 ? "销售属性" : "基础属性"}</span></Label><SearchableSelect value={fen95PropertyValues[String(row.id)] ?? ""} placeholder={`选择或输入${row.name}`} allowCustom loadOptions={loadFen95PropertyOptions(row)} onValueChange={(value) => setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: value }))} /></div>)}
+                  {fen95ExtraRows.map((row) => <div key={row.id} className="min-w-0"><Label className="mb-1.5 block text-xs text-muted-foreground">属性 {row.id}</Label><Input value={fen95PropertyValues[row.id] ?? ""} onChange={(event) => setFen95PropertyValues((current) => ({ ...current, [row.id]: event.target.value }))} /></div>)}
+                </div>
+                {fen95Attributes.length || fen95ExtraRows.length ? (
+                  fen95Warning ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null
+                ) : (
+                  <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>{fen95Warning || "当前类目暂无 95分属性"}</p>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <dl className="grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                  {fen95SavedPublicEntries.map((item) => <Field key={`public-${item.label}`} label={item.label} value={item.value} />)}
+                  {fen95Attributes.map((row) => <Field key={`attr-${row.id}`} label={row.name} value={fen95SavedProperties[String(row.id)] ?? ""} />)}
+                  {fen95ExtraRows.map((row) => <Field key={`extra-${row.id}`} label={`属性 ${row.id}`} value={row.value} />)}
+                </dl>
+                {fen95Attributes.length || fen95ExtraRows.length ? (
+                  fen95Warning ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null
+                ) : (
+                  <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>{fen95Warning || "当前类目暂无 95分属性"}</p>
+                )}
+              </div>
+            )
           )}
         </Section>
         <Section title="价格与库存" description="金额以商品原币种展示；库存由库存管理维护">

@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
-import { FormEvent, useEffect, useState } from "react"
+import { FormEvent, useCallback, useEffect, useState } from "react"
 import { KeyRound, LogOut, Moon, Sun, X } from "lucide-react"
 import { useTheme } from "next-themes"
 import { toast } from "sonner"
@@ -55,20 +55,16 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
     }
   }, [loading, session, router])
 
-  useEffect(() => {
+  // 拉取最新会话（权限、隐藏菜单、菜单名称覆盖）；菜单管理保存后由 access:changed 事件触发刷新
+  const refreshProfile = useCallback(() => {
     const stored = readSession()
     if (!stored) {
       queueMicrotask(() => setLoading(false))
       router.replace("/login")
-      return
+      return Promise.resolve()
     }
-
-    let cancelled = false
-    api<AuthUser>("/auth/profile")
+    return api<AuthUser>("/auth/profile")
       .then((body) => {
-        if (cancelled) {
-          return
-        }
         if (body.code !== 0 || !body.data) {
           clearSession()
           setSession(null)
@@ -79,21 +75,19 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
         writeSession(next)
         setSession(next)
       })
-      .catch(() => {
-        if (!cancelled) {
-          setSession(stored)
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      })
-
-    return () => {
-      cancelled = true
-    }
+      .catch(() => setSession(stored))
+      .finally(() => setLoading(false))
   }, [router])
+
+  useEffect(() => {
+    void refreshProfile()
+  }, [refreshProfile])
+
+  useEffect(() => {
+    const handler = () => void refreshProfile()
+    window.addEventListener("access:changed", handler)
+    return () => window.removeEventListener("access:changed", handler)
+  }, [refreshProfile])
 
   async function logout() {
     const current = readSession()
@@ -161,7 +155,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   return (
     <PermissionsContext.Provider value={session.user.permissions}>
     <SidebarProvider style={{ "--sidebar-width": "16.5rem" } as React.CSSProperties}>
-      <AppSidebar permissions={session.user.permissions} />
+      <AppSidebar permissions={session.user.permissions} hiddenMenus={session.user.hidden_menus} menuTitles={session.user.menu_titles} />
       <SidebarInset className="min-w-0">
         <header className="flex h-16 shrink-0 items-center gap-2 border-b bg-background px-4 md:px-6">
           <SidebarTrigger />

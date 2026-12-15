@@ -2,7 +2,7 @@
 
 import Image from "next/image"
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { AlertTriangle, History, Loader2, Package, RefreshCw, RotateCcw, Search, Store, Truck } from "lucide-react"
+import { AlertTriangle, History, Loader2, MapPin, Package, RefreshCw, RotateCcw, Search, Store, Truck } from "lucide-react"
 import { toast } from "sonner"
 
 import { OrderSubNav, orderViewByPath } from "@/components/layout/order-sub-nav"
@@ -40,6 +40,7 @@ type OrderRow = {
   order_no: string
   external_order_id: string
   platform: string
+  platform_code: string
   shop: string
   account_id: number
   buyer_name_masked: string | null
@@ -60,6 +61,23 @@ type OrderRow = {
 }
 
 type PlatformOption = { id: number; name: string }
+
+type ShipAddressForm = {
+  province: string
+  city: string
+  county: string
+  street: string
+  name: string
+  mobile: string
+}
+
+type ShipForm = { carrier: string; tracking_no: string; address: ShipAddressForm }
+
+const emptyShipForm = (): ShipForm => ({
+  carrier: "顺丰速运",
+  tracking_no: "",
+  address: { province: "", city: "", county: "", street: "", name: "", mobile: "" },
+})
 
 type PlatformStat = {
   code: string
@@ -290,14 +308,21 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   const [detailLoading, setDetailLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [actionPanel, setActionPanel] = useState<"ship" | "refund" | null>(null)
-  const [shipForm, setShipForm] = useState({ carrier: "", tracking_no: "" })
+  const [shipForm, setShipForm] = useState<ShipForm>(emptyShipForm)
   const [refundForm, setRefundForm] = useState({ amount: "", reason: "" })
   const [submitting, setSubmitting] = useState(false)
 
   const canShip = permissions.includes("order.ship")
   const canRefund = permissions.includes("order.refund")
-  // 暂时屏蔽订单发货入口：仅隐藏按钮，相关表单与逻辑保留，需要恢复时改为 true
-  const SHOW_SHIP_ACTION = false
+  // 95分订单支持在订单内直接发货到平台；其他平台暂不展示发货入口
+  const canShipFen95 = useCallback(
+    (order: Pick<OrderRow, "platform_code" | "payment_status" | "fulfillment_status">) =>
+      canShip &&
+      order.platform_code === "fen95" &&
+      order.payment_status === "paid" &&
+      (order.fulfillment_status === "pending_shipment" || order.fulfillment_status === "unfulfilled"),
+    [canShip],
+  )
 
   const cacheKey = useMemo(
     () =>
@@ -448,16 +473,22 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
   async function handleShip(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (detailId == null) return
+    const hasAddress = Object.values(shipForm.address).some((value) => value.trim())
+    const payload = {
+      carrier: shipForm.carrier.trim() || "顺丰速运",
+      tracking_no: shipForm.tracking_no.trim(),
+      ...(hasAddress ? { address: shipForm.address } : {}),
+    }
     setSubmitting(true)
     try {
-      const result = await api(`/orders/${detailId}/ship`, { method: "POST", body: JSON.stringify(shipForm) })
+      const result = await api(`/orders/${detailId}/ship`, { method: "POST", body: JSON.stringify(payload) })
       if (result.code !== 0) {
         toast.error(result.message)
         return
       }
-      toast.success("已登记发货")
+      toast.success(detail?.platform_code === "fen95" ? "已发货到 95 分平台" : "已登记发货")
       setActionPanel(null)
-      setShipForm({ carrier: "", tracking_no: "" })
+      setShipForm(emptyShipForm())
       await loadDetail(detailId)
       await reloadAfterMutation()
     } catch {
@@ -683,7 +714,9 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                         </div>
                         <div className="grid grid-cols-[3rem_minmax(0,1fr)] gap-2">
                           <dt className="text-muted-foreground">收货</dt>
-                          <dd className="min-w-0 leading-5">{order.shipping_address || `${order.platform} · ${order.shop}`}</dd>
+                          <dd className={cn("min-w-0 break-words leading-5", !order.shipping_address && "text-muted-foreground")}>
+                            {order.shipping_address || "暂无收货地址"}
+                          </dd>
                         </div>
                         <div className="grid grid-cols-[3rem_minmax(0,1fr)] gap-2">
                           <dt className="text-muted-foreground">支付</dt>
@@ -703,11 +736,12 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                         <button type="button" className="text-right text-primary hover:underline" onClick={() => setDetailId(order.id)}>
                           查看详情
                         </button>
-                        {SHOW_SHIP_ACTION && canShip && (order.fulfillment_status === "pending_shipment" || order.fulfillment_status === "unfulfilled") && order.payment_status === "paid" ? (
+                        {canShipFen95(order) ? (
                           <Button
                             type="button"
                             className="mt-1"
                             onClick={() => {
+                              setShipForm(emptyShipForm())
                               setDetailId(order.id)
                               setActionPanel("ship")
                             }}
@@ -766,7 +800,7 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
           setDetailId(null)
           setDetail(null)
           setActionPanel(null)
-          setShipForm({ carrier: "", tracking_no: "" })
+          setShipForm(emptyShipForm())
           setRefundForm({ amount: "", reason: "" })
         }
       }}>
@@ -796,6 +830,27 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   {detail.platform} · {detail.shop}
                   {detail.paid_at ? ` · 付款 ${detail.paid_at.slice(0, 16).replace("T", " ")}` : ""}
                 </p>
+              </div>
+
+              <div className="space-y-2">
+                <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground uppercase">
+                  <MapPin className="size-3.5" />
+                  收货信息
+                </p>
+                <div className="space-y-1.5 rounded-lg border px-3 py-3 text-sm">
+                  <div className="grid grid-cols-[4rem_minmax(0,1fr)] gap-2">
+                    <span className="text-muted-foreground">收货人</span>
+                    <span className="min-w-0 break-words">
+                      {[detail.buyer_name_masked, detail.buyer_contact_masked].filter(Boolean).join(" / ") || "—"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[4rem_minmax(0,1fr)] gap-2">
+                    <span className="text-muted-foreground">收货地址</span>
+                    <span className={cn("min-w-0 whitespace-pre-line break-words leading-5", !detail.shipping_address && "text-muted-foreground")}>
+                      {detail.shipping_address || "平台暂未返回收货地址"}
+                    </span>
+                  </div>
+                </div>
               </div>
 
               <div className="space-y-3">
@@ -866,23 +921,60 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
               <div className="mt-auto space-y-3 border-t pt-4">
                 {actionPanel === "ship" ? (
                   <form onSubmit={handleShip} className="space-y-2 rounded-lg border p-3">
-                    <p className="text-xs font-medium text-muted-foreground">登记发货信息</p>
+                    <p className="text-xs font-medium text-muted-foreground">95分发货到平台</p>
+                    <p className="text-[11px] leading-4 text-muted-foreground">
+                      仅支持顺丰速运；买家付款 30 分钟后再发货，退回默认使用 95分 App 默认地址。
+                    </p>
                     <input
                       aria-label="承运商"
-                      value={shipForm.carrier}
-                      onChange={(event) => setShipForm({ ...shipForm, carrier: event.target.value })}
-                      placeholder="承运商，如 顺丰速运"
-                      required
-                      className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                      value="顺丰速运"
+                      readOnly
+                      className="h-9 w-full rounded-md border bg-muted/40 px-3 text-sm text-muted-foreground"
                     />
                     <input
                       aria-label="运单号"
                       value={shipForm.tracking_no}
                       onChange={(event) => setShipForm({ ...shipForm, tracking_no: event.target.value })}
-                      placeholder="运单号"
+                      placeholder="顺丰运单号，如 SF1234567890"
                       required
                       className="h-9 w-full rounded-md border bg-background px-3 font-mono text-sm"
                     />
+                    <details className="rounded-md border bg-muted/20 px-2.5 py-2 text-xs">
+                      <summary className="cursor-pointer select-none text-muted-foreground">
+                        退回地址（可选，不填用 95分默认地址）
+                      </summary>
+                      <div className="mt-2 grid grid-cols-2 gap-2">
+                        {(
+                          [
+                            ["province", "省", "如 浙江省"],
+                            ["city", "市", "如 杭州市"],
+                            ["county", "区/县", "如 西湖区"],
+                            ["name", "收件人", "姓名"],
+                            ["mobile", "手机号", "联系电话"],
+                          ] as const
+                        ).map(([key, label, placeholder]) => (
+                          <input
+                            key={key}
+                            aria-label={label}
+                            value={shipForm.address[key]}
+                            onChange={(event) =>
+                              setShipForm({ ...shipForm, address: { ...shipForm.address, [key]: event.target.value } })
+                            }
+                            placeholder={`${label}：${placeholder}`}
+                            className="h-8 min-w-0 rounded-md border bg-background px-2 text-xs"
+                          />
+                        ))}
+                        <input
+                          aria-label="详细地址"
+                          value={shipForm.address.street}
+                          onChange={(event) =>
+                            setShipForm({ ...shipForm, address: { ...shipForm.address, street: event.target.value } })
+                          }
+                          placeholder="详细地址（街道、门牌号）"
+                          className="col-span-2 h-8 rounded-md border bg-background px-2 text-xs"
+                        />
+                      </div>
+                    </details>
                     <div className="flex gap-2">
                       <Button type="submit" size="sm" className="flex-1" disabled={submitting}>
                         {submitting ? <Loader2 className="size-3.5 animate-spin" /> : null}
@@ -924,12 +1016,15 @@ export function OrdersWorkspace({ pathname }: { pathname: string }) {
                   </form>
                 ) : (
                   <div className="flex gap-2">
-                    {SHOW_SHIP_ACTION && canShip ? (
+                    {canShip && detail.platform_code === "fen95" ? (
                       <Button
                         type="button"
                         className="flex-1"
                         disabled={detail.fulfillment_status !== "pending_shipment" && detail.fulfillment_status !== "unfulfilled"}
-                        onClick={() => setActionPanel("ship")}
+                        onClick={() => {
+                          setShipForm(emptyShipForm())
+                          setActionPanel("ship")
+                        }}
                       >
                         发货
                       </Button>

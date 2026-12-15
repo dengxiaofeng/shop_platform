@@ -1,9 +1,8 @@
 "use client"
 
-import Link from "next/link"
 import { useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useState, type FormEvent } from "react"
-import { ArrowRight, ExternalLink, Loader2, Plus, Store } from "lucide-react"
+import { ExternalLink, Loader2, Plus, Store } from "lucide-react"
 import { toast } from "sonner"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
@@ -83,7 +82,6 @@ type AccountFormState = {
   merchant_header_name: string
   erp_secret: string
   merchant_secret: string
-  category_id: string
   fulfillment_policy_id: string
   payment_policy_id: string
   return_policy_id: string
@@ -95,10 +93,6 @@ function configItemValue(items: { key: string; value: string }[], key: string) {
 
 function ebayPolicyStatus(key: string, check: EbayListingSetup["checks"][string] | undefined) {
   if (!check?.configured) return { text: "未配置", ok: false }
-  if (key === "category_id") {
-    const id = check.policy_id || check.name
-    return { text: id ? `已保存 · 类目 ${id}` : "已保存", ok: true }
-  }
   if (check.valid === true) return { text: check.name ? `已匹配 · ${check.name}` : "已匹配", ok: true }
   if (check.valid === false) return { text: "ID 无效或不在当前账号", ok: false }
   if (check.policy_id) return { text: "已保存（待远端核对）", ok: true }
@@ -145,15 +139,7 @@ function buildEbayListingSetupFromAccountConfig(
     ["payment_policy_id", "付款政策"],
     ["return_policy_id", "退货政策"],
   ] as const
-  const checks: EbayListingSetup["checks"] = {
-    category_id: {
-      label: "刊登类目",
-      configured: Boolean(get("category_id")),
-      valid: Boolean(get("category_id")),
-      name: get("category_id") || null,
-      policy_id: get("category_id") || null,
-    },
-  }
+  const checks: EbayListingSetup["checks"] = {}
   for (const [key, label] of policyDefs) {
     const policyId = get(key)
     const nameKey = key.replace(/_id$/, "_name") as
@@ -170,7 +156,6 @@ function buildEbayListingSetupFromAccountConfig(
     }
   }
   const configured: Record<string, string> = {
-    category_id: get("category_id"),
     fulfillment_policy_id: get("fulfillment_policy_id"),
     payment_policy_id: get("payment_policy_id"),
     return_policy_id: get("return_policy_id"),
@@ -178,8 +163,8 @@ function buildEbayListingSetupFromAccountConfig(
     merchant_location_key: get("merchant_location_key"),
     condition: get("condition"),
   }
+  // 刊登类目由挂售表单按商品选择，店铺配置不固定类目
   const ready =
-    Boolean(get("category_id")) &&
     Boolean(get("fulfillment_policy_id")) &&
     Boolean(get("payment_policy_id")) &&
     Boolean(get("return_policy_id"))
@@ -213,13 +198,6 @@ function buildEbayListingSetupFromBootstrap(data: EbayBootstrapResult): EbayList
     return [{ id: row.id, name: row.name || row.id }]
   }
   const checks: EbayListingSetup["checks"] = {
-    category_id: {
-      label: "刊登类目",
-      configured: false,
-      valid: null,
-      name: null,
-      policy_id: null,
-    },
     fulfillment_policy_id: {
       label: "配送（运费）政策",
       configured: Boolean(cfg.fulfillment_policy_id),
@@ -250,7 +228,6 @@ function buildEbayListingSetupFromBootstrap(data: EbayBootstrapResult): EbayList
     ready_for_listing: policyReady,
     fetch_error: null,
     configured: {
-      category_id: "",
       fulfillment_policy_id: cfg.fulfillment_policy_id || "",
       payment_policy_id: cfg.payment_policy_id || "",
       return_policy_id: cfg.return_policy_id || "",
@@ -267,14 +244,35 @@ function buildEbayListingSetupFromBootstrap(data: EbayBootstrapResult): EbayList
   }
 }
 type AccountEnvironment = {
-  app_id: string
-  cert_id: string
-  dev_id: string
-  ru_name: string
-  callback_base_url: string
-  user_authorized: boolean
-  listing: Record<string, string>
+  app_id?: string
+  cert_id?: string
+  dev_id?: string
+  ru_name?: string
+  callback_base_url?: string
+  user_authorized?: boolean
+  listing?: Record<string, string>
+  base_url?: string
+  erp_header_name?: string
+  merchant_header_name?: string
+  erp_secret?: string
+  merchant_secret?: string
 }
+
+const FEN95_BASE_URLS: Record<string, string> = {
+  sandbox: "http://t1.95fenapp.com",
+  production: "https://www.95fenapp.com",
+}
+
+const FEN95_CALLBACKS = [
+  { label: "买家下单", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/order/create" },
+  { label: "买家支付成功", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/order/paid" },
+  { label: "买家取消订单", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/order/cancel" },
+  { label: "买家退款", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/order/refund" },
+  { label: "审核结果通知", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/audit/result" },
+  { label: "卖家发货通知", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/seller/ship" },
+  { label: "平台发货通知", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/platform/ship" },
+  { label: "售后订单推送", url: "https://www.usedluxury.cn/api/v1/platforms/fen95/callback/aftersale/push" },
+] as const
 
 type AccountConfig = {
   id: number
@@ -303,10 +301,10 @@ type AccountConfig = {
   environments?: Record<string, AccountEnvironment> | null
 }
 
-function environmentLabel(value: string | null | undefined) {
+function environmentLabel(value: string | null | undefined, platformCode?: string) {
   if (!value) return null
   if (value === "production") return "生产环境"
-  if (value === "sandbox") return "沙箱环境"
+  if (value === "sandbox") return platformCode === "fen95" ? "测试环境" : "沙箱环境"
   return value
 }
 
@@ -341,7 +339,7 @@ export function PlatformWorkspace() {
   const [listingSetup, setListingSetup] = useState<EbayListingSetup | null>(null)
   const [detailListingSetup, setDetailListingSetup] = useState<EbayListingSetup | null>(null)
   const [listingSetupLoading, setListingSetupLoading] = useState(false)
-  const [maskedCredentials, setMaskedCredentials] = useState<{ token: string | null; webhookSecret: string | null; erpSecret: string | null; merchantSecret: string | null }>({ token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
+  const [savedCredentials, setSavedCredentials] = useState<{ token: string | null; webhookSecret: string | null; erpSecret: string | null; merchantSecret: string | null }>({ token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
   const [environmentConfigs, setEnvironmentConfigs] = useState<Record<string, AccountEnvironment>>({})
   const [form, setForm] = useState<AccountFormState>({
     platform_code: "ebay",
@@ -362,7 +360,6 @@ export function PlatformWorkspace() {
     merchant_header_name: "",
     erp_secret: "",
     merchant_secret: "",
-    category_id: "",
     fulfillment_policy_id: "",
     payment_policy_id: "",
     return_policy_id: "",
@@ -515,7 +512,7 @@ export function PlatformWorkspace() {
           fetch_error: lastMessage,
           policies: { fulfillment: [], payment: [], return: [] },
         })
-        if (ebayPoliciesConfigured(local) || local.checks.category_id.configured) {
+        if (ebayPoliciesConfigured(local)) {
           return local
         }
       }
@@ -568,7 +565,7 @@ export function PlatformWorkspace() {
     setEditingId(null)
     setFormSaving(false)
     setListingSetup(null)
-    setMaskedCredentials({ token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
+    setSavedCredentials({ token: null, webhookSecret: null, erpSecret: null, merchantSecret: null })
     setEnvironmentConfigs({})
     setForm({
       platform_code: "ebay",
@@ -589,7 +586,6 @@ export function PlatformWorkspace() {
       merchant_header_name: "",
       erp_secret: "",
       merchant_secret: "",
-      category_id: "",
       fulfillment_policy_id: "",
       payment_policy_id: "",
       return_policy_id: "",
@@ -597,12 +593,24 @@ export function PlatformWorkspace() {
   }
 
   function selectPlatform(platformCode: string) {
-    setForm((current) => ({
-      ...current,
-      platform_code: platformCode,
-      currency: platformCode === "ebay" ? "USD" : "CNY",
-      market: platformCode === "ebay" ? "US" : "",
-    }))
+    setForm((current) => {
+      const currentBaseIsFen95Default = Object.values(FEN95_BASE_URLS).includes(current.base_url)
+      const nextBaseUrl =
+        platformCode === "fen95"
+          ? !current.base_url || currentBaseIsFen95Default
+            ? FEN95_BASE_URLS[current.environment] || FEN95_BASE_URLS.sandbox
+            : current.base_url
+          : currentBaseIsFen95Default
+            ? ""
+            : current.base_url
+      return {
+        ...current,
+        platform_code: platformCode,
+        currency: platformCode === "ebay" ? "USD" : "CNY",
+        market: platformCode === "ebay" ? "US" : "",
+        base_url: nextBaseUrl,
+      }
+    })
   }
 
   function openCreateAccount() {
@@ -629,7 +637,7 @@ export function PlatformWorkspace() {
       }
       const row = result.data
       const credItem = (label: string) => row.credentials.items.find((item) => item.label === label)?.value ?? null
-      setMaskedCredentials({
+      setSavedCredentials({
         token: credItem("Token"),
         webhookSecret: credItem("Webhook Secret"),
         erpSecret: credItem("ERP 密钥"),
@@ -653,11 +661,11 @@ export function PlatformWorkspace() {
         base_url: configItemValue(row.config_items, "base_url"),
         token: "",
         webhook_secret: "",
-        erp_header_name: configItemValue(row.config_items, "erp_header_name"),
-        merchant_header_name: configItemValue(row.config_items, "merchant_header_name"),
-        erp_secret: "",
-        merchant_secret: "",
-        category_id: configItemValue(row.config_items, "category_id"),
+        erp_header_name: configItemValue(row.config_items, "erp_header_name") || credItem("ERP 标识") || "",
+        merchant_header_name: configItemValue(row.config_items, "merchant_header_name") || credItem("商家标识") || "",
+        // 95 分密钥完整回显已有值，编辑时可直接查看修改
+        erp_secret: credItem("ERP 密钥") ?? "",
+        merchant_secret: credItem("商家密钥") ?? "",
         fulfillment_policy_id: configItemValue(row.config_items, "fulfillment_policy_id"),
         payment_policy_id: configItemValue(row.config_items, "payment_policy_id"),
         return_policy_id: configItemValue(row.config_items, "return_policy_id"),
@@ -675,6 +683,35 @@ export function PlatformWorkspace() {
   function switchEnvironment(next: string) {
     if (next === form.environment) return
     const target = environmentConfigs[next]
+    if (form.platform_code === "fen95") {
+      setEnvironmentConfigs((current) => ({
+        ...current,
+        [form.environment]: {
+          ...current[form.environment],
+          base_url: form.base_url,
+          erp_header_name: form.erp_header_name,
+          merchant_header_name: form.merchant_header_name,
+          erp_secret: form.erp_secret,
+          merchant_secret: form.merchant_secret,
+        },
+      }))
+      setForm((current) => ({
+        ...current,
+        environment: next,
+        base_url: target?.base_url || FEN95_BASE_URLS[next] || "",
+        erp_header_name: target?.erp_header_name ?? "",
+        merchant_header_name: target?.merchant_header_name ?? "",
+        erp_secret: target?.erp_secret ?? "",
+        merchant_secret: target?.merchant_secret ?? "",
+      }))
+      setSavedCredentials({
+        token: null,
+        webhookSecret: null,
+        erpSecret: target?.erp_secret || null,
+        merchantSecret: target?.merchant_secret || null,
+      })
+      return
+    }
     setForm((current) => ({
       ...current,
       environment: next,
@@ -683,7 +720,6 @@ export function PlatformWorkspace() {
       dev_id: target?.dev_id ?? "",
       ru_name: target?.ru_name ?? "",
       callback_base_url: target?.callback_base_url ?? "",
-      category_id: target?.listing?.category_id ?? "",
       fulfillment_policy_id: target?.listing?.fulfillment_policy_id ?? "",
       payment_policy_id: target?.listing?.payment_policy_id ?? "",
       return_policy_id: target?.listing?.return_policy_id ?? "",
@@ -731,7 +767,6 @@ export function PlatformWorkspace() {
       if (form.app_id.trim()) payload.app_id = form.app_id.trim()
       if (form.cert_id.trim()) payload.cert_id = form.cert_id.trim()
       if (form.dev_id.trim()) payload.dev_id = form.dev_id.trim()
-      if (form.category_id.trim()) payload.category_id = form.category_id.trim()
       if (form.fulfillment_policy_id.trim()) payload.fulfillment_policy_id = form.fulfillment_policy_id.trim()
       if (form.payment_policy_id.trim()) payload.payment_policy_id = form.payment_policy_id.trim()
       if (form.return_policy_id.trim()) payload.return_policy_id = form.return_policy_id.trim()
@@ -787,10 +822,6 @@ export function PlatformWorkspace() {
           <h1 className="mt-1 text-2xl font-semibold tracking-tight">店铺账号</h1>
           {/* <p className="mt-2 text-sm text-muted-foreground">上架前先确认目标平台、店铺授权和发布方式。</p> */}
         </div>
-        <Link href="/publishing" className="inline-flex items-center gap-1.5 rounded-md border px-3 py-2 text-sm hover:bg-muted">
-          前往多平台挂售
-          <ArrowRight className="size-4" />
-        </Link>
       </div>
       {error ? <p className="rounded-xl border p-6 text-sm text-destructive">{error}</p> : null}
       {loading ? (
@@ -842,7 +873,9 @@ export function PlatformWorkspace() {
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       {account.environment ? (
-                        <span className="rounded-md border px-2 py-1">{environmentLabel(account.environment)}</span>
+                        <span className="rounded-md border px-2 py-1">
+                          {environmentLabel(account.environment, account.platform_code)}
+                        </span>
                       ) : null}
                       <span className="rounded-md border px-2 py-1">{account.status === "enabled" ? "已启用" : "未启用"}</span>
                       <span
@@ -896,9 +929,9 @@ export function PlatformWorkspace() {
           <DialogHeader className="border-b p-5 pr-10 pb-4">
             <DialogTitle className="flex flex-wrap items-center gap-2">
               {detail?.shop_name ?? "店铺配置"}
-              {detail?.environment_label ? (
+              {detail?.environment_label || detail?.environment ? (
                 <span className="rounded-md border px-2 py-0.5 text-xs font-normal text-muted-foreground">
-                  {detail.environment_label}
+                  {environmentLabel(detail?.environment, detail?.platform.code) || detail?.environment_label}
                 </span>
               ) : null}
             </DialogTitle>
@@ -913,7 +946,10 @@ export function PlatformWorkspace() {
                   <h3 className="text-xs font-semibold text-muted-foreground">基础信息</h3>
                   <dl className="mt-2 grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
                     <DetailItem label="平台" value={detail.platform.name} />
-                    <DetailItem label="环境" value={detail.environment_label || "—"} />
+                    <DetailItem
+                      label="环境"
+                      value={environmentLabel(detail.environment, detail.platform.code) || detail.environment_label || "—"}
+                    />
                     <DetailItem label="店铺状态" value={detail.status === "enabled" ? "已启用" : "未启用"} />
                     <DetailItem label="连接状态" value={detail.health === "healthy" ? "连接正常" : "连接待检查"} />
                     <DetailItem label="市场" value={detail.market || "默认市场"} />
@@ -997,7 +1033,8 @@ export function PlatformWorkspace() {
                     loading={listingSetupLoading}
                     onDetect={detail.id ? () => void fetchEbayListingSetup(detail.id).then((row) => row && setDetailListingSetup(row)) : undefined}
                     onBootstrap={
-                      detail.id && canAuthorize
+                      // 创建沙箱政策仅限沙箱环境，生产店铺不展示
+                      detail.id && canAuthorize && detail.environment !== "production"
                         ? () =>
                             void bootstrapEbayPolicies(detail.id).then((row) => {
                               if (row) setDetailListingSetup(row)
@@ -1019,6 +1056,7 @@ export function PlatformWorkspace() {
                     <p className="mt-2 text-xs text-muted-foreground">暂无额外配置项。</p>
                   )}
                 </section>
+                {detail.platform.code === "fen95" ? <Fen95CallbackPanel /> : null}
               </>
             ) : null}
           </div>
@@ -1032,7 +1070,7 @@ export function PlatformWorkspace() {
             <DialogDescription>
               {editingId === null
                 ? "选择平台并填写运行环境与凭据，凭据将加密保存。"
-                : "凭据字段留空表示保持原值；eBay 环境变更后需要重新完成卖家授权。"}
+                : "凭据字段留空表示保持原值；eBay 环境变更后需要重新完成卖家授权；95分切换测试/生产环境会载入对应环境的 API 基址与凭据。"}
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={submitAccountForm} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
@@ -1068,20 +1106,22 @@ export function PlatformWorkspace() {
                   autoFocus
                 />
               </div>
-              {form.platform_code !== "fen95" ? (
-                <div className="space-y-2">
-                  <Label htmlFor="account-environment">运行环境</Label>
-                  <select
-                    id="account-environment"
-                    value={form.environment}
-                    onChange={(event) => switchEnvironment(event.target.value)}
-                    className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <option value="sandbox">沙箱环境（Sandbox）</option>
-                    <option value="production">生产环境（Production）</option>
-                  </select>
-                </div>
-              ) : null}
+              <div className="space-y-2">
+                <Label htmlFor="account-environment">运行环境</Label>
+                <select
+                  id="account-environment"
+                  value={form.environment}
+                  onChange={(event) => switchEnvironment(event.target.value)}
+                  className="h-9 w-full rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <option value="sandbox">
+                    {form.platform_code === "fen95" ? "测试环境（t1.95fenapp.com）" : "沙箱环境（Sandbox）"}
+                  </option>
+                  <option value="production">
+                    {form.platform_code === "fen95" ? "生产环境（www.95fenapp.com）" : "生产环境（Production）"}
+                  </option>
+                </select>
+              </div>
               <div className="space-y-2">
                 <Label htmlFor="account-external-id">外部店铺 ID</Label>
                 <Input
@@ -1136,10 +1176,15 @@ export function PlatformWorkspace() {
                     onChange={(event) => setForm((current) => ({ ...current, base_url: event.target.value }))}
                     placeholder={
                       form.platform_code === "fen95"
-                        ? "http://www.95fenapp.com"
+                        ? FEN95_BASE_URLS[form.environment] || "https://www.95fenapp.com"
                         : "http://127.0.0.1:5001/api/v1 或 https://<api-host>/api/v1"
                     }
                   />
+                  {form.platform_code === "fen95" ? (
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      切换测试/生产环境时自动填入对应 API 基址（测试：{FEN95_BASE_URLS.sandbox}，生产：{FEN95_BASE_URLS.production}），也可手动覆盖。
+                    </p>
+                  ) : null}
                 </div>
               )}
             </div>
@@ -1192,7 +1237,8 @@ export function PlatformWorkspace() {
                 canDetect={editAuthorized && editingId !== null && !environmentChanged}
                 onDetect={() => (editingId ? void fetchEbayListingSetup(editingId).then((row) => row && setListingSetup(row)) : undefined)}
                 onBootstrap={
-                  editingId && canAuthorize
+                  // 创建沙箱政策仅限沙箱环境，生产店铺不展示
+                  editingId && canAuthorize && form.environment !== "production"
                     ? () =>
                         void bootstrapEbayPolicies(editingId).then((row) => {
                           if (!row) return
@@ -1219,7 +1265,7 @@ export function PlatformWorkspace() {
                   <div className="space-y-2">
                     <Label htmlFor="account-token">
                       Token
-                      {maskedCredentials.token ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                      {savedCredentials.token ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
                     </Label>
                     <Input
                       id="account-token"
@@ -1231,7 +1277,7 @@ export function PlatformWorkspace() {
                   <div className="space-y-2">
                     <Label htmlFor="account-webhook-secret">
                       Webhook Secret（可选）
-                      {maskedCredentials.webhookSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                      {savedCredentials.webhookSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
                     </Label>
                     <Input
                       id="account-webhook-secret"
@@ -1247,7 +1293,7 @@ export function PlatformWorkspace() {
               <div className="rounded-lg border bg-muted/40 p-3">
                 <p className="text-xs font-medium">95分开放平台凭据</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  ERP 标识与 ERP 密钥由 95 分提供；商家标识与商家密钥通过商家入驻获取。
+                  ERP 标识与 ERP 密钥由 95 分提供；商家标识与商家密钥通过商家入驻获取。测试环境与生产环境分别保存 API 基址与凭据，切换环境后自动带入。
                   {editingId !== null ? "密钥留空表示不修改。" : ""}
                 </p>
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -1272,7 +1318,7 @@ export function PlatformWorkspace() {
                   <div className="space-y-2">
                     <Label htmlFor="account-erp-secret">
                       ERP 密钥
-                      {maskedCredentials.erpSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                      {savedCredentials.erpSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
                     </Label>
                     <Input
                       id="account-erp-secret"
@@ -1284,7 +1330,7 @@ export function PlatformWorkspace() {
                   <div className="space-y-2">
                     <Label htmlFor="account-merchant-secret">
                       商家密钥
-                      {maskedCredentials.merchantSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
+                      {savedCredentials.merchantSecret ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">已保存</span> : null}
                     </Label>
                     <Input
                       id="account-merchant-secret"
@@ -1296,6 +1342,7 @@ export function PlatformWorkspace() {
                 </div>
               </div>
             ) : null}
+            {form.platform_code === "fen95" ? <Fen95CallbackPanel /> : null}
             {editingId !== null && form.platform_code === "ebay" ? (
               <div className="rounded-lg border bg-muted/40 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1383,6 +1430,71 @@ function DetailItem({ label, value, mono }: { label: string; value: string; mono
   )
 }
 
+async function copyToClipboard(text: string, label = "内容") {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const textarea = document.createElement("textarea")
+      textarea.value = text
+      textarea.style.position = "fixed"
+      textarea.style.opacity = "0"
+      document.body.appendChild(textarea)
+      textarea.select()
+      document.execCommand("copy")
+      document.body.removeChild(textarea)
+    }
+    toast.success(`${label}已复制`)
+  } catch {
+    toast.error("复制失败，请手动复制")
+  }
+}
+
+function Fen95CallbackPanel() {
+  const allText = FEN95_CALLBACKS.map((item) => `${item.label}：${item.url}`).join("\n")
+  return (
+    <div className="rounded-lg border bg-muted/40 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs font-medium">回调通知配置</p>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="h-7 text-xs"
+          onClick={() => void copyToClipboard(allText, "回调通知配置")}
+        >
+          复制全部
+        </Button>
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">
+        在 95分开放平台按以下地址配置回调通知（POST）：
+      </p>
+      <ul className="mt-2 space-y-1.5">
+        {FEN95_CALLBACKS.map((item) => (
+          <li
+            key={item.url}
+            className="flex items-start justify-between gap-2 rounded-md border bg-background px-2.5 py-1.5"
+          >
+            <div className="min-w-0">
+              <p className="text-xs font-medium">{item.label}</p>
+              <p className="break-all font-mono text-[11px] text-muted-foreground">{item.url}</p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-7 shrink-0 px-2 text-xs"
+              onClick={() => void copyToClipboard(item.url, item.label)}
+            >
+              复制
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 const EBAY_POLICY_KEYS = [
   { formKey: "fulfillment_policy_id" as const, checkKey: "fulfillment_policy_id", policyKey: "fulfillment" as const, label: "配送（运费）政策" },
   { formKey: "payment_policy_id" as const, checkKey: "payment_policy_id", policyKey: "payment" as const, label: "付款政策" },
@@ -1426,7 +1538,7 @@ function EbayListingPolicyPanel({
       {setup?.fetch_error ? (
         <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">{setup.fetch_error}</p>
       ) : setup && ebayPoliciesConfigured(setup) && !setup.ready_for_listing ? (
-        <p className="mt-2 text-xs text-muted-foreground">付款/配送/退货政策已配置，请补充刊登类目 ID 后即可挂售。</p>
+        <p className="mt-2 text-xs text-muted-foreground">付款/配送/退货政策已保存，请点击「检测政策」与 eBay 远端核对。</p>
       ) : null}
       {setup ? (
         <div className="mt-2 space-y-2">
@@ -1443,7 +1555,7 @@ function EbayListingPolicyPanel({
             </span>
           </div>
           <dl className="grid gap-2 text-sm sm:grid-cols-2">
-            {["category_id", ...EBAY_POLICY_KEYS.map((row) => row.checkKey)].map((key) => {
+            {EBAY_POLICY_KEYS.map((row) => row.checkKey).map((key) => {
               const check = setup.checks[key]
               const status = ebayPolicyStatus(key, check)
               return (
@@ -1474,7 +1586,7 @@ function EbayListingPolicyForm({
   onDetect,
   onBootstrap,
 }: {
-  form: Pick<AccountFormState, "category_id" | "fulfillment_policy_id" | "payment_policy_id" | "return_policy_id">
+  form: Pick<AccountFormState, "fulfillment_policy_id" | "payment_policy_id" | "return_policy_id">
   setForm: React.Dispatch<React.SetStateAction<AccountFormState>>
   setup: EbayListingSetup | null
   loading: boolean
@@ -1522,8 +1634,8 @@ function EbayListingPolicyForm({
     <div className="rounded-lg border bg-muted/40 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <p className="text-xs font-medium">刊登政策与类目</p>
-          <p className="mt-1 text-xs text-muted-foreground">挂售前须配置付款、配送、退货政策；保存后写入店铺 config。</p>
+          <p className="text-xs font-medium">刊登政策</p>
+          <p className="mt-1 text-xs text-muted-foreground">挂售前须配置付款、配送、退货政策；类目在挂售时按商品选择。</p>
         </div>
         {canDetect ? (
           <div className="flex flex-wrap gap-2">
@@ -1545,7 +1657,7 @@ function EbayListingPolicyForm({
       {setup?.fetch_error ? (
         <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">{setup.fetch_error}</p>
       ) : setup && ebayPoliciesConfigured(setup) && !setup.ready_for_listing ? (
-        <p className="mt-2 text-xs text-muted-foreground">付款/配送/退货政策已配置，请补充刊登类目 ID 后即可挂售。</p>
+        <p className="mt-2 text-xs text-muted-foreground">付款/配送/退货政策已保存，请点击「检测并拉取」与 eBay 远端核对。</p>
       ) : null}
       {setup ? (
         <p className="mt-2 text-xs text-muted-foreground">
@@ -1554,15 +1666,6 @@ function EbayListingPolicyForm({
         </p>
       ) : null}
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
-        <div className="space-y-2 sm:col-span-2">
-          <Label htmlFor="account-category-id">刊登类目 ID</Label>
-          <Input
-            id="account-category-id"
-            value={form.category_id}
-            onChange={(event) => setForm((current) => ({ ...current, category_id: event.target.value }))}
-            placeholder="例如 169291"
-          />
-        </div>
         {renderPolicySelect("fulfillment_policy_id", "配送（运费）政策", setup?.policies.fulfillment ?? [])}
         {renderPolicySelect("payment_policy_id", "付款政策", setup?.policies.payment ?? [])}
         {renderPolicySelect("return_policy_id", "退货政策", setup?.policies.return ?? [])}

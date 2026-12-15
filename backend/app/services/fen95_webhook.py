@@ -49,6 +49,8 @@ ENVELOPE_EVENT_TYPES: dict[int, str] = {
     2: "fen95.buyer_paid",
     3: "fen95.buyer_cancel",
     4: "fen95.buyer_refund",
+    6: "fen95.goods_audit",
+    12: "fen95.listing_result",
     17: "fen95.aftersale_push",
     19: "fen95.aftersale_created",
     20: "fen95.buyer_address_changed",
@@ -117,6 +119,8 @@ def infer_event_type(body: dict[str, Any]) -> str:
         return "fen95.aftersale_created"
     if body.get("audit_status") is not None:
         return "fen95.goods_audit"
+    if body.get("result") is not None and body.get("shelves_time") is not None:
+        return "fen95.listing_result"
     if body.get("pay_time"):
         return "fen95.buyer_paid"
     if body.get("order_time"):
@@ -300,6 +304,7 @@ def find_fen95_account(erp_header: str | None, merchant_header: str | None) -> P
 
 
 def merge_callback_params(query: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
+    """合并 URL query 与回调消息体（辅助取字段用；验签只使用消息体参数）。"""
     merged: dict[str, Any] = {}
     for key, value in query.items():
         if value is not None:
@@ -310,26 +315,62 @@ def merge_callback_params(query: dict[str, str], body: dict[str, Any]) -> dict[s
     return merged
 
 
+def callback_sign_params(body: dict[str, Any]) -> dict[str, Any]:
+    """回调验签参数：仅回调消息体字段（含 _requestId），排除 token。
+
+    95分回调文档：URL 上的 timestamp 不参与签名，_requestId 参与签名；
+    消息体字段可能随业务增减，因此动态取全部字段参与验签。
+    """
+    params: dict[str, Any] = {}
+    for key, value in (body or {}).items():
+        if value is None:
+            continue
+        name = str(key)
+        if name == "token":
+            continue
+        params[name] = value
+    return params
+
+
+def callback_token(query: dict[str, str], body: dict[str, Any]) -> str:
+    return str((query or {}).get("token") or (body or {}).get("token") or "").strip()
+
+
+def callback_timestamp(query: dict[str, str], body: dict[str, Any]) -> Any:
+    raw = (query or {}).get("timestamp")
+    if raw not in (None, ""):
+        return raw
+    return (body or {}).get("timestamp")
+
+
 def verify_callback_signature(
     params: dict[str, Any],
     *,
     account: PlatformAccount,
+    token: str | None = None,
+    timestamp: Any = None,
 ) -> bool:
-    token = str(params.get("token") or "").strip()
+    """校验 95分回调签名。
+
+    params 只传入回调消息体参数（不含 URL 的 token/timestamp）；
+    token 缺省取 params["token"]，timestamp 仅用于时效校验、不参与签名。
+    """
+    expected_token = str(token if token is not None else (params or {}).get("token") or "").strip()
+    sign_params = {str(key): value for key, value in (params or {}).items() if str(key) != "token"}
     merchant_secret, erp_secret = _account_secrets(account)
-    if not verify_token(params, token, merchant_secret=merchant_secret, erp_secret=erp_secret):
+    if not verify_token(sign_params, expected_token, merchant_secret=merchant_secret, erp_secret=erp_secret):
         return False
-    timestamp_raw = params.get("timestamp")
+    timestamp_raw = timestamp if timestamp not in (None, "") else sign_params.get("timestamp")
     if timestamp_raw is None or str(timestamp_raw).strip() == "":
         return True
     try:
-        timestamp = int(timestamp_raw)
+        timestamp_value = int(timestamp_raw)
     except (TypeError, ValueError):
         return False
     skew = int(current_app.config.get("FEN95_WEBHOOK_TIMESTAMP_SKEW", DEFAULT_TIMESTAMP_SKEW))
     if skew <= 0:
         return True
-    return abs(int(time.time()) - timestamp) <= skew
+    return abs(int(time.time()) - timestamp_value) <= skew
 
 
 def _find_order(
@@ -459,15 +500,19 @@ def _notify_aftersale(account: PlatformAccount, order: Order, status: str, reaso
     )
 
 
-def _reconcile_listing_if_exists(account: PlatformAccount, goods_sn: str) -> bool:
+def _listing_for_goods_sn(account: PlatformAccount, goods_sn: str) -> PlatformProduct | None:
     if not goods_sn:
-        return False
-    listing = db.session.scalar(
+        return None
+    return db.session.scalar(
         select(PlatformProduct).where(
             PlatformProduct.account_id == account.id,
             PlatformProduct.external_listing_id == goods_sn,
         )
     )
+
+
+def _reconcile_listing_if_exists(account: PlatformAccount, goods_sn: str) -> bool:
+    listing = _listing_for_goods_sn(account, goods_sn)
     if listing is None:
         return False
     from app.services.publishing import reconcile_platform_product
@@ -476,11 +521,182 @@ def _reconcile_listing_if_exists(account: PlatformAccount, goods_sn: str) -> boo
     return True
 
 
+_FEN95_AUDIT_LABELS = {1: "审核通过", 2: "瑕疵通过", 3: "不通过"}
+
+
+def _append_listing_log(
+    listing: PlatformProduct,
+    *,
+    action: str,
+    external_id: str,
+    result: str,
+    error_category: str | None = None,
+    error: str | None = None,
+    request_snapshot: Any = None,
+    response_snapshot: Any = None,
+) -> None:
+    now = utcnow()
+    db.session.add(
+        PlatformProductLog(
+            platform_product_id=listing.id,
+            action=action,
+            idempotency_key=external_id[:128],
+            result=result,
+            error_category=error_category,
+            error=error[:1000] if error else None,
+            started_at=now,
+            finished_at=now,
+            request_snapshot=request_snapshot,
+            response_snapshot=response_snapshot,
+        )
+    )
+
+
+def _notify_fen95_listing_issue(
+    account: PlatformAccount,
+    listing: PlatformProduct,
+    *,
+    notice_type: str,
+    headline: str,
+    reason: str,
+    goods_sn: str,
+) -> None:
+    from app.services.notifications import notify
+
+    sku = db.session.get(ProductSku, listing.sku_id)
+    product = db.session.get(Product, sku.product_id) if sku is not None else None
+    title = product.title if product is not None else goods_sn
+    notify(
+        notice_type,
+        f"95分{headline}：{title}",
+        level="warning",
+        payload={
+            "link": "/publishing/records",
+            "platform": "95分",
+            "shop": account.shop_name,
+            "goods_sn": goods_sn,
+            "product_no": product.product_no if product is not None else "",
+            "sku_code": sku.sku_code if sku is not None else "",
+            "reason": (reason or "")[:500],
+        },
+    )
+
+
+def _apply_goods_audit(
+    account: PlatformAccount, payload: dict[str, Any], goods_sn: str
+) -> dict[str, Any]:
+    """事件 6 商品审核任务：不通过标记失败；通过/瑕疵通过以 goodsInfo 实际状态为准核对。"""
+    detail: dict[str, Any] = {"goods_sn": goods_sn, "matched": False, "reconciled": False}
+    listing = _listing_for_goods_sn(account, goods_sn)
+    if listing is None:
+        return detail
+    detail["matched"] = True
+    raw_status = payload.get("audit_status")
+    try:
+        audit_status = int(raw_status) if raw_status is not None else None
+    except (TypeError, ValueError):
+        audit_status = None
+    reason = str(payload.get("reason") or "").strip()
+    meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+    meta["fen95_audit"] = {
+        "status": audit_status,
+        "label": _FEN95_AUDIT_LABELS.get(audit_status, ""),
+        "reason": reason,
+        "retrieve_info": payload.get("retrieve_info"),
+        "received_at": utcnow().isoformat(),
+    }
+    listing.payload = meta
+    detail["audit_status"] = audit_status
+    if audit_status == 3:
+        listing.remote_status = "failed"
+        listing.last_synced_at = utcnow()
+        _append_listing_log(
+            listing,
+            action="goods_audit",
+            external_id=str(payload.get("_requestId") or f"goods_audit:{goods_sn}:{reason}"),
+            result="failed",
+            error_category="audit_rejected",
+            error=reason,
+            request_snapshot=payload,
+            response_snapshot={"remote_status": listing.remote_status},
+        )
+        _notify_fen95_listing_issue(
+            account,
+            listing,
+            notice_type="listing.audit_rejected",
+            headline="审核未通过",
+            reason=reason,
+            goods_sn=goods_sn,
+        )
+        db.session.commit()
+        detail["remote_status"] = listing.remote_status
+        return detail
+    db.session.commit()
+    detail["reconciled"] = _reconcile_listing_if_exists(account, goods_sn)
+    return detail
+
+
+def _apply_listing_result(
+    account: PlatformAccount, payload: dict[str, Any], goods_sn: str
+) -> dict[str, Any]:
+    """事件 12 订单上架结果：成功按 goodsInfo 核对为出售中；失败标记失败并通知。"""
+    detail: dict[str, Any] = {"goods_sn": goods_sn, "matched": False, "reconciled": False}
+    listing = _listing_for_goods_sn(account, goods_sn)
+    if listing is None:
+        return detail
+    detail["matched"] = True
+    raw_result = payload.get("result")
+    try:
+        result_code = int(raw_result) if raw_result is not None else None
+    except (TypeError, ValueError):
+        result_code = None
+    remark = str(payload.get("remark") or "").strip()
+    meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+    meta["fen95_listing_result"] = {
+        "result": result_code,
+        "remark": remark,
+        "shelves_time": payload.get("shelves_time"),
+        "received_at": utcnow().isoformat(),
+    }
+    listing.payload = meta
+    detail["result"] = result_code
+    if result_code == 2:
+        listing.remote_status = "failed"
+        listing.last_synced_at = utcnow()
+        _append_listing_log(
+            listing,
+            action="listing_result",
+            external_id=str(
+                payload.get("_requestId") or f"listing_result:{goods_sn}:{remark}"
+            ),
+            result="failed",
+            error_category="listing_failed",
+            error=remark or "95分订单上架失败",
+            request_snapshot=payload,
+            response_snapshot={"remote_status": listing.remote_status},
+        )
+        _notify_fen95_listing_issue(
+            account,
+            listing,
+            notice_type="listing.publish_failed",
+            headline="上架失败",
+            reason=remark or "订单上架失败",
+            goods_sn=goods_sn,
+        )
+        db.session.commit()
+        detail["remote_status"] = listing.remote_status
+        return detail
+    db.session.commit()
+    detail["reconciled"] = _reconcile_listing_if_exists(account, goods_sn)
+    return detail
+
+
 def _should_sync_order(event_type: str, body: dict[str, Any]) -> bool:
     if event_type in IGNORE_EVENT_TYPES or event_type in BARGAIN_EVENT_TYPES:
         return False
     if event_type in (
         "fen95.goods_audit",
+        "fen95.listing_result",
         "fen95.aftersale_push",
         "fen95.aftersale_created",
         "fen95.buyer_address_changed",
@@ -529,7 +745,12 @@ def _process_unit(account: PlatformAccount, unit: IdempotencyUnit) -> tuple[str,
         }
         return "processed", detail, None
     if event_type == "fen95.goods_audit" or payload.get("audit_status") is not None:
-        detail["reconciled"] = _reconcile_listing_if_exists(account, goods_sn)
+        detail["audit"] = _apply_goods_audit(account, payload, goods_sn)
+        detail["reconciled"] = bool(detail["audit"].get("reconciled"))
+        return "processed", detail, None
+    if event_type == "fen95.listing_result":
+        detail["listing_result"] = _apply_listing_result(account, payload, goods_sn)
+        detail["reconciled"] = bool(detail["listing_result"].get("reconciled"))
         return "processed", detail, None
     if event_type in BARGAIN_EVENT_TYPES:
         detail["bargain"] = True
@@ -589,6 +810,55 @@ def _load_or_create_webhook_event(
     return event, False
 
 
+def _record_rejected_webhook(
+    account: PlatformAccount,
+    *,
+    event_type: str,
+    payload: dict[str, Any],
+    error: str,
+) -> None:
+    """把验签/参数校验失败的回调也写入 webhook_events（status=rejected），便于追踪排查。"""
+    try:
+        body = payload if isinstance(payload, dict) else {}
+        request_id = str(body.get("_requestId") or body.get("requestId") or "").strip()
+        external_id = (
+            request_id[:128]
+            if request_id
+            else _stable_hash(
+                "rejected",
+                json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            )
+        )
+        existing = db.session.scalar(
+            select(WebhookEvent).where(
+                WebhookEvent.account_id == account.id,
+                WebhookEvent.external_event_id == external_id,
+            )
+        )
+        if existing is not None and existing.status in _IDEMPOTENCY_DONE:
+            return
+        if existing is None:
+            existing = WebhookEvent(
+                account_id=account.id,
+                external_event_id=external_id,
+                event_type=event_type[:64],
+                payload=body,
+                status="rejected",
+                error=error[:1000],
+                processed_at=utcnow(),
+            )
+            db.session.add(existing)
+        else:
+            existing.event_type = event_type[:64]
+            existing.payload = body
+            existing.status = "rejected"
+            existing.error = error[:1000]
+            existing.processed_at = utcnow()
+        db.session.commit()
+    except Exception:  # noqa: BLE001 - 记录失败不影响回调响应
+        db.session.rollback()
+
+
 def handle_fen95_webhook(
     *,
     headers: dict[str, str],
@@ -602,9 +872,19 @@ def handle_fen95_webhook(
     if account is None:
         return fen95_callback_response(status=90001, msg="未找到对应 95 分店铺", http_status=409)
 
-    params = merge_callback_params(query, body)
     if _webhook_verify_enabled(account):
-        if not verify_callback_signature(params, account=account):
+        if not verify_callback_signature(
+            callback_sign_params(body),
+            account=account,
+            token=callback_token(query, body),
+            timestamp=callback_timestamp(query, body),
+        ):
+            _record_rejected_webhook(
+                account,
+                event_type=infer_event_type(body),
+                payload=body,
+                error="签名校验失败",
+            )
             return fen95_callback_response(status=90001, msg="签名校验失败", http_status=401)
 
     normalized = normalize_callback_body(body)
@@ -811,12 +1091,23 @@ def handle_fen95_order_create_callback(
 
     goods_sn, order_time, order_type = _extract_order_create_fields(body)
     if not goods_sn:
+        _record_rejected_webhook(
+            account, event_type=ORDER_CREATE_EVENT_TYPE, payload=body, error="缺少 goods_sn"
+        )
         return fen95_callback_response(status=1, msg="缺少 goods_sn")
 
-    params = merge_callback_params(query, body)
-    if str(params.get("token") or "").strip():
+    token = callback_token(query, body)
+    if token:
         # 携带 token 时必须验签；未携带时跳过（下单回调文档未要求签名）
-        if not verify_callback_signature(params, account=account):
+        if not verify_callback_signature(
+            callback_sign_params(body),
+            account=account,
+            token=token,
+            timestamp=callback_timestamp(query, body),
+        ):
+            _record_rejected_webhook(
+                account, event_type=ORDER_CREATE_EVENT_TYPE, payload=body, error="签名校验失败"
+            )
             return fen95_callback_response(status=90001, msg="签名校验失败", http_status=401)
 
     external_id = order_create_event_id(goods_sn, order_time, order_type)
@@ -906,12 +1197,21 @@ def _process_order_sync_callback(
 
     goods_sn, _order_time, order_type = _extract_order_create_fields(body)
     if not goods_sn:
+        _record_rejected_webhook(account, event_type=event_type, payload=body, error="缺少 goods_sn")
         return fen95_callback_response(status=1, msg="缺少 goods_sn")
 
-    params = merge_callback_params(query, body)
-    if str(params.get("token") or "").strip():
+    token = callback_token(query, body)
+    if token:
         # 携带 token 时必须验签；未携带时跳过（支付/发货回调文档未要求签名）
-        if not verify_callback_signature(params, account=account):
+        if not verify_callback_signature(
+            callback_sign_params(body),
+            account=account,
+            token=token,
+            timestamp=callback_timestamp(query, body),
+        ):
+            _record_rejected_webhook(
+                account, event_type=event_type, payload=body, error="签名校验失败"
+            )
             return fen95_callback_response(status=90001, msg="签名校验失败", http_status=401)
 
     external_id = event_id_func(body, query)
@@ -1055,13 +1355,24 @@ def handle_fen95_aftersale_push_callback(
 
     goods_sn = str(body.get("goods_sn") or "").strip()
     if not goods_sn:
+        _record_rejected_webhook(
+            account, event_type=AFTERSALE_PUSH_EVENT_TYPE, payload=body, error="缺少 goods_sn"
+        )
         return fen95_callback_response(status=1, msg="缺少 goods_sn")
     goods_belong = str(body.get("goods_belong") or "").strip()
 
-    params = merge_callback_params(query, body)
-    if str(params.get("token") or "").strip():
+    token = callback_token(query, body)
+    if token:
         # 携带 token 时必须验签；未携带时跳过（售后推送文档未要求签名）
-        if not verify_callback_signature(params, account=account):
+        if not verify_callback_signature(
+            callback_sign_params(body),
+            account=account,
+            token=token,
+            timestamp=callback_timestamp(query, body),
+        ):
+            _record_rejected_webhook(
+                account, event_type=AFTERSALE_PUSH_EVENT_TYPE, payload=body, error="签名校验失败"
+            )
             return fen95_callback_response(status=90001, msg="签名校验失败", http_status=401)
 
     external_id = aftersale_push_event_id(body, query)
@@ -1182,6 +1493,65 @@ def _ensure_refund_records(account: PlatformAccount, goods_sn: str) -> int:
     return created
 
 
+def _order_cancellable_by_callback(order: Order, *, paid_only: bool) -> bool:
+    """回调确认的订单是否应被置为已取消：退款针对已支付单，取消针对未支付单。"""
+    if order.payment_status == "cancelled" or order.fulfillment_status in ("cancelled", "completed"):
+        return False
+    if paid_only:
+        return order.payment_status in ("paid", "partially_refunded")
+    return order.payment_status == "unpaid"
+
+
+def _cancel_latest_order_for_goods_sn(
+    account: PlatformAccount,
+    listing: PlatformProduct | None,
+    goods_sn: str,
+    *,
+    paid_only: bool,
+) -> list[int]:
+    """把该 goods_sn 最新一笔进行中的本地订单置为已取消并释放库存锁。
+
+    95分取消/退款后 getOrderList 可能不再返回该订单，或状态回退为待支付（未支付），
+    不能只依赖同步结果；回调本身已确认订单取消/退款，需按语义直接取消本地订单。
+    """
+    from app.services.inventory import reconcile_order_stock
+
+    if listing is not None and listing.sku_id is not None:
+        match = or_(
+            OrderItem.sku_id == int(listing.sku_id),
+            OrderItem.external_line_id.like(f"{goods_sn}-%"),
+        )
+    else:
+        match = OrderItem.external_line_id.like(f"{goods_sn}-%")
+    rows = db.session.scalars(
+        select(Order)
+        .join(OrderItem, OrderItem.order_id == Order.id)
+        .where(
+            Order.account_id == account.id,
+            Order.payment_status != "cancelled",
+            Order.fulfillment_status.notin_(("cancelled", "completed")),
+            match,
+        )
+        .order_by(Order.created_at.desc(), Order.id.desc())
+        .limit(20)
+    ).all()
+    seen: set[int] = set()
+    cancelled: list[int] = []
+    for order in rows:
+        if order.id in seen:
+            continue
+        seen.add(order.id)
+        if not _order_cancellable_by_callback(order, paid_only=paid_only):
+            continue
+        order.payment_status = "cancelled"
+        order.fulfillment_status = "cancelled"
+        db.session.flush()
+        reconcile_order_stock(order)
+        cancelled.append(int(order.id))
+        break
+    return cancelled
+
+
 def _process_order_release_callback(
     *,
     headers: dict[str, str],
@@ -1201,12 +1571,21 @@ def _process_order_release_callback(
 
     goods_sn, _order_time, order_type = _extract_order_create_fields(body)
     if not goods_sn:
+        _record_rejected_webhook(account, event_type=event_type, payload=body, error="缺少 goods_sn")
         return fen95_callback_response(status=1, msg="缺少 goods_sn")
 
-    params = merge_callback_params(query, body)
-    if str(params.get("token") or "").strip():
+    token = callback_token(query, body)
+    if token:
         # 携带 token 时必须验签；未携带时跳过（取消/退款回调文档未要求签名）
-        if not verify_callback_signature(params, account=account):
+        if not verify_callback_signature(
+            callback_sign_params(body),
+            account=account,
+            token=token,
+            timestamp=callback_timestamp(query, body),
+        ):
+            _record_rejected_webhook(
+                account, event_type=event_type, payload=body, error="签名校验失败"
+            )
             return fen95_callback_response(status=90001, msg="签名校验失败", http_status=401)
 
     external_id = event_id_func(body, query)
@@ -1223,17 +1602,20 @@ def _process_order_release_callback(
 
     try:
         stats = sync_fen95_orders_for_goods_sn(account, goods_sn)
-        released = 0
         listing = db.session.scalar(
             select(PlatformProduct).where(
                 PlatformProduct.account_id == account.id,
                 PlatformProduct.external_listing_id == goods_sn,
             )
         )
+        cancelled_orders = _cancel_latest_order_for_goods_sn(
+            account, listing, goods_sn, paid_only=collect_refunds
+        )
+        released = 0
         if listing is not None and listing.sku_id is not None:
             from app.services.inventory import release_all_callback_reserves
 
-            # 订单全部取消：释放此前下单回调落的匿名锁（订单行锁由 sync 的 reconcile 释放）
+            # 订单全部取消：释放此前下单回调落的匿名锁（订单行锁由 reconcile 释放）
             released = release_all_callback_reserves(int(listing.sku_id))
         refunds = _ensure_refund_records(account, goods_sn) if collect_refunds else 0
     except Exception as exc:  # noqa: BLE001 - 返回失败让 95分 重试
@@ -1262,6 +1644,7 @@ def _process_order_release_callback(
             "goods_sn": goods_sn,
             "order_type": order_type,
             "sync": stats,
+            "cancelled_orders": cancelled_orders,
             "released_callback_locks": released,
             "refund_records": refunds,
             "stock_pushes": pushed,
@@ -1358,9 +1741,17 @@ def _finalize_nested(node: Any) -> Any:
     return node
 
 
+def parse_callback_body(raw: Any) -> dict[str, Any]:
+    """解析 95分回调消息体：真实请求为 application/x-www-form-urlencoded（扁平键或
+    PHP 风格嵌套键），兼容 JSON 请求体；统一还原为嵌套结构供验签与业务处理。"""
+    if not isinstance(raw, dict):
+        return {}
+    return nest_form_params(raw)
+
+
 def nest_form_params(flat: dict[str, Any]) -> dict[str, Any]:
     """把 PHP 风格 a[b][0][c]=v 的扁平表单键还原成嵌套 dict/list。
-    95分审核回调以 form-urlencoded 提交，retrieve_info 为复杂嵌套对象。"""
+    95分回调以 form-urlencoded 提交，retrieve_info 等复杂字段为嵌套对象。"""
     root: dict[str, Any] = {}
     for raw_key, value in flat.items():
         if not isinstance(raw_key, str) or "[" not in raw_key:
@@ -1398,18 +1789,36 @@ def handle_fen95_audit_result_callback(
 
     goods_sn = str(body.get("goods_sn") or "").strip()
     if not goods_sn:
+        _record_rejected_webhook(
+            account, event_type=AUDIT_RESULT_EVENT_TYPE, payload=body, error="缺少 goods_sn"
+        )
         return fen95_callback_response(status=1, msg="缺少 goods_sn")
     try:
         audit_status = int(body.get("audit_status"))
     except (TypeError, ValueError):
+        _record_rejected_webhook(
+            account, event_type=AUDIT_RESULT_EVENT_TYPE, payload=body, error="audit_status 无效"
+        )
         return fen95_callback_response(status=1, msg="audit_status 无效")
     if audit_status not in AUDIT_STATUS_LABELS:
-        return fen95_callback_response(status=1, msg=f"audit_status 不支持：{audit_status}")
+        message = f"audit_status 不支持：{audit_status}"
+        _record_rejected_webhook(
+            account, event_type=AUDIT_RESULT_EVENT_TYPE, payload=body, error=message
+        )
+        return fen95_callback_response(status=1, msg=message)
 
-    params = merge_callback_params(query, body)
-    if str(params.get("token") or "").strip():
+    token = callback_token(query, body)
+    if token:
         # 携带 token 时必须验签；未携带时跳过（审核回调文档未要求签名）
-        if not verify_callback_signature(params, account=account):
+        if not verify_callback_signature(
+            callback_sign_params(body),
+            account=account,
+            token=token,
+            timestamp=callback_timestamp(query, body),
+        ):
+            _record_rejected_webhook(
+                account, event_type=AUDIT_RESULT_EVENT_TYPE, payload=body, error="签名校验失败"
+            )
             return fen95_callback_response(status=90001, msg="签名校验失败", http_status=401)
 
     external_id = audit_result_event_id(body, query)

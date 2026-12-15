@@ -642,7 +642,7 @@ CREATE TABLE IF NOT EXISTS platform_products (
     'draft', 'publishing', 'active', 'unpublishing', 'inactive', 'sold', 'failed', 'unknown'
   )),
   CONSTRAINT chk_platform_products_remote CHECK (remote_status IN (
-    'draft', 'publishing', 'active', 'unpublishing', 'inactive', 'sold', 'failed', 'unknown'
+    'draft', 'publishing', 'active', 'unpublishing', 'inactive', 'sold', 'ordered', 'failed', 'unknown'
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
@@ -1086,6 +1086,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.system.settings', '系统设置', 'menu'),
   ('menu.system.notifications', '通知管理', 'menu'),
   ('menu.system.traces', '接口追踪', 'menu'),
+  ('menu.system.webhooks', 'Webhook 回调', 'menu'),
   ('product.create', '新建商品', 'button'),
   ('product.update', '编辑商品', 'button'),
   ('product.archive', '归档商品', 'button'),
@@ -1202,6 +1203,7 @@ INSERT IGNORE INTO system_configs (config_key, `value`, description) VALUES
   ('page.default_size', CAST(20 AS JSON), '默认分页大小'),
   ('page.max_size', CAST(100 AS JSON), '最大分页大小'),
   ('fx.quote_currency', JSON_QUOTE('CNY'), '汇总销售额的报价币种，汇率写入 exchange_rates'),
+  ('fx.usd_cny_rate', CAST(7.2 AS JSON), 'eBay 挂售人民币转美元的汇率（1 USD = X CNY），exchange_rates 无数据时生效'),
   ('ai.recognition_timeout_seconds', CAST(60 AS JSON), '单次识别超时秒数'),
   ('site.name', JSON_QUOTE('商城运营'), '站点名称，显示在管理端品牌与登录页'),
   ('site.description', JSON_QUOTE('跨境商品采购、刊登与订单运营中枢'), '站点一句话描述'),

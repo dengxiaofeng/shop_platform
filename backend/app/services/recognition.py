@@ -760,6 +760,41 @@ def model_runtime() -> tuple[str, str]:
     return "mock", "recognition-v0"
 
 
+def _model_request_summary(body: dict[str, Any]) -> dict[str, Any]:
+    """模型请求摘要：不落完整提示词与图片 base64，仅记录关键参数与规模。"""
+    messages = body.get("messages") or []
+    images = 0
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            images += sum(1 for part in content if isinstance(part, dict) and part.get("type") == "image_url")
+    response_format = body.get("response_format")
+    return {
+        "model": body.get("model"),
+        "temperature": body.get("temperature"),
+        "max_tokens": body.get("max_tokens"),
+        "messages": len(messages),
+        "images": images,
+        "response_format": response_format.get("type") if isinstance(response_format, dict) else None,
+    }
+
+
+def _model_response_summary(parsed: dict[str, Any]) -> dict[str, Any]:
+    """模型响应摘要：用量令牌数与输出内容预览（截断）。"""
+    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+    content: Any = ""
+    try:
+        content = parsed["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        content = ""
+    if isinstance(content, list):
+        content = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return {
+        "usage": {key: usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens") if key in usage},
+        "content": str(content)[:800],
+    }
+
+
 def _post_chat(
     settings: dict[str, Any],
     body: dict[str, Any],
@@ -773,6 +808,32 @@ def _post_chat(
         "Authorization": f"Bearer {settings['api_key']}",
         "Content-Type": "application/json",
     }
+    # 接口追踪：模型调用同样落 api_traces（path 以 model:// 开头），成功与失败都记
+    from app.services.tracing import record_model_call
+
+    started = time.perf_counter()
+    provider = str(settings.get("provider") or "custom")
+    model_name = str(settings.get("name") or "")
+    request_summary = _model_request_summary(body)
+
+    def trace_call(
+        status: str,
+        status_code: int,
+        *,
+        error: str | None = None,
+        parsed: dict[str, Any] | None = None,
+    ) -> None:
+        record_model_call(
+            provider=provider,
+            model=model_name,
+            status=status,
+            status_code=status_code,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            request_summary=request_summary,
+            response_summary=_model_response_summary(parsed) if parsed is not None else None,
+            error=error,
+        )
+
     # 视觉识别请求耗时长，网络层偶发 TLS 断连（如 SSL EOF）或网关 5xx，自动退避重试
     attempts = max(1, max_attempts)
     raw: bytes | None = None
@@ -787,6 +848,7 @@ def _post_chat(
             if exc.code >= 500 and attempt < attempts - 1:
                 time.sleep(2 * (attempt + 1))
                 continue
+            trace_call("failed", exc.code, error=f"模型接口返回 {exc.code}：{detail[:180]}")
             raise ValueError(f"模型接口返回 {exc.code}：{detail[:180]}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             if attempt < attempts - 1:
@@ -801,15 +863,20 @@ def _post_chat(
             message = f"模型识别超时或无法连接（已重试 {attempts - 1} 次）"
             if detail:
                 message = f"{message}：{detail}"
+            trace_call("failed", 504, error=message)
             raise ValueError(message) from exc
     if raw is None:
+        trace_call("failed", 504, error="模型识别超时或无法连接")
         raise ValueError("模型识别超时或无法连接")
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
+        trace_call("failed", 502, error="模型接口返回无法解析")
         raise ValueError("模型接口返回无法解析") from exc
     if not isinstance(parsed, dict):
+        trace_call("failed", 502, error="模型接口返回无法解析")
         raise ValueError("模型接口返回无法解析")
+    trace_call("succeeded", 200, parsed=parsed)
     return parsed
 
 
