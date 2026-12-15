@@ -10,7 +10,7 @@ import { usePermissions } from "@/components/layout/permissions-context"
 import { BrandSearchSelect } from "@/components/layout/brand-search-select"
 import { BAG_CATEGORY_ROOT_CODE, CategorySearchSelect } from "@/components/layout/category-search-select"
 import {
-  CONDITION_OPTIONS,
+  EBAY_CONDITION_OPTIONS,
   ENTRY_TEXTAREA_CLASS,
   EntryChecklist,
 } from "@/components/layout/product-entry-ui"
@@ -270,7 +270,7 @@ export function ProductManualEntry() {
           <Field label="规格" htmlFor="manual-spec" className="md:col-span-2">
             <Input id="manual-spec" value={draft.specification} onChange={(event) => updateField("specification", event.target.value)} placeholder="尺寸、容量等可见规格" />
           </Field>
-          <Field label="成色等级" htmlFor="manual-condition">
+          <Field label="成色等级" htmlFor="manual-condition" hint="eBay Condition 标准成色">
             <FilterSelect
               id="manual-condition"
               label="成色等级"
@@ -279,11 +279,11 @@ export function ProductManualEntry() {
               className="w-full"
               options={[
                 { value: "", label: "选择成色" },
-                ...CONDITION_OPTIONS.map((grade) => ({ value: grade, label: grade })),
+                ...EBAY_CONDITION_OPTIONS.map((option) => ({ value: option.value, label: option.label })),
               ]}
             />
           </Field>
-          <Field label="瑕疵说明" htmlFor="manual-defects" className="md:col-span-2">
+          <Field label="瑕疵说明" htmlFor="manual-defects" className="md:col-span-2" hint="对应 eBay Condition Description（二手/配件成色刊登时使用）">
             <textarea
               id="manual-defects"
               value={draft.defects}

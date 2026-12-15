@@ -95,11 +95,32 @@ def fen95_category_biz_line(category_remote_id: int | None) -> str:
     return _CATEGORY_BIZ_LINE.get(int(category_remote_id), "")
 
 
-# 本地识别成色等级（S/A/B/C/D）→ 95分 成色 ID
+# 本地识别成色等级（S/A/B/C/D）与 eBay Condition 枚举 → 95分 成色 ID
 _FEN95_GRADE_QUALITY = {
-    "shoes_apparel": {"S": 20, "A": 80, "B": 80, "C": 80, "D": 80},
-    "bags_watches": {"S": 20, "A": 20, "B": 50, "C": 60, "D": 60},
-    "3c": {"S": 10, "A": 20, "B": 40, "C": 60, "D": 80},
+    "shoes_apparel": {
+        "S": 20, "A": 80, "B": 80, "C": 80, "D": 80,
+        "NEW": 20, "LIKE_NEW": 20, "NEW_OTHER": 20, "NEW_WITH_DEFECTS": 80,
+        "MANUFACTURER_REFURBISHED": 80, "CERTIFIED_REFURBISHED": 80, "EXCELLENT_REFURBISHED": 80,
+        "VERY_GOOD_REFURBISHED": 80, "GOOD_REFURBISHED": 80, "SELLER_REFURBISHED": 80,
+        "USED_EXCELLENT": 80, "USED_VERY_GOOD": 80, "USED_GOOD": 80,
+        "USED_ACCEPTABLE": 80, "FOR_PARTS_OR_NOT_WORKING": 80,
+    },
+    "bags_watches": {
+        "S": 20, "A": 20, "B": 50, "C": 60, "D": 60,
+        "NEW": 20, "LIKE_NEW": 20, "NEW_OTHER": 20, "NEW_WITH_DEFECTS": 50,
+        "MANUFACTURER_REFURBISHED": 50, "CERTIFIED_REFURBISHED": 50, "EXCELLENT_REFURBISHED": 50,
+        "VERY_GOOD_REFURBISHED": 50, "GOOD_REFURBISHED": 50, "SELLER_REFURBISHED": 50,
+        "USED_EXCELLENT": 50, "USED_VERY_GOOD": 50, "USED_GOOD": 60,
+        "USED_ACCEPTABLE": 60, "FOR_PARTS_OR_NOT_WORKING": 60,
+    },
+    "3c": {
+        "S": 10, "A": 20, "B": 40, "C": 60, "D": 80,
+        "NEW": 10, "LIKE_NEW": 20, "NEW_OTHER": 10, "NEW_WITH_DEFECTS": 40,
+        "MANUFACTURER_REFURBISHED": 40, "CERTIFIED_REFURBISHED": 40, "EXCELLENT_REFURBISHED": 40,
+        "VERY_GOOD_REFURBISHED": 40, "GOOD_REFURBISHED": 40, "SELLER_REFURBISHED": 40,
+        "USED_EXCELLENT": 20, "USED_VERY_GOOD": 40, "USED_GOOD": 40,
+        "USED_ACCEPTABLE": 60, "FOR_PARTS_OR_NOT_WORKING": 80,
+    },
 }
 # 本地成色文本（如「9.5新」）→ 95分 成色 ID（按业务线）
 _FEN95_TEXT_QUALITY = {
@@ -198,8 +219,9 @@ def match_quality_from_condition(biz_line: str, value: Any) -> int | None:
     if not text:
         return None
     grade = text.upper()
-    if grade in ("S", "A", "B", "C", "D"):
-        return _FEN95_GRADE_QUALITY.get(biz_line, {}).get(grade)
+    table = _FEN95_GRADE_QUALITY.get(biz_line, {})
+    if grade in table:
+        return table[grade]
     compact = text.replace(" ", "").replace("　", "").replace("．", ".")
     for pattern, quality_id in _FEN95_TEXT_QUALITY.get(biz_line, ()):
         if pattern in compact:

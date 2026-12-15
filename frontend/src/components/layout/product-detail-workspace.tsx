@@ -10,12 +10,14 @@ import { listingSyncFieldLabels } from "@/lib/listing-sync"
 import { readSession } from "@/lib/session"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { FilterSelect } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SearchableSelect } from "@/components/ui/searchable-select"
-import { BAG_CATEGORY_ROOT_CODE } from "@/components/layout/category-search-select"
-import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicDisplayEntries, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
 import { cn } from "@/lib/utils"
+import { BAG_CATEGORY_ROOT_CODE } from "@/components/layout/category-search-select"
+import { EBAY_CONDITION_OPTIONS, conditionLabel, resolveConditionOption } from "@/components/layout/product-entry-ui"
+import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicDisplayEntries, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
 
 type SourceImage = { url: string; label: string }
 type CatalogAttribute = { name: string; name_zh: string; local_field: string | null; local_field_label: string; values: { value: string; value_zh: string }[] }
@@ -122,8 +124,8 @@ type RecognitionPayload = {
   /** 类目动态属性的识别值：键为 eBay 属性名 */
   extra_aspects?: Record<string, string>
 }
-// 识别模型返回的成色等级 S/A/B/C/D，对应商品库录入的成色代号
-const recognitionConditionToEntry: Record<string, string> = { S: "N", A: "NS", B: "A", C: "B", D: "C" }
+// 识别模型返回的成色等级 S/A/B/C/D → eBay Condition 枚举
+const recognitionConditionToEntry: Record<string, string> = { S: "NEW", A: "LIKE_NEW", B: "USED_VERY_GOOD", C: "USED_GOOD", D: "USED_ACCEPTABLE" }
 
 function knownText(value: unknown) {
   if (value == null) return null
@@ -435,7 +437,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
       color: product.color || "",
       material: product.material || "",
       specification: product.specification || "",
-      conditionGrade: product.condition_grade || "",
+      conditionGrade: resolveConditionOption(product.condition_grade || product.condition),
       description: product.description || "",
       defects: defectText(product.defects),
       marketPrice: inputPrice(product.market_price),
@@ -767,9 +769,9 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
               {formField("商品标题", "title", "product-title", { wide: true })}
               <div><Label className="mb-1.5 block text-xs text-muted-foreground">品牌</Label><SearchableSelect value={form.brandId} selectedLabel={product.brand ?? ""} placeholder="选择品牌" loadOptions={loadBrandOptions} onValueChange={(value) => setForm((current) => ({ ...current, brandId: value }))} /></div>
               <div><Label className="mb-1.5 block text-xs text-muted-foreground">类目</Label><SearchableSelect value={form.categoryId} selectedLabel={product.category ?? ""} placeholder="选择类目" loadOptions={loadCategoryOptions} onValueChange={(value) => { if (value !== form.categoryId) setFen95PropertyValues({}); setForm((current) => ({ ...current, categoryId: value })) }} /></div>
-              {formField("成色", "conditionGrade", "product-condition")}
+              <div><Label htmlFor="product-condition" className="mb-1.5 block text-xs font-medium text-muted-foreground">成色 <span className="font-normal">eBay Condition</span></Label><FilterSelect id="product-condition" label="成色" value={form.conditionGrade} onValueChange={(value) => setForm((current) => ({ ...current, conditionGrade: value }))} className="w-full" options={[{ value: "", label: "选择成色" }, ...EBAY_CONDITION_OPTIONS.map((option) => ({ value: option.value, label: option.label }))]} /></div>
             </> : <>
-              {showField("商品标题", product.title, true)}{showField("品牌", product.brand)}{showField("类目", product.category)}{showField("成色", product.condition_grade || product.condition)}
+              {showField("商品标题", product.title, true)}{showField("品牌", product.brand)}{showField("类目", product.category)}{showField("成色", conditionLabel(product.condition_grade || product.condition))}
             </>}
           </dl>
         </Section>
@@ -795,7 +797,19 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
           </div>
           {aspectTab === "ebay" ? (
             <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-              {catalogAttributes.map((row) => <div key={row.name} className="min-w-0">{editing ? <><Label className="mb-1.5 block text-xs text-muted-foreground">{row.name_zh || row.local_field_label || row.name}</Label><SearchableSelect value={String(attributeValue(row) || "")} selectedLabel={translatedValue(row, attributeValue(row))} placeholder={`选择或输入${row.name_zh || row.name}`} allowCustom loadOptions={(query) => loadAspectOptions(row, query)} onValueChange={(value) => { const local = localAttributeFields.find((item) => item.key === row.local_field); if (local) setForm((current) => ({ ...current, [local.key]: value })); else setExtraAspects((current) => ({ ...current, [row.name]: value })) }} /></> : <Field label={row.name_zh || row.local_field_label || row.name} value={translatedValue(row, attributeValue(row))} />}</div>)}
+              {catalogAttributes.map((row) => {
+                const setValue = (value: string) => {
+                  const local = localAttributeFields.find((item) => item.key === row.local_field)
+                  if (local) setForm((current) => ({ ...current, [local.key]: value }))
+                  else setExtraAspects((current) => ({ ...current, [row.name]: value }))
+                }
+                return <div key={row.name} className="min-w-0">
+                  {editing ? <>
+                    <Label className="mb-1.5 block text-xs text-muted-foreground">{row.name_zh || row.local_field_label || row.name}</Label>
+                    {row.values.length ? <SearchableSelect value={String(attributeValue(row) || "")} selectedLabel={translatedValue(row, attributeValue(row))} placeholder={`选择或输入${row.name_zh || row.name}`} allowCustom loadOptions={(query) => loadAspectOptions(row, query)} onValueChange={setValue} /> : <Input value={String(attributeValue(row) || "")} placeholder={`输入${row.name_zh || row.name}`} onChange={(event) => setValue(event.target.value)} />}
+                  </> : <Field label={row.name_zh || row.local_field_label || row.name} value={translatedValue(row, attributeValue(row))} />}
+                </div>
+              })}
               {localAttributeFields.filter((item) => !mappedFields.has(item.key) && (editing || item.key !== "series")).map((item) => editing ? formField(item.label, item.key, `product-${item.key}`) : <Field key={item.key} label={item.label} value={product[item.productKey]} />)}
               {!editing && attributes.filter((item) => !catalogNames.has(item.label)).slice(0, 24).map((item, index) => <Field key={`${item.label}-${index}`} label={item.label} value={item.value} />)}
             </div>
@@ -808,7 +822,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <Fen95PublicFieldItems values={fen95Public} onChange={setFen95Public} qualities={fen95Qualities} idPrefix="product-detail" />
-                  {fen95Attributes.map((row) => <div key={row.id} className="min-w-0"><Label className="mb-1.5 block text-xs text-muted-foreground">{row.name}{row.is_required === 1 ? <span className="ml-0.5 text-red-500">*</span> : null}<span className="ml-1 text-[10px] font-normal">{row.property_type === 0 ? "销售属性" : "基础属性"}</span></Label><SearchableSelect value={fen95PropertyValues[String(row.id)] ?? ""} placeholder={`选择或输入${row.name}`} allowCustom loadOptions={loadFen95PropertyOptions(row)} onValueChange={(value) => setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: value }))} /></div>)}
+                  {fen95Attributes.map((row) => <div key={row.id} className="min-w-0"><Label className="mb-1.5 block text-xs text-muted-foreground">{row.name}{row.is_required === 1 ? <span className="ml-0.5 text-red-500">*</span> : null}<span className="ml-1 text-[10px] font-normal">{row.property_type === 0 ? "销售属性" : "基础属性"}</span></Label>{row.value_options.length ? <SearchableSelect value={fen95PropertyValues[String(row.id)] ?? ""} placeholder={`选择或输入${row.name}`} allowCustom loadOptions={loadFen95PropertyOptions(row)} onValueChange={(value) => setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: value }))} /> : <Input value={fen95PropertyValues[String(row.id)] ?? ""} placeholder={`输入${row.name}`} onChange={(event) => setFen95PropertyValues((current) => ({ ...current, [String(row.id)]: event.target.value }))} />}</div>)}
                   {fen95ExtraRows.map((row) => <div key={row.id} className="min-w-0"><Label className="mb-1.5 block text-xs text-muted-foreground">属性 {row.id}</Label><Input value={fen95PropertyValues[row.id] ?? ""} onChange={(event) => setFen95PropertyValues((current) => ({ ...current, [row.id]: event.target.value }))} /></div>)}
                 </div>
                 {fen95Attributes.length || fen95ExtraRows.length ? (
@@ -842,7 +856,7 @@ export function ProductDetailWorkspace({ productId }: { productId: number }) {
         </Section>
         <Section title="成色与描述" description="商品描述、瑕疵和随附信息">
           <dl className="grid gap-4 sm:grid-cols-2">
-            {editing ? <>{formField("商品描述", "description", "product-description", { wide: true, multiline: true })}{formField("瑕疵说明", "defects", "product-defects", { wide: true, multiline: true })}</> : <>{showField("商品描述", product.description, true)}{showField("瑕疵说明", product.defects, true)}</>}
+            {editing ? <>{formField("商品描述", "description", "product-description", { wide: true, multiline: true })}{formField("瑕疵说明（eBay Condition Description）", "defects", "product-defects", { wide: true, multiline: true })}</> : <>{showField("商品描述", product.description, true)}{showField("瑕疵说明", product.defects, true)}</>}
             {showField("随附附件", product.accessories)}{showField("维修 / 处理记录", product.maintenance)}{showField("鉴定日期", product.inspected_at?.slice(0, 10))}{showField("鉴定详情", product.inspection_details)}
           </dl>
         </Section>

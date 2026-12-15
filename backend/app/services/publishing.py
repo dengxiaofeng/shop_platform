@@ -72,6 +72,72 @@ SALES_CHANNELS = ("wechat_mp", "fen95", "ebay", "hongbulin")
 
 _REMOTE_STATUSES = {"draft", "publishing", "active", "unpublishing", "inactive", "sold", "ordered", "failed", "unknown"}
 
+# eBay Inventory API 标准成色（Condition）枚举；Condition Description 仅二手/零件成色支持
+EBAY_CONDITION_VALUES = frozenset({
+    "NEW",
+    "LIKE_NEW",
+    "NEW_OTHER",
+    "NEW_WITH_DEFECTS",
+    "MANUFACTURER_REFURBISHED",
+    "CERTIFIED_REFURBISHED",
+    "EXCELLENT_REFURBISHED",
+    "VERY_GOOD_REFURBISHED",
+    "GOOD_REFURBISHED",
+    "SELLER_REFURBISHED",
+    "USED_EXCELLENT",
+    "USED_VERY_GOOD",
+    "USED_GOOD",
+    "USED_ACCEPTABLE",
+    "FOR_PARTS_OR_NOT_WORKING",
+})
+EBAY_CONDITION_DESCRIPTION_ALLOWED = frozenset({
+    "USED_EXCELLENT",
+    "USED_VERY_GOOD",
+    "USED_GOOD",
+    "USED_ACCEPTABLE",
+    "FOR_PARTS_OR_NOT_WORKING",
+})
+# 旧本地成色（N/NS/S/A/AB/B/BC/C）及 AI 识别等级（S/A/B/C/D）→ eBay Condition
+_LOCAL_CONDITION_TO_EBAY = {
+    "N": "NEW",
+    "NS": "LIKE_NEW",
+    "S": "USED_EXCELLENT",
+    "A": "USED_VERY_GOOD",
+    "AB": "USED_GOOD",
+    "B": "USED_GOOD",
+    "BC": "USED_ACCEPTABLE",
+    "C": "USED_ACCEPTABLE",
+    "D": "USED_ACCEPTABLE",
+}
+# eBay Condition → 小程序 0-10 成色分
+_EBAY_CONDITION_WECHAT_SCORE = {
+    "NEW": 10.0,
+    "NEW_OTHER": 10.0,
+    "LIKE_NEW": 9.9,
+    "NEW_WITH_DEFECTS": 9.5,
+    "MANUFACTURER_REFURBISHED": 9.5,
+    "CERTIFIED_REFURBISHED": 9.5,
+    "EXCELLENT_REFURBISHED": 9.5,
+    "VERY_GOOD_REFURBISHED": 9.0,
+    "GOOD_REFURBISHED": 8.5,
+    "SELLER_REFURBISHED": 8.5,
+    "USED_EXCELLENT": 9.5,
+    "USED_VERY_GOOD": 9.0,
+    "USED_GOOD": 8.5,
+    "USED_ACCEPTABLE": 7.5,
+    "FOR_PARTS_OR_NOT_WORKING": 5.0,
+}
+
+
+def resolve_ebay_condition(value: Any) -> str | None:
+    """把 eBay Condition 枚举或旧本地成色代号归一为 eBay Condition；无法识别返回 None。"""
+    text = str(value or "").strip().upper()
+    if not text:
+        return None
+    if text in EBAY_CONDITION_VALUES:
+        return text
+    return _LOCAL_CONDITION_TO_EBAY.get(text)
+
 
 def normalize_remote_status(value: Any) -> str:
     """把各平台返回的状态归一化为数据库 remote_status 允许的取值。"""
@@ -100,6 +166,7 @@ LISTING_SYNC_FIELDS: dict[str, frozenset[str]] = {
             "condition_grade",
             "material",
             "specification",
+            "defects",
             "sale_price",
             "images",
             "ebay_aspects",
@@ -364,6 +431,12 @@ def _wechat_mp_condition(product: Product, override: Any = None) -> float | None
     text = str(raw or "").strip()
     if not text:
         return None
+    upper = text.upper()
+    if upper in EBAY_CONDITION_VALUES:
+        return _EBAY_CONDITION_WECHAT_SCORE.get(upper)
+    legacy = _LOCAL_CONDITION_TO_EBAY.get(upper)
+    if legacy:
+        return _EBAY_CONDITION_WECHAT_SCORE.get(legacy)
     matched = re.search(r"\d+(?:\.\d+)?", text)
     if matched is None:
         return None
@@ -805,6 +878,29 @@ def _merge_ebay_fields(fields: dict[str, Any] | None, product: Product) -> dict[
     return extra
 
 
+def _ebay_condition_description(product: Product, extra: dict[str, Any], condition: str) -> str | None:
+    """瑕疵说明 → eBay Condition Description（仅二手/零件成色适用；中文用 AI 翻译为英文）。"""
+    if condition not in EBAY_CONDITION_DESCRIPTION_ALLOWED:
+        return None
+    raw = extra.get("condition_description")
+    text = str(raw if raw not in (None, "") else (getattr(product, "defects", None) or "")).strip()
+    if not text:
+        return None
+    from app.adapters.ebay import contains_cjk
+    from app.services.listing_description_template import strip_html_text
+
+    if contains_cjk(text):
+        try:
+            from app.services.listing_translation import translate_texts
+
+            text = translate_texts([text]).get(text) or ""
+        except Exception:  # noqa: BLE001 - AI 未启用或翻译失败时不下发中文 conditionDescription
+            logger.info("eBay Condition Description 翻译失败，已跳过下发", exc_info=True)
+            text = ""
+    text = strip_html_text(text).strip()
+    return text[:1000] or None
+
+
 def _ebay_category_from_mapping(product: Product, marketplace_id: str) -> dict[str, Any] | None:
     """本地类目映射表 → eBay 类目（本地类目映射在类目管理页维护）。"""
     if not product.category_id or not marketplace_id:
@@ -914,6 +1010,14 @@ def build_ebay_listing_payload(
         if _cfg(policy_key) in (None, ""):
             raise PublishingError(f"eBay 上架需要 {policy_key}（店铺 config 或 ebay 字段）")
 
+    condition = (
+        resolve_ebay_condition(extra.get("condition"))
+        or resolve_ebay_condition(getattr(product, "condition_grade", None))
+        or resolve_ebay_condition(config.get("condition"))
+        or "USED_EXCELLENT"
+    )
+    condition_description = _ebay_condition_description(product, extra, condition)
+
     return {
         "title_en": title_en[:80],
         "description_en": description_en[:5000],
@@ -933,7 +1037,8 @@ def build_ebay_listing_payload(
         "fulfillment_policy_id": str(_cfg("fulfillment_policy_id")),
         "payment_policy_id": str(_cfg("payment_policy_id")),
         "return_policy_id": str(_cfg("return_policy_id")),
-        "condition": str(_cfg("condition") or "USED_EXCELLENT"),
+        "condition": condition,
+        "condition_description": condition_description,
         "marketplace_id": marketplace_id or None,
         "merchant_location_key": _cfg("merchant_location_key"),
         "inventory_location": extra.get("inventory_location") or config.get("inventory_location"),
@@ -1290,9 +1395,9 @@ def unpublish_platform_product(listing_id: int, *, actor_id: int | None = None) 
 
 
 _FEN95_EDITABLE_REMOTE = {"inactive", "delisted"}
-# 提交修改/重新上架后的 95分 异步处理或内审窗口：期间定时核对不得覆盖本地状态
+# 95分提交/修改后进入「待上架」审核（约 24 小时）：期间定时核对不得覆盖本地状态
 _FEN95_AUDIT_PENDING_KEY = "fen95_audit_pending_at"
-_FEN95_AUDIT_PENDING_TTL = timedelta(minutes=30)
+_FEN95_AUDIT_PENDING_TTL = timedelta(hours=24)
 
 
 def _fen95_mark_audit_pending(meta: dict[str, Any], now: datetime) -> None:
@@ -1631,6 +1736,7 @@ def reconcile_platform_product(listing_id: int) -> PlatformProduct:
             }
             listing.payload = meta
         audit = meta.get("fen95_audit") if isinstance(meta.get("fen95_audit"), dict) else {}
+        local_approved = audit.get("status") in (1, "1")
         if listing.remote_status == "failed" and str(audit.get("status") or "") in {"2", "3"}:
             # 审核不通过/退回修改：95分 goodsInfo 可能仍显示在售，不能被定时核对覆盖为 active
             listing.last_synced_at = now
@@ -1657,10 +1763,13 @@ def reconcile_platform_product(listing_id: int) -> PlatformProduct:
             return listing
         if (
             audit_code == 0
-            and remote_status not in ("active", "sold")
-            and listing.remote_status in {"publishing", "pending", "unknown"}
+            and not local_approved
+            and remote_status not in ("sold", "ordered")
+            and str(listing.desired_status or "active").lower() != "inactive"
         ):
-            # 3.3 待审核：保持挂售中（内审期间远端可能显示待定/已下架）
+            # 3.3 待审核：95分 App 显示待上架，审核通过前保持挂售中（待审核）；
+            # 期间 goodsInfo 可能返回待上架/出售中/已下架，均不能提前标为已上架。
+            # 若 webhook 已通知审核通过（local_approved），忽略远端旧值 0，避免回退为待审核
             meta["fen95_audit"] = {
                 "status": 0,
                 "key": audit_info["key"],
@@ -1676,10 +1785,18 @@ def reconcile_platform_product(listing_id: int) -> PlatformProduct:
             listing.last_synced_at = now
             db.session.commit()
             return listing
+        if audit_code == 1:
+            # 3.3 审核通过：清除待审核快照与 pending 标记，按远端商品状态（出售中）更新
+            pending_audit = meta.get("fen95_audit")
+            if isinstance(pending_audit, dict) and pending_audit.get("status") in (0, "0"):
+                meta.pop("fen95_audit", None)
+            meta.pop(_FEN95_AUDIT_PENDING_KEY, None)
+            listing.payload = meta
         pending_at = _fen95_audit_pending_at(meta)
         if pending_at is not None:
-            if remote_status != "active" and now - pending_at <= _FEN95_AUDIT_PENDING_TTL:
-                # 异步处理/内审尚未完成（过程中查询可能是下架状态）：保持提交后的状态
+            if remote_status not in ("sold", "ordered") and now - pending_at <= _FEN95_AUDIT_PENDING_TTL:
+                # 提交后 95分 App 显示待上架，约 24 小时审核通过前保持提交后的状态，
+                # 即使 goodsInfo 返回出售中也不能提前标为已上架
                 listing.last_synced_at = now
                 db.session.commit()
                 return listing

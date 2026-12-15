@@ -258,15 +258,15 @@ def test_reconcile_keeps_publishing_during_pending_window():
     assert mock_db.session.add.call_count == 0
 
 
-def test_reconcile_active_clears_pending_marker():
-    listing, account, platform = _reconcile_subjects(
-        "publishing", {_FEN95_AUDIT_PENDING_KEY: utcnow().isoformat()}
-    )
+def test_reconcile_keeps_publishing_in_pending_window_even_if_remote_active():
+    pending_meta = {_FEN95_AUDIT_PENDING_KEY: utcnow().isoformat()}
+    listing, account, platform = _reconcile_subjects("publishing", dict(pending_meta))
     adapter = MagicMock()
     adapter.get_product_status.return_value = {"success": True, "remote_status": "active"}
     result, _mock_db = _run_reconcile(listing, account, platform, adapter)
-    assert result.remote_status == "active"
-    assert _FEN95_AUDIT_PENDING_KEY not in result.payload
+    # 审核约 24 小时，收到审核通过（审核状态=1 或回调）前不因 goodsInfo 出售中提前变为已上架
+    assert result.remote_status == "publishing"
+    assert result.payload.get(_FEN95_AUDIT_PENDING_KEY) == pending_meta[_FEN95_AUDIT_PENDING_KEY]
 
 
 def test_reconcile_expired_pending_accepts_remote_inactive():
@@ -486,6 +486,80 @@ def test_reconcile_keeps_publishing_for_remote_audit_pending():
     assert audit["status"] == 0
     assert audit["key"] == "pending"
     assert audit["label"] == "待审核"
+
+
+def test_reconcile_keeps_publishing_when_audit_pending_even_if_remote_active():
+    # 95分提交后 App 显示「待上架」：审核通过前即使 goodsInfo 返回出售中也不能标为已上架
+    listing, account, platform = _reconcile_subjects(
+        "publishing", {_FEN95_AUDIT_PENDING_KEY: utcnow().isoformat()}
+    )
+    adapter = MagicMock()
+    adapter.get_product_status.return_value = {
+        "success": True,
+        "remote_status": "active",
+        "data": {"goods_info_status": 2, "product_status": 0, "audit_status": 0},
+    }
+    result, _mock_db = _run_reconcile(listing, account, platform, adapter)
+    assert result.remote_status == "publishing"
+    audit = result.payload["fen95_audit"]
+    assert (audit["status"], audit["key"], audit["label"]) == (0, "pending", "待审核")
+    assert _FEN95_AUDIT_PENDING_KEY not in result.payload
+    snapshot = result.payload["fen95_remote_status"]
+    assert snapshot["goods_info_status"] == 2
+    assert snapshot["audit_status"] == 0
+
+
+def test_reconcile_promotes_active_after_audit_approved():
+    listing, account, platform = _reconcile_subjects(
+        "publishing",
+        {
+            _FEN95_AUDIT_PENDING_KEY: utcnow().isoformat(),
+            "fen95_audit": {"status": 0, "key": "pending", "label": "待审核", "source": "order_list"},
+        },
+    )
+    adapter = MagicMock()
+    adapter.get_product_status.return_value = {
+        "success": True,
+        "remote_status": "active",
+        "data": {"goods_info_status": 2, "product_status": 0, "audit_status": 1},
+    }
+    result, _mock_db = _run_reconcile(listing, account, platform, adapter)
+    assert result.remote_status == "active"
+    assert "fen95_audit" not in result.payload
+    assert _FEN95_AUDIT_PENDING_KEY not in result.payload
+    assert result.payload["fen95_remote_status"]["audit_status"] == 1
+
+
+def test_reconcile_promotes_publishing_after_webhook_approved_with_stale_audit_zero():
+    # webhook 已通知审核通过，但远端 getOrderList 仍返回旧的 audit_status=0，不能被回退为待审核
+    listing, account, platform = _reconcile_subjects(
+        "publishing",
+        {"fen95_audit": {"status": 1, "key": "approved", "label": "审核通过", "source": "goods_audit"}},
+    )
+    adapter = MagicMock()
+    adapter.get_product_status.return_value = {
+        "success": True,
+        "remote_status": "active",
+        "data": {"goods_info_status": 2, "product_status": 0, "audit_status": 0},
+    }
+    result, _mock_db = _run_reconcile(listing, account, platform, adapter)
+    assert result.remote_status == "active"
+    audit = result.payload["fen95_audit"]
+    assert (audit["status"], audit["key"], audit["label"]) == (1, "approved", "审核通过")
+
+
+def test_reconcile_keeps_inactive_when_desired_inactive_and_audit_pending():
+    listing, account, platform = _reconcile_subjects("inactive", {})
+    listing.desired_status = "inactive"
+    adapter = MagicMock()
+    adapter.get_product_status.return_value = {
+        "success": True,
+        "remote_status": "inactive",
+        "data": {"goods_info_status": 4, "product_status": 2, "audit_status": 0},
+    }
+    result, _mock_db = _run_reconcile(listing, account, platform, adapter)
+    assert result.remote_status == "inactive"
+    assert _fen95_listing_editable(result) == (True, "已下架")
 
 
 def test_reconcile_keeps_inactive_when_remote_delisted_with_audit_rejected():

@@ -1369,26 +1369,26 @@ export function PlatformWorkspace() {
               <div className="rounded-lg border bg-muted/40 p-3">
                 <p className="text-xs font-medium">95分开放平台凭据</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  ERP 标识与 ERP 密钥由 95 分提供；商家标识与商家密钥通过商家入驻获取。测试环境与生产环境分别保存 API 基址与凭据，切换环境后自动带入。
+                  ERP 标识（平台标识，header: fen95-external-third-erp-name，如 sansheji）与 ERP 密钥由 95 分提供；商家标识（平台商户应用标识，header: fen95-external-third，如 155702090079932503）与商家密钥通过商家入驻绑定平台后获取。测试环境与生产环境分别保存 API 基址与凭据，切换环境后自动带入。
                   {editingId !== null ? "密钥留空表示不修改。" : ""}
                 </p>
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
                   <div className="space-y-2">
-                    <Label htmlFor="account-erp-header">ERP 标识</Label>
+                    <Label htmlFor="account-erp-header">ERP 标识（平台标识）</Label>
                     <Input
                       id="account-erp-header"
                       value={form.erp_header_name}
                       onChange={(event) => setForm((current) => ({ ...current, erp_header_name: event.target.value }))}
-                      placeholder="例如 sansheji"
+                      placeholder="平台标识，例如 sansheji"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="account-merchant-header">商家标识</Label>
+                    <Label htmlFor="account-merchant-header">商家标识（商户应用标识）</Label>
                     <Input
                       id="account-merchant-header"
                       value={form.merchant_header_name}
                       onChange={(event) => setForm((current) => ({ ...current, merchant_header_name: event.target.value }))}
-                      placeholder="商家入驻后由 95 分下发"
+                      placeholder="平台商户应用标识，入驻返回"
                     />
                   </div>
                   <div className="space-y-2">

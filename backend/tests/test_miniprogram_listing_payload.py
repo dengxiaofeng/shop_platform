@@ -126,7 +126,18 @@ def test_build_wechat_mp_payload_rejects_zero_price():
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("95新", 9.5), ("9.5成新", 9.5), ("99成新", 9.9), ("9", 9.0), ("A级", None), ("", None)],
+    [
+        ("95新", 9.5),
+        ("9.5成新", 9.5),
+        ("99成新", 9.9),
+        ("9", 9.0),
+        ("USED_EXCELLENT", 9.5),
+        ("USED_GOOD", 8.5),
+        ("NEW", 10.0),
+        ("B", 8.5),
+        ("A级", None),
+        ("", None),
+    ],
 )
 def test_wechat_mp_condition_parsing(text, expected):
     product = SimpleNamespace(condition_grade=text, attributes={})

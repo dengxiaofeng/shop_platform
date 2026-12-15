@@ -41,11 +41,11 @@ export type Fen95PublicApi = {
 }
 
 export const FEN95_PUBLIC_TEXT_FIELDS = [
-  { key: "size", label: "尺码 size", placeholder: "如 均码 / 35 / 38.5", maxLength: 128, multiline: false },
-  { key: "parts", label: "配件 parts", placeholder: "如 防尘袋、肩带", maxLength: 32, multiline: false },
-  { key: "code", label: "货号 code", placeholder: "自动生成 N 开头货号，可修改", maxLength: 64, multiline: false },
-  { key: "remark", label: "卖家说明 remark", placeholder: "给买家的补充说明，可多行输入", maxLength: 64, multiline: true },
-  { key: "flaw_desc", label: "瑕疵信息 flaw_desc", placeholder: "如 内衬轻微磨损，可多行描述", maxLength: 64, multiline: true },
+  { key: "size", label: "尺码", placeholder: "如 均码 / 35 / 38.5", maxLength: 128, multiline: false },
+  { key: "parts", label: "配件", placeholder: "如 防尘袋、肩带", maxLength: 32, multiline: false },
+  { key: "code", label: "货号", placeholder: "自动生成 N 开头货号，可修改", maxLength: 64, multiline: false },
+  { key: "remark", label: "卖家说明", placeholder: "给买家的补充说明，可多行输入", maxLength: 64, multiline: true },
+  { key: "flaw_desc", label: "瑕疵信息", placeholder: "如 内衬轻微磨损，可多行描述", maxLength: 64, multiline: true },
 ] as const
 
 const MAX_FLAW_IMAGES = 15

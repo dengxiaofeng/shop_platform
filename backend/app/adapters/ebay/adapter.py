@@ -39,6 +39,14 @@ _ASPECT_DEFAULTS = {
     "Type": "Handbag",
 }
 _CATEGORY_ASPECTS_CACHE: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+# eBay Condition Description 仅支持二手/零件成色
+_CONDITION_DESCRIPTION_CONDITIONS = frozenset({
+    "USED_EXCELLENT",
+    "USED_VERY_GOOD",
+    "USED_GOOD",
+    "USED_ACCEPTABLE",
+    "FOR_PARTS_OR_NOT_WORKING",
+})
 
 
 def contains_cjk(text: str) -> bool:
@@ -362,6 +370,7 @@ class EbayAdapter(PlatformAdapter):
             return self._fail("可售数量须大于 0")
 
         condition = str(_setting(body, config, "condition") or "USED_EXCELLENT").strip().upper()
+        condition_description = str(body.get("condition_description") or "").strip()[:1000]
         marketplace_id = _marketplace_id(account, str(body.get("marketplace_id") or _setting(body, config, "marketplace_id")))
 
         try:
@@ -409,6 +418,8 @@ class EbayAdapter(PlatformAdapter):
                 "condition": condition,
                 "availability": {"shipToLocationAvailability": {"quantity": qty}},
             }
+            if condition_description and condition in _CONDITION_DESCRIPTION_CONDITIONS:
+                item_payload["conditionDescription"] = condition_description
             client.put_inventory_item(access_token, sku, item_payload)
 
             existing = client.get_offers_for_sku(access_token, sku, marketplace_id)

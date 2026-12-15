@@ -1,8 +1,8 @@
 """95分商家挂售开放平台适配器（ERP 外部对接）。
 
 接口前缀 `/api_tob/*`，鉴权为 URL 参数 token + timestamp，以及 header：
-- fen95-external-third-erp-name（ERP 标识）
-- fen95-external-third（商家标识，入驻后下发）
+- fen95-external-third-erp-name（平台标识 / ERP 标识）
+- fen95-external-third（平台商户应用标识 / 商家标识，入驻后下发）
 
 文档：https://open.95fenapp.com/#/docs
 """

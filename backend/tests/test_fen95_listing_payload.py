@@ -105,6 +105,10 @@ def test_condition_quality_mapping():
     assert match_quality_from_condition("shoes_apparel", "A") == 80
     assert match_quality_from_condition("3c", "95新") == 40
     assert match_quality_from_condition("3c", "7成新") == 100
+    assert match_quality_from_condition("bags_watches", "USED_EXCELLENT") == 50
+    assert match_quality_from_condition("bags_watches", "NEW") == 20
+    assert match_quality_from_condition("shoes_apparel", "LIKE_NEW") == 20
+    assert match_quality_from_condition("3c", "FOR_PARTS_OR_NOT_WORKING") == 80
     assert match_quality_from_condition("", "全新") is None
     assert match_quality_from_condition("bags_watches", None) is None
 

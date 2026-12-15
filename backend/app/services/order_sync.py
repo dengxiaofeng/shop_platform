@@ -84,6 +84,28 @@ def advance_status(current: str | None, incoming: str, ranks: dict[str, int]) ->
     return incoming
 
 
+def is_new_sale_cycle(
+    order: Order,
+    *,
+    incoming_payment: str,
+    incoming_fulfillment: str,
+    incoming_paid_at: datetime | None,
+) -> bool:
+    """95分同一卖家订单号在取消/退回后再次售出时复用，判断是否进入新的成交周期。
+
+    仅当原订单已取消且远端出现新的支付时间时重新激活；取消回调清空买家信息
+    （无 paidAt）或仍为旧支付时间时不会误触发。
+    """
+    cancelled = str(order.payment_status or "") == "cancelled" or str(order.fulfillment_status or "") == "cancelled"
+    if not cancelled:
+        return False
+    if incoming_payment != "paid" or incoming_fulfillment not in {"pending_shipment", "shipped", "completed"}:
+        return False
+    if incoming_paid_at is None:
+        return False
+    return order.paid_at is None or order.paid_at != incoming_paid_at
+
+
 def get_wechat_mp_account(account_id: int | None = None) -> PlatformAccount | None:
     return get_platform_account("wechat_mp", account_id)
 
@@ -249,10 +271,20 @@ def _upsert_order(
         remote_status = str(remote.get("status") or "pay")
         payment, fulfillment = REMOTE_STATUS_MAP.get(remote_status, ("unpaid", "unfulfilled"))
     aftersale = REMOTE_REFUND_MAP.get(str(remote.get("refundStatus") or ""), "none")
+    paid_at = _parse_dt(remote.get("paidAt"))
     if monotonic:
-        payment = advance_status(order.payment_status, payment, PAYMENT_RANK)
-        fulfillment = advance_status(order.fulfillment_status, fulfillment, FULFILLMENT_RANK)
-        aftersale = advance_status(order.aftersale_status, aftersale, AFTERSALE_RANK)
+        if is_new_sale_cycle(
+            order,
+            incoming_payment=payment,
+            incoming_fulfillment=fulfillment,
+            incoming_paid_at=paid_at,
+        ):
+            # 取消后同一 goods_sn 再次成交：按新支付周期重置状态
+            pass
+        else:
+            payment = advance_status(order.payment_status, payment, PAYMENT_RANK)
+            fulfillment = advance_status(order.fulfillment_status, fulfillment, FULFILLMENT_RANK)
+            aftersale = advance_status(order.aftersale_status, aftersale, AFTERSALE_RANK)
     order.payment_status = payment
     order.fulfillment_status = fulfillment
     order.aftersale_status = aftersale
@@ -265,7 +297,6 @@ def _upsert_order(
     buyer_contact = _mask_phone(remote.get("phone"))
     if buyer_contact:
         order.buyer_contact_masked = buyer_contact
-    paid_at = _parse_dt(remote.get("paidAt"))
     if paid_at is not None:
         order.paid_at = paid_at
     elif payment == "unpaid":

@@ -9,7 +9,7 @@ import { BrandSearchSelect } from "@/components/layout/brand-search-select"
 import { BAG_CATEGORY_ROOT_CODE, CategorySearchSelect } from "@/components/layout/category-search-select"
 import { useConfirm } from "@/components/layout/confirm-provider"
 import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
-import { CONDITION_OPTIONS, ENTRY_TEXTAREA_CLASS } from "@/components/layout/product-entry-ui"
+import { EBAY_CONDITION_OPTIONS, ENTRY_TEXTAREA_CLASS, conditionLabel, resolveConditionOption } from "@/components/layout/product-entry-ui"
 import { ProductThumbnail } from "@/components/layout/product-workspace"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
@@ -180,14 +180,6 @@ type RecognitionPayload = {
   extra_aspects?: Record<string, string>
 }
 
-const conditionLabels: Record<string, string> = {
-  S: "全新或未使用",
-  A: "近全新",
-  B: "轻微使用痕迹",
-  C: "明显使用痕迹",
-  D: "严重磨损或损坏",
-}
-
 type ProductDraft = {
   categoryId: string
   brandId: string
@@ -277,18 +269,22 @@ type CatalogAttributes = {
   attributes: CatalogAttributeRow[]
 }
 
-const recognitionConditionToEntry: Record<string, (typeof CONDITION_OPTIONS)[number]> = {
-  S: "N",
-  A: "NS",
-  B: "A",
-  C: "B",
-  D: "C",
+// AI 识别成色等级 S/A/B/C/D → eBay Condition 枚举
+const recognitionConditionToEntry: Record<string, string> = {
+  S: "NEW",
+  A: "LIKE_NEW",
+  B: "USED_VERY_GOOD",
+  C: "USED_GOOD",
+  D: "USED_ACCEPTABLE",
+}
+
+function recognitionCondition(value: string | null) {
+  if (!value) return ""
+  return recognitionConditionToEntry[value.toUpperCase()] || resolveConditionOption(value)
 }
 
 function entryCondition(value: string | null) {
-  if (!value) return ""
-  if ((CONDITION_OPTIONS as readonly string[]).includes(value)) return value
-  return recognitionConditionToEntry[value] || ""
+  return resolveConditionOption(value)
 }
 
 // 品牌字典名称为「英文|中文」组合，识别结果多为单一写法，后端按别名段解析
@@ -514,7 +510,7 @@ function profileFromFields(fields: RecognitionField[], defects: DefectCheck[] | 
     profile.series,
     profile.color,
     profile.material,
-    profile.condition_grade ? conditionLabels[profile.condition_grade] || profile.condition_grade : null,
+    profile.condition_grade ? conditionLabel(profile.condition_grade) : null,
   ]
     .filter((item): item is string => Boolean(item))
     .join(" · ")
@@ -1197,7 +1193,7 @@ export function ProcurementWorkspace() {
           color: keepExisting ? current.color || found.profile.color || "" : found.profile.color || current.color,
           material: keepExisting ? current.material || found.profile.material || "" : found.profile.material || current.material,
           specification: keepExisting ? current.specification || visibleSpecification(found.profile) || "" : visibleSpecification(found.profile) || current.specification,
-          conditionGrade: keepExisting ? current.conditionGrade || entryCondition(found.profile.condition_grade) || "" : entryCondition(found.profile.condition_grade) || current.conditionGrade,
+          conditionGrade: keepExisting ? current.conditionGrade || recognitionCondition(found.profile.condition_grade) || "" : recognitionCondition(found.profile.condition_grade) || current.conditionGrade,
           defects: keepExisting ? current.defects || found.profile.defects || "" : found.profile.defects || current.defects,
           description: keepExisting ? current.description || found.profile.description || "" : found.profile.description || current.description,
         }))
@@ -1579,7 +1575,7 @@ export function ProcurementWorkspace() {
       color: product.color || "",
       material: product.material || "",
       specification: product.specification || "",
-      conditionGrade: entryCondition(grade) || ((CONDITION_OPTIONS as readonly string[]).includes(grade) ? grade : ""),
+      conditionGrade: entryCondition(grade),
       defects: typeof product.defects === "string" ? product.defects : "",
       description: typeof product.description === "string" ? product.description : "",
       salePrice: product.sale_price || "",
@@ -2451,12 +2447,9 @@ export function ProcurementWorkspace() {
                           <div key={row.name} className="space-y-2">
                             <Label htmlFor={`procurement-aspect-${row.name}`}>
                               {row.name_zh || row.name}
-                              {row.name_zh && row.name_zh !== row.name ? (
-                                <span className="ml-1 text-xs font-normal text-muted-foreground">{row.name}</span>
-                              ) : null}
                               {row.required ? <span className="ml-0.5 text-red-500">*</span> : null}
                             </Label>
-                            <SearchableSelect
+                            {row.values.length ? <SearchableSelect
                               id={`procurement-aspect-${row.name}`}
                               value={rawValue}
                               selectedLabel={
@@ -2478,7 +2471,16 @@ export function ProcurementWorkspace() {
                               loadOptions={dynamicAspectLoaders[row.name] ?? (async () => [])}
                               allowCustom
                               emptyText="无匹配值，输入后回车保留"
-                            />
+                            /> : <Input
+                              id={`procurement-aspect-${row.name}`}
+                              value={rawValue}
+                              placeholder={`输入${row.name_zh || row.name}`}
+                              onChange={(event) => {
+                                const value = event.target.value
+                                if (localField) setProductDraft((current) => ({ ...current, [localField]: value }) as typeof current)
+                                else setExtraAspectValues((current) => ({ ...current, [row.name]: value }))
+                              }}
+                            />}
                           </div>
                         )
                       })}
@@ -2496,7 +2498,9 @@ export function ProcurementWorkspace() {
                 </div>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-2">
-                    <Label htmlFor="procurement-condition">成色等级</Label>
+                    <Label htmlFor="procurement-condition">
+                      成色等级
+                    </Label>
                     <FilterSelect
                       id="procurement-condition"
                       label="成色等级"
@@ -2505,13 +2509,15 @@ export function ProcurementWorkspace() {
                       className="w-full"
                       options={[
                         { value: "", label: "选择成色" },
-                        ...CONDITION_OPTIONS.map((grade) => ({ value: grade, label: grade })),
+                        ...EBAY_CONDITION_OPTIONS.map((option) => ({ value: option.value, label: option.label })),
                       ]}
                     />
                   </div>
                   <div className="space-y-2 sm:col-span-2">
-                    <Label htmlFor="procurement-defects">瑕疵说明</Label>
-                    <textarea id="procurement-defects" value={productDraft.defects} onChange={(event) => setProductDraft((current) => ({ ...current, defects: event.target.value }))} placeholder="写明位置与程度，例如：内袋边缘轻微磨损" className={ENTRY_TEXTAREA_CLASS} />
+                    <Label htmlFor="procurement-defects">
+                      瑕疵说明
+                    </Label>
+                    <textarea id="procurement-defects" value={productDraft.defects} onChange={(event) => setProductDraft((current) => ({ ...current, defects: event.target.value }))} placeholder="写明位置与程度，例如：内袋边缘轻微磨损（eBay 刊登时自动翻译为 Condition Description）" className={ENTRY_TEXTAREA_CLASS} />
                   </div>
                   <div className="space-y-2 sm:col-span-2">
                     <Label htmlFor="procurement-description">商品描述</Label>
@@ -2551,7 +2557,7 @@ export function ProcurementWorkspace() {
                               {row.property_type === 0 ? "销售属性" : "基础属性"}
                             </span>
                           </Label>
-                          {optionLoader ? (
+                          {row.value_options.length > 0 && optionLoader ? (
                             <SearchableSelect
                               id={`procurement-fen95-${row.id}`}
                               value={fen95PropertyValues[String(row.id)] ?? ""}

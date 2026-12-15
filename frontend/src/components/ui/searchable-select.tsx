@@ -1,9 +1,25 @@
 "use client"
 
-import { useCallback, useEffect, useId, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react"
+import { createPortal } from "react-dom"
 import { ChevronDown, Loader2, X } from "lucide-react"
 
 import { cn } from "@/lib/utils"
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect
+
+const LIST_GAP = 4
+const VIEWPORT_MARGIN = 8
+const MAX_LIST_HEIGHT = 240
+// 初始隐藏：等 layout effect 根据触发器位置完成定位后再显示，避免首帧闪烁
+const HIDDEN_LIST_STYLE: CSSProperties = {
+  position: "fixed",
+  left: 0,
+  top: 0,
+  maxHeight: MAX_LIST_HEIGHT,
+  zIndex: 100,
+  visibility: "hidden",
+}
 
 export type SearchableSelectOption = {
   value: string
@@ -48,6 +64,7 @@ export function SearchableSelect({
   const listboxId = `${inputId}-listbox`
   const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLUListElement>(null)
 
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
@@ -55,6 +72,7 @@ export function SearchableSelect({
   const [loading, setLoading] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
   const [displayLabel, setDisplayLabel] = useState(selectedLabel ?? "")
+  const [listStyle, setListStyle] = useState<CSSProperties>(HIDDEN_LIST_STYLE)
 
   const selected = options.find((option) => option.value === value)
 
@@ -123,11 +141,53 @@ export function SearchableSelect({
   useEffect(() => {
     if (!open) return
     function onPointerDown(event: MouseEvent) {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
+      const target = event.target as Node
+      if (rootRef.current?.contains(target) || listRef.current?.contains(target)) return
+      setOpen(false)
     }
     document.addEventListener("mousedown", onPointerDown)
     return () => document.removeEventListener("mousedown", onPointerDown)
   }, [open])
+
+  // 下拉列表渲染到 body 并使用 fixed 定位：避免被卡片 overflow-hidden / 滚动容器裁剪遮挡
+  const updateListPosition = useCallback(() => {
+    const anchor = rootRef.current
+    if (!anchor) return
+    const rect = anchor.getBoundingClientRect()
+    const width = Math.min(rect.width, window.innerWidth - VIEWPORT_MARGIN * 2)
+    const spaceBelow = window.innerHeight - rect.bottom - LIST_GAP - VIEWPORT_MARGIN
+    const spaceAbove = rect.top - LIST_GAP - VIEWPORT_MARGIN
+    const openUp = spaceBelow < 120 && spaceAbove > spaceBelow
+    const maxHeight = Math.max(80, Math.min(MAX_LIST_HEIGHT, openUp ? spaceAbove : spaceBelow))
+    setListStyle({
+      position: "fixed",
+      left: Math.max(VIEWPORT_MARGIN, Math.min(rect.left, window.innerWidth - width - VIEWPORT_MARGIN)),
+      top: openUp ? undefined : rect.bottom + LIST_GAP,
+      bottom: openUp ? window.innerHeight - rect.top + LIST_GAP : undefined,
+      width,
+      maxHeight,
+      zIndex: 100,
+    })
+  }, [])
+
+  useIsomorphicLayoutEffect(() => {
+    if (!open) {
+      setListStyle(HIDDEN_LIST_STYLE)
+      return
+    }
+    updateListPosition()
+    const handleResize = () => updateListPosition()
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && listRef.current?.contains(event.target)) return
+      updateListPosition()
+    }
+    window.addEventListener("resize", handleResize)
+    window.addEventListener("scroll", handleScroll, true)
+    return () => {
+      window.removeEventListener("resize", handleResize)
+      window.removeEventListener("scroll", handleScroll, true)
+    }
+  }, [open, updateListPosition])
 
   function choose(option: SearchableSelectOption) {
     onValueChange(option.value)
@@ -192,7 +252,7 @@ export function SearchableSelect({
           onBlur={(event) => {
             // 失焦到组件外时，自由输入有内容则保留为自定义值
             const next = event.relatedTarget as Node | null
-            if (rootRef.current?.contains(next)) return
+            if (rootRef.current?.contains(next) || listRef.current?.contains(next)) return
             if (allowCustom && customText) chooseCustom(customText)
           }}
           onKeyDown={(event) => {
@@ -251,52 +311,57 @@ export function SearchableSelect({
         </button>
       </div>
 
-      {showList ? (
-        <ul
-          id={listboxId}
-          role="listbox"
-          className="absolute z-50 mt-1 max-h-60 w-full overflow-auto rounded-md border bg-card py-1 text-foreground shadow-md"
-        >
-          {loading && !options.length ? (
-            <li className="px-3 py-2 text-sm text-muted-foreground">加载中…</li>
-          ) : null}
-          {!loading && !options.length && !showCustom ? (
-            <li className="px-3 py-2 text-sm text-muted-foreground">{emptyText}</li>
-          ) : null}
-          {options.map((option, index) => (
-            <li key={option.value} role="option" aria-selected={option.value === value}>
-              <button
-                type="button"
-                className={cn(
-                  "flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left text-sm hover:bg-muted",
-                  option.value === value && "bg-muted/60",
-                  index === activeIndex && "bg-muted",
-                )}
-                onMouseEnter={() => setActiveIndex(index)}
-                onClick={() => choose(option)}
-              >
-                <span>{option.label}</span>
-                {option.hint ? <span className="text-xs text-muted-foreground">{option.hint}</span> : null}
-              </button>
-            </li>
-          ))}
-          {showCustom ? (
-            <li role="option" aria-selected={false}>
-              <button
-                type="button"
-                className={cn(
-                  "flex w-full items-center gap-1 px-3 py-2 text-left text-sm hover:bg-muted",
-                  activeIndex === options.length && "bg-muted",
-                )}
-                onMouseEnter={() => setActiveIndex(options.length)}
-                onClick={() => chooseCustom(customText)}
-              >
-                使用自定义值「{customText}」
-              </button>
-            </li>
-          ) : null}
-        </ul>
-      ) : null}
+      {showList && typeof document !== "undefined"
+        ? createPortal(
+            <ul
+              ref={listRef}
+              id={listboxId}
+              role="listbox"
+              style={listStyle}
+              className="overflow-auto rounded-md border bg-card py-1 text-foreground shadow-md"
+            >
+              {loading && !options.length ? (
+                <li className="px-3 py-2 text-sm text-muted-foreground">加载中…</li>
+              ) : null}
+              {!loading && !options.length && !showCustom ? (
+                <li className="px-3 py-2 text-sm text-muted-foreground">{emptyText}</li>
+              ) : null}
+              {options.map((option, index) => (
+                <li key={option.value} role="option" aria-selected={option.value === value}>
+                  <button
+                    type="button"
+                    className={cn(
+                      "flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left text-sm hover:bg-muted",
+                      option.value === value && "bg-muted/60",
+                      index === activeIndex && "bg-muted",
+                    )}
+                    onMouseEnter={() => setActiveIndex(index)}
+                    onClick={() => choose(option)}
+                  >
+                    <span>{option.label}</span>
+                    {option.hint ? <span className="text-xs text-muted-foreground">{option.hint}</span> : null}
+                  </button>
+                </li>
+              ))}
+              {showCustom ? (
+                <li role="option" aria-selected={false}>
+                  <button
+                    type="button"
+                    className={cn(
+                      "flex w-full items-center gap-1 px-3 py-2 text-left text-sm hover:bg-muted",
+                      activeIndex === options.length && "bg-muted",
+                    )}
+                    onMouseEnter={() => setActiveIndex(options.length)}
+                    onClick={() => chooseCustom(customText)}
+                  >
+                    使用自定义值「{customText}」
+                  </button>
+                </li>
+              ) : null}
+            </ul>,
+            document.body,
+          )
+        : null}
     </div>
   )
 }

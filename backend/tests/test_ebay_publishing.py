@@ -58,6 +58,118 @@ def test_build_ebay_listing_payload_rejects_chinese():
     assert payload["aspects"]["Brand"] == ["Chanel"]
 
 
+def test_build_ebay_listing_payload_condition_and_description():
+    class _Sku:
+        id = 1
+        sku_code = "SKU001"
+
+    class _Product:
+        title = "测试包"
+        attributes = {}
+        condition_grade = "USED_GOOD"
+        defects = "Minor corner wear on bottom edge."
+
+    base_fields = {
+        "title_en": "Chanel Classic Flap Medium",
+        "description_en": "Authentic pre-owned bag in excellent condition with dust bag.",
+        "image_urls": ["https://cdn.example.com/a.jpg"],
+        "brand": "Chanel",
+    }
+    account_config = {
+        "category_id": "169291",
+        "fulfillment_policy_id": "6110000000",
+        "payment_policy_id": "6110000001",
+        "return_policy_id": "6110000002",
+        "condition": "USED_EXCELLENT",
+    }
+
+    payload = build_ebay_listing_payload(
+        _Sku(), _Product(), price="199.99", fields=base_fields, account_config=account_config
+    )
+    # 商品成色优先于店铺默认 condition，瑕疵说明映射为 condition_description
+    assert payload["condition"] == "USED_GOOD"
+    assert payload["condition_description"] == "Minor corner wear on bottom edge."
+
+    # 显式传入的 condition 优先于商品成色，且支持旧本地成色代号
+    override = build_ebay_listing_payload(
+        _Sku(),
+        _Product(),
+        price="199.99",
+        fields={**base_fields, "condition": "USED_ACCEPTABLE"},
+        account_config=account_config,
+    )
+    assert override["condition"] == "USED_ACCEPTABLE"
+
+    _Product.condition_grade = "N"
+    legacy = build_ebay_listing_payload(
+        _Sku(), _Product(), price="199.99", fields=base_fields, account_config=account_config
+    )
+    assert legacy["condition"] == "NEW"
+    # 全新成色不支持 Condition Description
+    assert legacy["condition_description"] is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("used_good", "USED_GOOD"),
+        ("USED_EXCELLENT", "USED_EXCELLENT"),
+        ("N", "NEW"),
+        ("NS", "LIKE_NEW"),
+        ("AB", "USED_GOOD"),
+        ("C", "USED_ACCEPTABLE"),
+        ("", None),
+        ("UNKNOWN", None),
+    ],
+)
+def test_resolve_ebay_condition(raw, expected):
+    from app.services.publishing import resolve_ebay_condition
+
+    assert resolve_ebay_condition(raw) == expected
+
+
+def test_ebay_condition_description_skips_chinese_when_translation_unavailable():
+    from unittest.mock import patch
+
+    class _Sku:
+        id = 1
+        sku_code = "SKU001"
+
+    class _Product:
+        title = "测试包"
+        attributes = {}
+        condition_grade = "USED_GOOD"
+        defects = "内袋边缘轻微磨损"
+
+    fields = {
+        "title_en": "Chanel Classic Flap Medium",
+        "description_en": "Authentic pre-owned bag in excellent condition with dust bag.",
+        "image_urls": ["https://cdn.example.com/a.jpg"],
+        "brand": "Chanel",
+    }
+    account_config = {
+        "category_id": "169291",
+        "fulfillment_policy_id": "6110000000",
+        "payment_policy_id": "6110000001",
+        "return_policy_id": "6110000002",
+    }
+    with patch("app.services.listing_translation.translate_texts", side_effect=ValueError("AI 模型未启用")):
+        payload = build_ebay_listing_payload(
+            _Sku(), _Product(), price="199.99", fields=fields, account_config=account_config
+        )
+    assert payload["condition"] == "USED_GOOD"
+    assert payload["condition_description"] is None
+
+    with patch(
+        "app.services.listing_translation.translate_texts",
+        return_value={"内袋边缘轻微磨损": "Minor wear along the inner pocket edge."},
+    ):
+        translated = build_ebay_listing_payload(
+            _Sku(), _Product(), price="199.99", fields=fields, account_config=account_config
+        )
+    assert translated["condition_description"] == "Minor wear along the inner pocket edge."
+
+
 def test_ebay_adapter_publish_calls_inventory_api():
     adapter = EbayAdapter()
     account = MagicMock()
@@ -103,6 +215,58 @@ def test_ebay_adapter_publish_calls_inventory_api():
     client.put_inventory_item.assert_called_once()
     client.create_offer.assert_called_once()
     client.publish_offer.assert_called_once_with("user-token", "offer-123")
+
+
+def test_ebay_adapter_publish_includes_condition_description_only_for_used():
+    adapter = EbayAdapter()
+    account = MagicMock()
+    account.currency = "USD"
+    account.market = "US"
+    account.config = {
+        "category_id": "169291",
+        "fulfillment_policy_id": "f1",
+        "payment_policy_id": "p1",
+        "return_policy_id": "r1",
+    }
+    account.credentials_ciphertext = b"cipher"
+
+    def _run(body: dict):
+        client = MagicMock()
+        client.user_access_token.return_value = "user-token"
+        client.get_offers_for_sku.return_value = []
+        client.create_offer.return_value = {"offerId": "offer-123"}
+        client.publish_offer.return_value = {"listingId": "listing-456"}
+        with patch.object(adapter, "client_for", return_value=client), patch(
+            "app.common.credentials.decrypt_credentials",
+            return_value={"user_refresh_token": "refresh-abc"},
+        ):
+            result = adapter.publish_product(
+                account,
+                {
+                    "title_en": "Louis Vuitton Speedy 30",
+                    "description_en": "Gently used handbag with minor corner wear, includes receipt copy.",
+                    "sku": "LV001",
+                    "price": "120.00",
+                    "currency": "USD",
+                    "quantity": 1,
+                    "image_urls": ["https://img.example.com/lv.jpg"],
+                    "category_id": "169291",
+                    "fulfillment_policy_id": "f1",
+                    "payment_policy_id": "p1",
+                    "return_policy_id": "r1",
+                    **body,
+                },
+            )
+        assert result["success"] is True
+        return client.put_inventory_item.call_args[0][2]
+
+    used_item = _run({"condition": "USED_GOOD", "condition_description": "Minor corner wear on bottom edge."})
+    assert used_item["condition"] == "USED_GOOD"
+    assert used_item["conditionDescription"] == "Minor corner wear on bottom edge."
+
+    new_item = _run({"condition": "NEW", "condition_description": "Minor corner wear on bottom edge."})
+    assert new_item["condition"] == "NEW"
+    assert "conditionDescription" not in new_item
 
 
 def test_ebay_adapter_unpublish_idempotent_when_already_unpublished():

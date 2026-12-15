@@ -1,11 +1,12 @@
 "use client"
 
+import Image from "next/image"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
-import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, Languages, Search, Store } from "lucide-react"
+import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, ImagePlus, Languages, Loader2, Search, Store } from "lucide-react"
 import { toast } from "sonner"
-import { api } from "@/lib/api"
+import { api, apiForm } from "@/lib/api"
 import { listingSyncHint } from "@/lib/listing-sync"
 import { stripHtmlText, type ListingTemplatePayload } from "@/lib/listing-template"
 import { parsePublishProductIds } from "@/lib/publishing-nav"
@@ -88,13 +89,17 @@ type Fen95ListingFields = Fen95PublicApi & {
   [key: string]: unknown
 }
 
+const MAX_FEN95_LISTING_IMAGES = 15
+
 type Fen95EditState = {
   listing: Listing
   title: string
   price: string
   firstImg: string
-  generalImgs: string
+  generalImgs: string[]
   publicValues: Fen95PublicValues
+  /** 95分类目属性（销售属性/基础属性）填写值，key 为属性 id */
+  propertyValues: Record<string, string>
 }
 
 type Listing = {
@@ -313,8 +318,9 @@ function listingFen95StatusLabel(item: Listing): string {
     return statusLabels[item.remote_status] || item.remote_status
   }
   if (item.remote_status === "publishing" || item.remote_status === "pending") {
-    if (auditStatus === "0") return "待审核"
-    return "待定"
+    // 提交后在 95分 App 为「待上架」，约 24 小时审核通过后才变为已上架
+    if (auditStatus === "1") return "待定"
+    return "待审核"
   }
   if (item.remote_status === "active" || item.remote_status === "listed") return "已上架"
   if (item.remote_status === "inactive" || item.remote_status === "delisted") return "已下架"
@@ -327,6 +333,10 @@ function listingFen95StatusLabel(item: Listing): string {
 function listingFen95StatusHint(item: Listing): string | undefined {
   if (item.platform_code !== "fen95") return undefined
   const remote = item.fen95_remote_status
+  const audit = item.fen95_audit
+  // 审核状态优先展示 webhook 实时通知（fen95_audit），否则用定时核对快照
+  const auditLabel = audit?.label || remote?.audit_status_label
+  const auditCode = audit?.label ? audit.status : remote?.audit_status
   const parts: string[] = []
   if (remote) {
     if (remote.product_status_label) {
@@ -334,15 +344,11 @@ function listingFen95StatusHint(item: Listing): string | undefined {
     } else if (remote.goods_info_status_label) {
       parts.push(`产品状态：${remote.goods_info_status_label}`)
     }
-    if (remote.audit_status_label) {
-      parts.push(`审核状态：${remote.audit_status_label}${remote.audit_status !== undefined && remote.audit_status !== null ? `（${remote.audit_status}）` : ""}`)
-    }
-    if (remote.synced_at) parts.push(`核对于 ${formatListingTime(remote.synced_at)}`)
   }
-  const audit = item.fen95_audit
-  if (audit?.label && audit.label !== remote?.audit_status_label) {
-    parts.push(`审核状态：${audit.label}`)
+  if (auditLabel) {
+    parts.push(`审核状态：${auditLabel}${auditCode !== undefined && auditCode !== null ? `（${auditCode}）` : ""}`)
   }
+  if (remote?.synced_at) parts.push(`核对于 ${formatListingTime(remote.synced_at)}`)
   if (audit?.reason && (listingFen95Returned(item) || listingFen95FailedRejected(item))) {
     parts.push(`原因：${audit.reason}`)
   }
@@ -720,6 +726,61 @@ function PlatformLangBadge({ code }: { code: string }) {
   )
 }
 
+/** 95分类目属性的 value_options：英文/中文逗号分隔的候选值 */
+function fen95PropertyValueOptions(raw: string): string[] {
+  return raw
+    .replace(/，/g, ",")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+/** 95分类目属性值输入：有候选值时下拉单选，否则自由输入（多个值英文逗号分隔） */
+function Fen95PropertyValueField({
+  row,
+  id,
+  value,
+  onChange,
+}: {
+  row: Fen95PropertyRow
+  id: string
+  value: string
+  onChange: (value: string) => void
+}) {
+  const options = useMemo(() => fen95PropertyValueOptions(row.value_options), [row.value_options])
+  const loadOptions = useCallback(
+    async (query: string): Promise<SearchableSelectOption[]> => {
+      const text = query.trim().toLowerCase()
+      return options
+        .filter((option) => !text || option.toLowerCase().includes(text))
+        .slice(0, 50)
+        .map((option) => ({ value: option, label: option }))
+    },
+    [options],
+  )
+  if (!options.length) {
+    return (
+      <Input
+        id={id}
+        value={value}
+        placeholder="多个值用英文逗号分隔"
+        onChange={(event) => onChange(event.target.value)}
+      />
+    )
+  }
+  return (
+    <SearchableSelect
+      id={id}
+      value={value}
+      onValueChange={onChange}
+      placeholder={`选择${row.name}`}
+      searchPlaceholder="搜索选项"
+      emptyText="无匹配选项"
+      loadOptions={loadOptions}
+    />
+  )
+}
+
 export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -757,8 +818,12 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [listActingId, setListActingId] = useState<number | null>(null)
   const [fen95Edit, setFen95Edit] = useState<Fen95EditState | null>(null)
   const [fen95EditSaving, setFen95EditSaving] = useState(false)
+  const [fen95EditUploading, setFen95EditUploading] = useState(false)
   const [fen95EditError, setFen95EditError] = useState("")
   const [fen95EditQualities, setFen95EditQualities] = useState<Fen95QualityOption[]>([])
+  const [fen95EditPropertyRows, setFen95EditPropertyRows] = useState<Fen95PropertyRow[]>([])
+  const [fen95EditPropertyLoading, setFen95EditPropertyLoading] = useState(false)
+  const [fen95EditPropertyError, setFen95EditPropertyError] = useState("")
   const fen95EditRequestRef = useRef(0)
   const [listPage, setListPage] = useState(1)
   const [listPageSize, setListPageSize] = useState(10)
@@ -1835,9 +1900,17 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   function openFen95EditDialog(item: Listing) {
     const fields = item.fen95_fields || {}
     const rawImages = Array.isArray(fields.general_imgs)
-      ? fields.general_imgs.map((url) => String(url || "").trim()).filter(Boolean)
+      ? Array.from(new Set(fields.general_imgs.map((url) => String(url || "").trim()).filter(Boolean)))
       : []
     const priceValue = fields.price ?? Math.round(Number(item.price || 0))
+    const savedProperties: Record<string, string> = {}
+    if (Array.isArray(fields.property_list)) {
+      for (const row of fields.property_list) {
+        const id = row?.id
+        const value = String(row?.value ?? "").trim()
+        if (id !== undefined && id !== null && value) savedProperties[String(id)] = value
+      }
+    }
     const requestId = fen95EditRequestRef.current + 1
     fen95EditRequestRef.current = requestId
     setFen95Edit({
@@ -1845,12 +1918,19 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       title: String(fields.title || item.product_title || ""),
       price: priceValue === null || priceValue === undefined || priceValue === "" ? "" : String(priceValue),
       firstImg: String(fields.first_img || rawImages[0] || ""),
-      generalImgs: rawImages.join("\n"),
+      generalImgs: rawImages,
       publicValues: fen95PublicFromApi(fields),
+      propertyValues: savedProperties,
     })
     setFen95EditError("")
     setFen95EditQualities([])
-    if (!item.account_id) return
+    setFen95EditPropertyRows([])
+    setFen95EditPropertyError("")
+    setFen95EditPropertyLoading(true)
+    if (!item.account_id) {
+      setFen95EditPropertyLoading(false)
+      return
+    }
     const categoryId = fields.l2_category_id ?? fields.l1_category_id
     const params = new URLSearchParams({ account_id: String(item.account_id) })
     if (categoryId !== null && categoryId !== undefined && categoryId !== "") {
@@ -1858,34 +1938,121 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     } else if (item.sku_id) {
       params.set("sku_id", String(item.sku_id))
     } else {
+      setFen95EditPropertyLoading(false)
       return
     }
-    api<{ qualities?: Fen95QualityOption[] }>(`/platforms/fen95/properties?${params.toString()}`)
+    api<{ list?: Fen95PropertyRow[]; qualities?: Fen95QualityOption[] }>(
+      `/platforms/fen95/properties?${params.toString()}`,
+    )
       .then((result) => {
         if (fen95EditRequestRef.current !== requestId) return
-        if (result.code === 0 && Array.isArray(result.data?.qualities)) {
-          setFen95EditQualities(result.data.qualities)
+        setFen95EditPropertyLoading(false)
+        if (result.code === 0 && result.data) {
+          if (Array.isArray(result.data.qualities)) {
+            setFen95EditQualities(result.data.qualities)
+          }
+          setFen95EditPropertyRows(Array.isArray(result.data.list) ? result.data.list : [])
+          setFen95EditPropertyError("")
+          return
         }
+        setFen95EditPropertyError(result.message || "属性加载失败")
       })
-      .catch(() => {})
+      .catch(() => {
+        if (fen95EditRequestRef.current !== requestId) return
+        setFen95EditPropertyLoading(false)
+        setFen95EditPropertyError("属性加载失败")
+      })
   }
 
   function closeFen95EditDialog() {
-    if (fen95EditSaving) return
+    if (fen95EditSaving || fen95EditUploading) return
     fen95EditRequestRef.current += 1
     setFen95Edit(null)
+    setFen95EditPropertyRows([])
+    setFen95EditPropertyLoading(false)
+    setFen95EditPropertyError("")
+  }
+
+  async function uploadFen95EditImage(file: File): Promise<string> {
+    const formData = new FormData()
+    formData.append("image", file)
+    const response = await apiForm<{ key: string; url: string }>("/media/images", formData)
+    if (response.code !== 0 || !response.data?.url) {
+      throw new Error(response.message || "图片上传失败")
+    }
+    return response.data.url
+  }
+
+  async function handleFen95EditUpload(selected: File[], target: "first" | "general") {
+    if (!fen95Edit || !selected.length || fen95EditUploading) return
+    setFen95EditUploading(true)
+    setFen95EditError("")
+    try {
+      if (target === "first") {
+        const url = await uploadFen95EditImage(selected[0])
+        setFen95Edit((current) => (current ? { ...current, firstImg: url } : current))
+        return
+      }
+      const remain = MAX_FEN95_LISTING_IMAGES - fen95Edit.generalImgs.length
+      if (remain <= 0) {
+        setFen95EditError(`轮播图最多 ${MAX_FEN95_LISTING_IMAGES} 张`)
+        return
+      }
+      const batch = selected.slice(0, remain)
+      const uploaded: string[] = []
+      let failed = ""
+      for (const file of batch) {
+        try {
+          uploaded.push(await uploadFen95EditImage(file))
+        } catch (exc) {
+          failed = exc instanceof Error ? exc.message : "图片上传失败"
+          break
+        }
+      }
+      if (uploaded.length) {
+        setFen95Edit((current) => {
+          if (!current) return current
+          const merged = Array.from(new Set([...current.generalImgs, ...uploaded])).slice(0, MAX_FEN95_LISTING_IMAGES)
+          return { ...current, generalImgs: merged, firstImg: current.firstImg || merged[0] || "" }
+        })
+      }
+      if (failed) {
+        setFen95EditError(failed)
+      } else if (selected.length > batch.length) {
+        setFen95EditError(`轮播图最多 ${MAX_FEN95_LISTING_IMAGES} 张，已忽略多余的图片`)
+      }
+    } catch (exc) {
+      setFen95EditError(exc instanceof Error ? exc.message : "图片上传失败")
+    } finally {
+      setFen95EditUploading(false)
+    }
+  }
+
+  function removeFen95EditImage(index: number) {
+    setFen95Edit((current) => {
+      if (!current) return current
+      const removed = current.generalImgs[index]
+      const nextImgs = current.generalImgs.filter((_, cursor) => cursor !== index)
+      return {
+        ...current,
+        generalImgs: nextImgs,
+        firstImg: current.firstImg === removed ? nextImgs[0] || "" : current.firstImg,
+      }
+    })
+  }
+
+  function promoteFen95EditFirstImg(url: string) {
+    setFen95Edit((current) => (current ? { ...current, firstImg: url } : current))
   }
 
   async function submitFen95Edit(event: FormEvent) {
     event.preventDefault()
-    if (!fen95Edit || fen95EditSaving) return
+    if (!fen95Edit || fen95EditSaving || fen95EditUploading) return
     const title = fen95Edit.title.trim()
     const price = Math.round(Number(fen95Edit.price))
-    const imageLines = fen95Edit.generalImgs
-      .split(/[\n,，]+/)
-      .map((url) => url.trim())
-      .filter(Boolean)
-    const validImages = Array.from(new Set(imageLines.filter((url) => url.startsWith("https://"))))
+    const validImages = Array.from(
+      new Set(fen95Edit.generalImgs.map((url) => url.trim()).filter((url) => url.startsWith("https://"))),
+    )
     const firstImg = fen95Edit.firstImg.trim() || validImages[0] || ""
     if (!title) {
       setFen95EditError("请填写挂售标题")
@@ -1896,14 +2063,28 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
       return
     }
     if (!firstImg.startsWith("https://")) {
-      setFen95EditError("主图地址须为 https:// 开头")
+      setFen95EditError("主图须为 https:// 开头")
       return
     }
     if (validImages.length < 2) {
-      setFen95EditError("至少需要 2 张 https:// 商品图（轮播图每行一个地址）")
+      setFen95EditError("至少需要 2 张 https:// 轮播图")
       return
     }
+    for (const row of fen95EditPropertyRows.filter((item) => item.is_required === 1)) {
+      if (!fen95Edit.propertyValues?.[String(row.id)]?.trim()) {
+        setFen95EditError(`请填写必填属性「${row.name}」`)
+        return
+      }
+    }
     const publicPayload = fen95PublicPayload(fen95Edit.publicValues)
+    const propertyList = fen95EditPropertyRows
+      .map((row) => ({
+        id: row.id,
+        name: row.name,
+        property_type: row.property_type,
+        value: (fen95Edit.propertyValues?.[String(row.id)] || "").trim(),
+      }))
+      .filter((row) => row.value)
     setFen95EditSaving(true)
     setFen95EditError("")
     const listingId = fen95Edit.listing.id
@@ -1920,6 +2101,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
               first_img: firstImg,
               general_imgs: validImages,
               ...publicPayload,
+              property_list: propertyList,
             },
           }),
         },
@@ -1952,6 +2134,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                         first_img: firstImg,
                         general_imgs: validImages,
                         ...publicPayload,
+                        property_list: propertyList.length
+                          ? propertyList
+                          : (row.fen95_fields?.property_list ?? []),
                       },
                     }
                   : row,
@@ -2673,24 +2858,19 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                                                   {row.property_type === 0 ? "销售属性" : "基础属性"}
                                                 </span>
                                               </Label>
-                                              <Input
+                                              <Fen95PropertyValueField
                                                 id={`${key}-prop-${row.id}`}
+                                                row={row}
                                                 value={draft.fen95Properties?.[String(row.id)] ?? ""}
-                                                placeholder={row.value_options ? "可多选，用英文逗号分隔" : "多个值用英文逗号分隔"}
-                                                onChange={(event) =>
+                                                onChange={(value) =>
                                                   updateDraft(product.id, accountId, {
                                                     fen95Properties: {
                                                       ...draft.fen95Properties,
-                                                      [String(row.id)]: event.target.value,
+                                                      [String(row.id)]: value,
                                                     },
                                                   })
                                                 }
                                               />
-                                              {row.value_options ? (
-                                                <p className="text-[11px] leading-snug text-muted-foreground">
-                                                  可选值：{row.value_options.replace(/,/g, " / ")}
-                                                </p>
-                                              ) : null}
                                             </div>
                                           ))
                                         )}
@@ -2827,27 +3007,120 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                     />
                     <p className="text-[11px] text-muted-foreground">提交时自动调整为 9 结尾价格</p>
                   </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="fen95-edit-first-img">主图地址 first_img</Label>
-                    <Input
-                      id="fen95-edit-first-img"
-                      value={fen95Edit.firstImg}
-                      placeholder="https://..."
-                      onChange={(event) => setFen95Edit((current) => (current ? { ...current, firstImg: event.target.value } : current))}
-                    />
-                    <p className="text-[11px] text-muted-foreground">须为 https:// 公网可访问图片</p>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label>主图 first_img</Label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {fen95Edit.firstImg ? (
+                        <div className="size-24 overflow-hidden rounded-lg border bg-white">
+                          <Image
+                            src={fen95Edit.firstImg}
+                            alt="主图"
+                            width={96}
+                            height={96}
+                            unoptimized
+                            className="size-full object-cover"
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex size-24 items-center justify-center rounded-lg border border-dashed text-xs text-muted-foreground">
+                          未设置
+                        </div>
+                      )}
+                      <label
+                        className={cn(
+                          "flex size-24 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed bg-muted/20 text-xs text-muted-foreground hover:bg-muted/40",
+                          fen95EditUploading && "pointer-events-none opacity-50",
+                        )}
+                      >
+                        {fen95EditUploading ? <Loader2 className="size-5 animate-spin" /> : <ImagePlus className="size-5" />}
+                        <span>{fen95Edit.firstImg ? "替换主图" : "上传主图"}</span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          className="sr-only"
+                          disabled={fen95EditUploading}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0]
+                            event.target.value = ""
+                            if (file) void handleFen95EditUpload([file], "first")
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">须为 https:// 公网可访问图片；可从下方轮播图中点「设为主图」</p>
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label htmlFor="fen95-edit-general-imgs">轮播图 general_imgs（每行一个 https 地址）</Label>
-                    <textarea
-                      id="fen95-edit-general-imgs"
-                      rows={4}
-                      value={fen95Edit.generalImgs}
-                      placeholder={"https://...\nhttps://..."}
-                      className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      onChange={(event) => setFen95Edit((current) => (current ? { ...current, generalImgs: event.target.value } : current))}
-                    />
-                    <p className="text-[11px] text-muted-foreground">至少 2 张 https 图片，最多 15 张</p>
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <Label>轮播图 general_imgs</Label>
+                      <span className="text-[11px] text-muted-foreground">
+                        {fen95Edit.generalImgs.length}/{MAX_FEN95_LISTING_IMAGES}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {fen95Edit.generalImgs.map((url, index) => {
+                        const isFirst = url === fen95Edit.firstImg
+                        return (
+                          <div key={`${url}-${index}`} className="relative size-20 overflow-hidden rounded-lg border bg-white">
+                            <Image
+                              src={url}
+                              alt={`轮播图 ${index + 1}`}
+                              width={80}
+                              height={80}
+                              unoptimized
+                              className="size-full object-cover"
+                            />
+                            {isFirst ? (
+                              <span className="absolute left-0 top-0 bg-black/70 px-1.5 py-0.5 text-[10px] leading-none text-white">
+                                主图
+                              </span>
+                            ) : null}
+                            <button
+                              type="button"
+                              aria-label={`移除轮播图 ${index + 1}`}
+                              disabled={fen95EditUploading}
+                              className="absolute right-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-black/60 text-[10px] leading-none text-white disabled:opacity-40"
+                              onClick={() => removeFen95EditImage(index)}
+                            >
+                              ×
+                            </button>
+                            {!isFirst ? (
+                              <button
+                                type="button"
+                                className="absolute inset-x-0 bottom-0 bg-black/60 py-0.5 text-[10px] leading-none text-white hover:bg-black/75"
+                                onClick={() => promoteFen95EditFirstImg(url)}
+                              >
+                                设为主图
+                              </button>
+                            ) : null}
+                          </div>
+                        )
+                      })}
+                      <label
+                        className={cn(
+                          "flex size-20 cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed bg-muted/20 text-xs text-muted-foreground hover:bg-muted/40",
+                          (fen95EditUploading || fen95Edit.generalImgs.length >= MAX_FEN95_LISTING_IMAGES) &&
+                            "pointer-events-none opacity-50",
+                        )}
+                      >
+                        {fen95EditUploading ? <Loader2 className="size-5 animate-spin" /> : <ImagePlus className="size-5" />}
+                        <span>上传</span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          multiple
+                          className="sr-only"
+                          disabled={fen95EditUploading || fen95Edit.generalImgs.length >= MAX_FEN95_LISTING_IMAGES}
+                          onChange={(event) => {
+                            const files = event.target.files ? Array.from(event.target.files) : []
+                            event.target.value = ""
+                            void handleFen95EditUpload(files, "general")
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      至少 2 张、最多 {MAX_FEN95_LISTING_IMAGES} 张 https 图片；支持上传 JPG、PNG、WebP（可多选）
+                    </p>
                   </div>
                 </div>
                 <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
@@ -2864,11 +3137,58 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                     idPrefix="fen95-edit"
                   />
                 </div>
+                <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 sm:col-span-2">
+                    <Label>95分类目属性（销售属性 / 基础属性）</Label>
+                    <span className="text-xs text-muted-foreground">
+                      {fen95EditPropertyLoading ? "加载中…" : `${fen95EditPropertyRows.length} 项`}
+                    </span>
+                  </div>
+                  {fen95EditPropertyLoading ? (
+                    <p className="text-xs text-muted-foreground sm:col-span-2">属性加载中…</p>
+                  ) : fen95EditPropertyError ? (
+                    <p className="text-xs text-amber-700 dark:text-amber-300 sm:col-span-2">{fen95EditPropertyError}</p>
+                  ) : fen95EditPropertyRows.length === 0 ? (
+                    <p className="text-xs text-muted-foreground sm:col-span-2">
+                      该类目暂无销售属性/基础属性（可直接提交）
+                    </p>
+                  ) : (
+                    fen95EditPropertyRows.map((row) => (
+                      <div key={row.id} className="space-y-1.5">
+                        <Label htmlFor={`fen95-edit-prop-${row.id}`}>
+                          {row.name}
+                          {row.is_required === 1 ? <span className="ml-0.5 text-destructive">*</span> : null}
+                          <span className="ml-1 text-[10px] font-normal text-muted-foreground">
+                            {row.property_type === 0 ? "销售属性" : "基础属性"}
+                          </span>
+                        </Label>
+                        <Fen95PropertyValueField
+                          id={`fen95-edit-prop-${row.id}`}
+                          row={row}
+                          value={fen95Edit.propertyValues?.[String(row.id)] ?? ""}
+                          onChange={(value) =>
+                            setFen95Edit((current) =>
+                              current
+                                ? {
+                                    ...current,
+                                    propertyValues: {
+                                      ...current.propertyValues,
+                                      [String(row.id)]: value,
+                                    },
+                                  }
+                                : current,
+                            )
+                          }
+                        />
+                      </div>
+                    ))
+                  )}
+                </div>
                 <DialogFooter className="flex-row gap-2 border-t pt-4 sm:justify-end">
-                  <Button type="button" variant="outline" onClick={closeFen95EditDialog} disabled={fen95EditSaving}>
+                  <Button type="button" variant="outline" onClick={closeFen95EditDialog} disabled={fen95EditSaving || fen95EditUploading}>
                     取消
                   </Button>
-                  <Button type="submit" disabled={fen95EditSaving}>
+                  <Button type="submit" disabled={fen95EditSaving || fen95EditUploading}>
                     {fen95EditSaving ? "提交中…" : "提交修改并重新上架"}
                   </Button>
                 </DialogFooter>
