@@ -57,7 +57,7 @@ export const navigation: NavGroup[] = [
       {
         title: "供应商",
         href: "/products/suppliers",
-        permission: "menu.procurement",
+        permission: "menu.suppliers",
         description: "维护采购供应商档案，采购单选择后自动带出联系人。",
       },
       {

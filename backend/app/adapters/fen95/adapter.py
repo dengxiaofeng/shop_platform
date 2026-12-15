@@ -69,7 +69,7 @@ FEN95_ORDER_CODE_MAP: dict[str, tuple[str, str]] = {
     "6005": ("cancelled", "cancelled"),
 }
 
-# 商品 remote_status：goodsInfo.status
+# goodsInfo 接口 data.status（1-based）：1待上架 2出售中 3已售出 4已下架 5已下单
 FEN95_GOODS_STATUS_MAP = {
     1: "pending",
     2: "active",
@@ -77,6 +77,73 @@ FEN95_GOODS_STATUS_MAP = {
     4: "inactive",
     5: "ordered",
 }
+FEN95_GOODS_INFO_STATUS_LABELS = {
+    1: "待上架",
+    2: "出售中",
+    3: "已售出",
+    4: "已下架",
+    5: "已下单",
+}
+
+# 3.2 产品状态值说明（getOrderList / merchantOrderInfo 的 goods_info.status，0-based）：
+# 0 已上架；1 待定；2 已下架；3 已售出
+FEN95_PRODUCT_STATUS_MAP = {
+    0: "active",
+    1: "pending",
+    2: "inactive",
+    3: "sold",
+}
+FEN95_PRODUCT_STATUS_LABELS = {
+    0: "已上架",
+    1: "待定",
+    2: "已下架",
+    3: "已售出",
+}
+
+# 3.3 产品审核状态值说明（goods_info.audit_status / 审核结果回调）：
+# 0 待审核；1 审核通过；2 审核不通过；3 退回修改
+FEN95_AUDIT_STATUS_KEYS = {
+    0: "pending",
+    1: "approved",
+    2: "rejected",
+    3: "returned",
+}
+FEN95_AUDIT_STATUS_LABELS = {
+    0: "待审核",
+    1: "审核通过",
+    2: "审核不通过",
+    3: "退回修改",
+}
+
+
+def fen95_int_code(value: Any) -> int | None:
+    """解析接口状态码（int/str 均可），无法解析或布尔值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def fen95_product_status_info(value: Any) -> dict[str, Any]:
+    """按 3.2 产品状态值解析：0 已上架 / 1 待定 / 2 已下架 / 3 已售出。"""
+    code = fen95_int_code(value)
+    return {
+        "code": code,
+        "key": FEN95_PRODUCT_STATUS_MAP.get(code, "unknown"),
+        "label": FEN95_PRODUCT_STATUS_LABELS.get(code, ""),
+    }
+
+
+def fen95_audit_status_info(value: Any) -> dict[str, Any]:
+    """按 3.3 产品审核状态值解析：0 待审核 / 1 审核通过 / 2 审核不通过 / 3 退回修改。"""
+    code = fen95_int_code(value)
+    return {
+        "code": code,
+        "key": FEN95_AUDIT_STATUS_KEYS.get(code, "unknown"),
+        "label": FEN95_AUDIT_STATUS_LABELS.get(code, ""),
+    }
 
 PATH_ADD_GOODS = "/api_tob/addOrderGoods/v1.0"
 PATH_UPDATE_ORDER_GOODS = "/api_tob/updateOrderGoods/v1.0"
@@ -522,6 +589,8 @@ def normalize_hang_sale_order(remote: dict) -> dict | None:
     goods_info = remote.get("goods_info") if isinstance(remote.get("goods_info"), dict) else {}
     buyer_info = remote.get("buyer_info") if isinstance(remote.get("buyer_info"), dict) else {}
     address = remote.get("address_info") if isinstance(remote.get("address_info"), dict) else {}
+    product_status = fen95_product_status_info(goods_info.get("status"))
+    audit_status = fen95_audit_status_info(goods_info.get("audit_status"))
     if not sell_no and not goods_sn:
         return None
     external_id = sell_no or str(buyer_info.get("buyer_order_number") or goods_sn)
@@ -568,7 +637,17 @@ def normalize_hang_sale_order(remote: dict) -> dict | None:
                 "productId": goods_sn,
             }
         ],
-        "fen95": {"goods_sn": goods_sn, "order_status": remote_status, "goods_status": goods_info.get("status")},
+        "fen95": {
+            "goods_sn": goods_sn,
+            "order_status": remote_status,
+            "goods_status": goods_info.get("status"),
+            "product_status_code": product_status["code"],
+            "product_status": product_status["key"],
+            "product_status_label": product_status["label"],
+            "audit_status": audit_status["code"],
+            "audit_status_key": audit_status["key"],
+            "audit_status_label": audit_status["label"],
+        },
     }
 
 
@@ -719,13 +798,54 @@ class Fen95Adapter(PlatformAdapter):
         goods_sn = str(external_listing_id or "").strip()
         if not goods_sn:
             return self._fail(RuntimeError("缺少 goods_sn"), action="get_product_status")
+        client = self.client_for(account)
         try:
-            data = self.client_for(account).goods_info(goods_sn)
+            data = client.goods_info(goods_sn)
         except Exception as exc:  # noqa: BLE001
             return self._fail(exc, action="get_product_status")
-        status_code = data.get("status")
-        remote_status = FEN95_GOODS_STATUS_MAP.get(int(status_code), "unknown") if status_code is not None else "unknown"
-        return self._ok("查询成功", remote_status=remote_status, external_id=goods_sn, data=data)
+        goods_info_data = data if isinstance(data, dict) else {}
+        status_code = fen95_int_code(goods_info_data.get("status"))
+        remote_status = FEN95_GOODS_STATUS_MAP.get(status_code, "unknown") if status_code is not None else "unknown"
+
+        # getOrderList.goods_info 使用 3.2 产品状态（0-based）与 3.3 审核状态，
+        # 用于补充审核状态；查询失败不影响商品状态核对。
+        product_status = {"code": None, "key": "unknown", "label": ""}
+        audit_status = {"code": None, "key": "unknown", "label": ""}
+        order_goods_info: dict[str, Any] = {}
+        try:
+            rows = client.get_order_list([goods_sn])
+        except Exception:  # noqa: BLE001 - 订单列表查询失败不阻断商品状态核对
+            rows = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            candidate = row.get("goods_info")
+            if not isinstance(candidate, dict):
+                continue
+            row_sn = str(row.get("goods_sn") or candidate.get("goods_sn") or "").strip()
+            if row_sn and row_sn != goods_sn:
+                continue
+            order_goods_info = candidate
+            break
+        if order_goods_info:
+            product_status = fen95_product_status_info(order_goods_info.get("status"))
+            audit_status = fen95_audit_status_info(order_goods_info.get("audit_status"))
+            if remote_status == "unknown" and product_status["key"] != "unknown":
+                remote_status = product_status["key"]
+
+        enriched = {
+            **goods_info_data,
+            "goods_info_status": status_code,
+            "goods_info_status_label": FEN95_GOODS_INFO_STATUS_LABELS.get(status_code, ""),
+            "product_status": product_status["code"],
+            "product_status_key": product_status["key"],
+            "product_status_label": product_status["label"],
+            "audit_status": audit_status["code"],
+            "audit_status_key": audit_status["key"],
+            "audit_status_label": audit_status["label"],
+            "order_goods_info": order_goods_info or None,
+        }
+        return self._ok("查询成功", remote_status=remote_status, external_id=goods_sn, data=enriched)
 
     def get_orders(self, account, **kwargs) -> dict:
         goods_sn_list = kwargs.get("goods_sn_list")

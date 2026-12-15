@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { AlertCircle, Check, ChevronRight, CircleHelp, ExternalLink, Globe, Languages, Search, Store } from "lucide-react"
 import { toast } from "sonner"
 import { api } from "@/lib/api"
@@ -14,6 +14,7 @@ import { useConfirm } from "@/components/layout/confirm-provider"
 import { emptyFen95PublicValues, Fen95PublicFieldItems, fen95PublicFromApi, fen95PublicPayload, type Fen95PublicApi, type Fen95PublicValues, type Fen95QualityOption } from "@/components/layout/fen95-public-fields"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { FilterSelect } from "@/components/ui/filter-select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -52,6 +53,50 @@ type Product = {
   model_name?: string | null
 }
 type Products = { items: Product[]; total: number; page: number; page_size: number }
+type Fen95AuditInfo = {
+  status?: number | string
+  key?: string
+  label?: string
+  reason?: string
+  retrieve_info?: unknown
+  source?: string
+  received_at?: string
+}
+/** 95分最近一次核对返回的产品状态（3.2）与审核状态（3.3） */
+type Fen95RemoteStatusInfo = {
+  goods_info_status?: number | string | null
+  goods_info_status_label?: string
+  product_status?: number | string | null
+  product_status_key?: string
+  product_status_label?: string
+  audit_status?: number | string | null
+  audit_status_key?: string
+  audit_status_label?: string
+  synced_at?: string
+}
+
+type Fen95ListingFields = Fen95PublicApi & {
+  goods_sn?: string
+  title?: string
+  price?: number | string
+  first_img?: string
+  general_imgs?: string[]
+  brand_id?: number | string
+  l1_category_id?: number | string
+  l2_category_id?: number | string
+  property_list?: { id?: number; name?: string; property_type?: number; value?: string }[]
+  [key: string]: unknown
+}
+
+type Fen95EditState = {
+  listing: Listing
+  title: string
+  price: string
+  firstImg: string
+  generalImgs: string
+  publicValues: Fen95PublicValues
+}
+
 type Listing = {
   id: number
   product_id: number
@@ -61,6 +106,8 @@ type Listing = {
   platform: string
   platform_code?: string
   shop: string
+  account_id?: number
+  sku_id?: number
   desired_status: string
   remote_status: string
   price: string
@@ -70,6 +117,15 @@ type Listing = {
   ebay_offer_id?: string | null
   ebay_listing_id?: string | null
   ebay_view_item_url?: string | null
+  /** 95分最近一次审核结果（4.6 回调 / 商品审核事件） */
+  fen95_audit?: Fen95AuditInfo | null
+  /** 95分最近一次核对的产品状态（3.2）与审核状态（3.3）快照 */
+  fen95_remote_status?: Fen95RemoteStatusInfo | null
+  /** 95分最近一次提交/挂售使用的字段快照（修改信息表单回填） */
+  fen95_fields?: Fen95ListingFields
+  /** 95分是否允许修改信息（已下架 / 审核中退回修改） */
+  fen95_editable?: boolean
+  fen95_edit_label?: string
   published_at?: string | null
   delisted_at?: string | null
   last_error?: string | null
@@ -229,6 +285,80 @@ const statusLabels: Record<string, string> = {
 
 function listingIsInactive(item: Listing) {
   return item.desired_status === "inactive" || item.remote_status === "inactive" || item.remote_status === "delisted"
+}
+
+function listingFen95Returned(item: Listing) {
+  return (
+    item.platform_code === "fen95" &&
+    item.remote_status === "failed" &&
+    String(item.fen95_audit?.status ?? "") === "3"
+  )
+}
+
+function listingFen95FailedRejected(item: Listing) {
+  return (
+    item.platform_code === "fen95" &&
+    item.remote_status === "failed" &&
+    String(item.fen95_audit?.status ?? "") === "2"
+  )
+}
+
+/** 95分平台状态文案：产品状态按 3.2（已上架/待定/已下架/已售出），审核状态按 3.3 */
+function listingFen95StatusLabel(item: Listing): string {
+  if (item.platform_code !== "fen95") return statusLabels[item.remote_status] || item.remote_status
+  const auditStatus = String(item.fen95_audit?.status ?? item.fen95_remote_status?.audit_status ?? "")
+  if (listingFen95Returned(item)) return "审核中退回修改"
+  if (item.remote_status === "failed") {
+    if (listingFen95FailedRejected(item)) return "审核不通过"
+    return statusLabels[item.remote_status] || item.remote_status
+  }
+  if (item.remote_status === "publishing" || item.remote_status === "pending") {
+    if (auditStatus === "0") return "待审核"
+    return "待定"
+  }
+  if (item.remote_status === "active" || item.remote_status === "listed") return "已上架"
+  if (item.remote_status === "inactive" || item.remote_status === "delisted") return "已下架"
+  if (item.remote_status === "sold") return "已售出"
+  if (item.remote_status === "ordered") return "已下单"
+  return statusLabels[item.remote_status] || item.remote_status
+}
+
+/** 95分平台状态提示：展示 3.2 产品状态 / 3.3 审核状态快照 */
+function listingFen95StatusHint(item: Listing): string | undefined {
+  if (item.platform_code !== "fen95") return undefined
+  const remote = item.fen95_remote_status
+  const parts: string[] = []
+  if (remote) {
+    if (remote.product_status_label) {
+      parts.push(`产品状态：${remote.product_status_label}${remote.product_status !== undefined && remote.product_status !== null ? `（${remote.product_status}）` : ""}`)
+    } else if (remote.goods_info_status_label) {
+      parts.push(`产品状态：${remote.goods_info_status_label}`)
+    }
+    if (remote.audit_status_label) {
+      parts.push(`审核状态：${remote.audit_status_label}${remote.audit_status !== undefined && remote.audit_status !== null ? `（${remote.audit_status}）` : ""}`)
+    }
+    if (remote.synced_at) parts.push(`核对于 ${formatListingTime(remote.synced_at)}`)
+  }
+  const audit = item.fen95_audit
+  if (audit?.label && audit.label !== remote?.audit_status_label) {
+    parts.push(`审核状态：${audit.label}`)
+  }
+  if (audit?.reason && (listingFen95Returned(item) || listingFen95FailedRejected(item))) {
+    parts.push(`原因：${audit.reason}`)
+  }
+  return parts.length ? parts.join(" · ") : undefined
+}
+
+function listingFen95Editable(item: Listing) {
+  if (item.platform_code !== "fen95") return false
+  if (listingIsInactive(item) || listingFen95Returned(item)) return true
+  return Boolean(item.fen95_editable)
+}
+
+function listingFen95EditLabel(item: Listing) {
+  if (listingFen95Returned(item)) return "审核中退回修改"
+  if (listingIsInactive(item)) return "已下架"
+  return item.fen95_edit_label || ""
 }
 
 function listingCanUnpublish(item: Listing) {
@@ -625,6 +755,11 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [descriptionPreviewKey, setDescriptionPreviewKey] = useState<string | null>(null)
   const [templateLoadingKey, setTemplateLoadingKey] = useState<string | null>(null)
   const [listActingId, setListActingId] = useState<number | null>(null)
+  const [fen95Edit, setFen95Edit] = useState<Fen95EditState | null>(null)
+  const [fen95EditSaving, setFen95EditSaving] = useState(false)
+  const [fen95EditError, setFen95EditError] = useState("")
+  const [fen95EditQualities, setFen95EditQualities] = useState<Fen95QualityOption[]>([])
+  const fen95EditRequestRef = useRef(0)
   const [listPage, setListPage] = useState(1)
   const [listPageSize, setListPageSize] = useState(10)
   const [listQuery, setListQuery] = useState("")
@@ -1607,6 +1742,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                       desired_status: "inactive",
                       remote_status: result.data?.remote_status || "inactive",
                       delisted_at: new Date().toISOString(),
+                      ...(row.platform_code === "fen95" ? { fen95_editable: true, fen95_edit_label: "已下架" } : {}),
                     }
                   : row,
               ),
@@ -1650,13 +1786,16 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                       remote_status: result.data?.remote_status || "pending",
                       published_at: new Date().toISOString(),
                       delisted_at: null,
+                      ...(row.platform_code === "fen95"
+                        ? { fen95_editable: false, fen95_edit_label: "", fen95_audit: null, fen95_remote_status: null }
+                        : {}),
                     }
                   : row,
               ),
             }
           : current,
       )
-      toast.success("已重新上架")
+      toast.success(result.message || (item.platform_code === "fen95" ? "已提交重新上架审核" : "已重新上架"))
     } catch {
       toast.error("重新上架失败，请检查网络连接")
     } finally {
@@ -1691,6 +1830,201 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     } finally {
       setListActingId(null)
     }
+  }
+
+  function openFen95EditDialog(item: Listing) {
+    const fields = item.fen95_fields || {}
+    const rawImages = Array.isArray(fields.general_imgs)
+      ? fields.general_imgs.map((url) => String(url || "").trim()).filter(Boolean)
+      : []
+    const priceValue = fields.price ?? Math.round(Number(item.price || 0))
+    const requestId = fen95EditRequestRef.current + 1
+    fen95EditRequestRef.current = requestId
+    setFen95Edit({
+      listing: item,
+      title: String(fields.title || item.product_title || ""),
+      price: priceValue === null || priceValue === undefined || priceValue === "" ? "" : String(priceValue),
+      firstImg: String(fields.first_img || rawImages[0] || ""),
+      generalImgs: rawImages.join("\n"),
+      publicValues: fen95PublicFromApi(fields),
+    })
+    setFen95EditError("")
+    setFen95EditQualities([])
+    if (!item.account_id) return
+    const categoryId = fields.l2_category_id ?? fields.l1_category_id
+    const params = new URLSearchParams({ account_id: String(item.account_id) })
+    if (categoryId !== null && categoryId !== undefined && categoryId !== "") {
+      params.set("category_id", String(categoryId))
+    } else if (item.sku_id) {
+      params.set("sku_id", String(item.sku_id))
+    } else {
+      return
+    }
+    api<{ qualities?: Fen95QualityOption[] }>(`/platforms/fen95/properties?${params.toString()}`)
+      .then((result) => {
+        if (fen95EditRequestRef.current !== requestId) return
+        if (result.code === 0 && Array.isArray(result.data?.qualities)) {
+          setFen95EditQualities(result.data.qualities)
+        }
+      })
+      .catch(() => {})
+  }
+
+  function closeFen95EditDialog() {
+    if (fen95EditSaving) return
+    fen95EditRequestRef.current += 1
+    setFen95Edit(null)
+  }
+
+  async function submitFen95Edit(event: FormEvent) {
+    event.preventDefault()
+    if (!fen95Edit || fen95EditSaving) return
+    const title = fen95Edit.title.trim()
+    const price = Math.round(Number(fen95Edit.price))
+    const imageLines = fen95Edit.generalImgs
+      .split(/[\n,，]+/)
+      .map((url) => url.trim())
+      .filter(Boolean)
+    const validImages = Array.from(new Set(imageLines.filter((url) => url.startsWith("https://"))))
+    const firstImg = fen95Edit.firstImg.trim() || validImages[0] || ""
+    if (!title) {
+      setFen95EditError("请填写挂售标题")
+      return
+    }
+    if (!Number.isFinite(price) || price <= 0) {
+      setFen95EditError("请填写有效的售价（元）")
+      return
+    }
+    if (!firstImg.startsWith("https://")) {
+      setFen95EditError("主图地址须为 https:// 开头")
+      return
+    }
+    if (validImages.length < 2) {
+      setFen95EditError("至少需要 2 张 https:// 商品图（轮播图每行一个地址）")
+      return
+    }
+    const publicPayload = fen95PublicPayload(fen95Edit.publicValues)
+    setFen95EditSaving(true)
+    setFen95EditError("")
+    const listingId = fen95Edit.listing.id
+    try {
+      const result = await api<{ listing_id: number; remote_status: string; price?: string }>(
+        "/platform-products/update-info",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            listing_id: listingId,
+            fen95: {
+              title,
+              price,
+              first_img: firstImg,
+              general_imgs: validImages,
+              ...publicPayload,
+            },
+          }),
+        },
+      )
+      if (result.code !== 0) {
+        setFen95EditError(result.message || "修改商品信息失败")
+        return
+      }
+      setListings((current) =>
+        current
+          ? {
+              ...current,
+              items: current.items.map((row) =>
+                row.id === listingId
+                  ? {
+                      ...row,
+                      desired_status: "active",
+                      remote_status: result.data?.remote_status || "publishing",
+                      price: result.data?.price ?? row.price,
+                      published_at: new Date().toISOString(),
+                      delisted_at: null,
+                      fen95_editable: false,
+                      fen95_edit_label: "",
+                      fen95_audit: null,
+                      fen95_remote_status: null,
+                      fen95_fields: {
+                        ...(row.fen95_fields || {}),
+                        title,
+                        price,
+                        first_img: firstImg,
+                        general_imgs: validImages,
+                        ...publicPayload,
+                      },
+                    }
+                  : row,
+              ),
+            }
+          : current,
+      )
+      fen95EditRequestRef.current += 1
+      setFen95Edit(null)
+      toast.success(result.message || "商品信息已提交，等待平台处理")
+    } catch {
+      setFen95EditError("修改商品信息失败，请检查网络连接")
+    } finally {
+      setFen95EditSaving(false)
+    }
+  }
+
+  function renderListingActions(item: Listing) {
+    const busy = listActingId === item.id
+    const inactive = listingIsInactive(item)
+    const fen95Returned = listingFen95Returned(item)
+    const editButton = listingFen95Editable(item) ? (
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={busy}
+        onClick={() => openFen95EditDialog(item)}
+      >
+        修改信息
+      </Button>
+    ) : null
+    if (inactive) {
+      return (
+        <div className="flex flex-wrap items-center gap-2">
+          {editButton}
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void republishListing(item)}>
+            重新上架
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="text-destructive hover:text-destructive"
+            disabled={busy}
+            onClick={() => void deleteListing(item)}
+          >
+            删除
+          </Button>
+        </div>
+      )
+    }
+    if (fen95Returned) {
+      return (
+        <div className="flex flex-wrap items-center gap-2">
+          {editButton}
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void republishListing(item)}>
+            重新上架
+          </Button>
+        </div>
+      )
+    }
+    if (canUnpublish && listingCanUnpublish(item)) {
+      return (
+        <div className="flex flex-wrap items-center gap-2">
+          {editButton}
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void unpublishListing(item)}>
+            下架
+          </Button>
+        </div>
+      )
+    }
+    return editButton ?? <span className="text-xs text-muted-foreground">—</span>
   }
 
   return (
@@ -1787,8 +2121,11 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                       <td className="px-5 py-3">{statusLabels[item.desired_status] || item.desired_status}</td>
                       <td className="px-5 py-3">
                         <div className="flex flex-col gap-1">
-                          <span className={cn((item.remote_status === "failed" || item.desired_status === "failed") && "text-destructive")}>
-                            {statusLabels[item.remote_status] || item.remote_status}
+                          <span
+                            className={cn((item.remote_status === "failed" || item.desired_status === "failed") && "text-destructive")}
+                            title={listingFen95StatusHint(item)}
+                          >
+                            {listingFen95StatusLabel(item)}
                           </span>
                           {item.needs_sync ? (
                             <span
@@ -1798,9 +2135,9 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                               待同步
                             </span>
                           ) : null}
-                          {(item.remote_status === "failed" || item.desired_status === "failed") && item.last_error ? (
-                            <p className="max-w-[200px] truncate text-xs text-destructive" title={item.last_error}>
-                              {item.last_error}
+                          {(item.remote_status === "failed" || item.desired_status === "failed") && (item.fen95_audit?.reason || item.last_error) ? (
+                            <p className="max-w-[200px] truncate text-xs text-destructive" title={item.fen95_audit?.reason || item.last_error || undefined}>
+                              {listingFen95Returned(item) ? item.fen95_audit?.reason || item.last_error : item.last_error}
                             </p>
                           ) : null}
                         </div>
@@ -1834,43 +2171,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                           item.external_listing_id || "—"
                         )}
                       </td>
-                      <td className="px-5 py-3">
-                        {listingIsInactive(item) ? (
-                          <div className="flex items-center gap-2">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              disabled={listActingId === item.id}
-                              onClick={() => void republishListing(item)}
-                            >
-                              重新上架
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="text-destructive hover:text-destructive"
-                              disabled={listActingId === item.id}
-                              onClick={() => void deleteListing(item)}
-                            >
-                              删除
-                            </Button>
-                          </div>
-                        ) : canUnpublish && listingCanUnpublish(item) ? (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={listActingId === item.id}
-                            onClick={() => void unpublishListing(item)}
-                          >
-                            下架
-                          </Button>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        )}
-                      </td>
+                      <td className="px-5 py-3">{renderListingActions(item)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -2473,6 +2774,109 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
           </div>
         </>
       )}
+
+      <Dialog
+        open={Boolean(fen95Edit)}
+        onOpenChange={(open) => {
+          if (!open) closeFen95EditDialog()
+        }}
+      >
+        <DialogContent className="max-w-2xl gap-0 p-0">
+          {fen95Edit ? (
+            <>
+              <DialogHeader className="border-b p-5 pr-10 pb-4">
+                <DialogTitle>修改 95分 商品信息</DialogTitle>
+                <DialogDescription>
+                  商品「{fen95Edit.listing.product_title}」当前为「{listingFen95EditLabel(fen95Edit.listing) || "可修改"}」，提交后将重新进入 95分 异步处理/内审并重新上架。
+                </DialogDescription>
+              </DialogHeader>
+              <form onSubmit={submitFen95Edit} className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
+                {listingFen95Returned(fen95Edit.listing) && (fen95Edit.listing.fen95_audit?.reason || fen95Edit.listing.last_error) ? (
+                  <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
+                    退回原因：{fen95Edit.listing.fen95_audit?.reason || fen95Edit.listing.last_error}
+                  </div>
+                ) : null}
+                {fen95EditError ? (
+                  <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
+                    {fen95EditError}
+                  </div>
+                ) : null}
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label htmlFor="fen95-edit-title">挂售标题</Label>
+                    <Input
+                      id="fen95-edit-title"
+                      value={fen95Edit.title}
+                      maxLength={128}
+                      placeholder="95分挂售标题"
+                      onChange={(event) => setFen95Edit((current) => (current ? { ...current, title: event.target.value } : current))}
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      不超过 128 个字符；商品编号 {fen95Edit.listing.external_listing_id || "—"}
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="fen95-edit-price">售价（元）</Label>
+                    <Input
+                      id="fen95-edit-price"
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={fen95Edit.price}
+                      onChange={(event) => setFen95Edit((current) => (current ? { ...current, price: event.target.value } : current))}
+                    />
+                    <p className="text-[11px] text-muted-foreground">提交时自动调整为 9 结尾价格</p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="fen95-edit-first-img">主图地址 first_img</Label>
+                    <Input
+                      id="fen95-edit-first-img"
+                      value={fen95Edit.firstImg}
+                      placeholder="https://..."
+                      onChange={(event) => setFen95Edit((current) => (current ? { ...current, firstImg: event.target.value } : current))}
+                    />
+                    <p className="text-[11px] text-muted-foreground">须为 https:// 公网可访问图片</p>
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label htmlFor="fen95-edit-general-imgs">轮播图 general_imgs（每行一个 https 地址）</Label>
+                    <textarea
+                      id="fen95-edit-general-imgs"
+                      rows={4}
+                      value={fen95Edit.generalImgs}
+                      placeholder={"https://...\nhttps://..."}
+                      className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onChange={(event) => setFen95Edit((current) => (current ? { ...current, generalImgs: event.target.value } : current))}
+                    />
+                    <p className="text-[11px] text-muted-foreground">至少 2 张 https 图片，最多 15 张</p>
+                  </div>
+                </div>
+                <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 sm:col-span-2">
+                    <Label>95分公共属性</Label>
+                    <span className="text-xs text-muted-foreground">
+                      {fen95EditQualities.length ? "成色可按类目业务线选择" : "成色可直接填写 ID"}
+                    </span>
+                  </div>
+                  <Fen95PublicFieldItems
+                    values={fen95Edit.publicValues}
+                    onChange={(next) => setFen95Edit((current) => (current ? { ...current, publicValues: next } : current))}
+                    qualities={fen95EditQualities}
+                    idPrefix="fen95-edit"
+                  />
+                </div>
+                <DialogFooter className="flex-row gap-2 border-t pt-4 sm:justify-end">
+                  <Button type="button" variant="outline" onClick={closeFen95EditDialog} disabled={fen95EditSaving}>
+                    取消
+                  </Button>
+                  <Button type="submit" disabled={fen95EditSaving}>
+                    {fen95EditSaving ? "提交中…" : "提交修改并重新上架"}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

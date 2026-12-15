@@ -60,7 +60,7 @@ def _clean_name(raw: Any) -> tuple[str | None, str | None]:
 
 def register_supplier_routes(bp: Blueprint) -> None:
     @bp.get("/suppliers")
-    @permission_required("menu.procurement")
+    @permission_required("menu.suppliers", "menu.procurement", mode="any")
     def list_suppliers():
         try:
             page = max(1, int(request.args.get("page", "1")))
@@ -124,7 +124,7 @@ def register_supplier_routes(bp: Blueprint) -> None:
         )
 
     @bp.get("/suppliers/options")
-    @permission_required("menu.procurement")
+    @permission_required("menu.suppliers", "menu.procurement", mode="any")
     def supplier_options():
         """采购单供应商选择器：只返回启用状态的供应商。"""
         query = request.args.get("q", "").strip()[:100]

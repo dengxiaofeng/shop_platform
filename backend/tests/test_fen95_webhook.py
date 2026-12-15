@@ -183,6 +183,36 @@ def test_normalize_hang_sale_order_status_codes():
     assert build("1")["payment_status"] == "unpaid"
 
 
+def test_normalize_hang_sale_order_includes_fen95_32_33_status():
+    from app.adapters.fen95.adapter import normalize_hang_sale_order
+
+    remote = {
+        "goods_sn": "G1",
+        "sell_order_number": "SO1",
+        "goods_info": {"goods_sn": "G1", "price": "100", "status": 0, "audit_status": 3},
+        "buyer_info": {},
+    }
+    order = normalize_hang_sale_order(remote)
+    meta = order["fen95"]
+    assert meta["goods_status"] == 0
+    assert meta["product_status_code"] == 0
+    assert meta["product_status"] == "active"
+    assert meta["product_status_label"] == "已上架"
+    assert meta["audit_status"] == 3
+    assert meta["audit_status_key"] == "returned"
+    assert meta["audit_status_label"] == "退回修改"
+    for code, key, label in [
+        (0, "pending", "待审核"),
+        (1, "approved", "审核通过"),
+        (2, "rejected", "审核不通过"),
+        (3, "returned", "退回修改"),
+    ]:
+        meta = normalize_hang_sale_order(
+            {**remote, "goods_info": {**remote["goods_info"], "audit_status": code}}
+        )["fen95"]
+        assert (meta["audit_status"], meta["audit_status_key"], meta["audit_status_label"]) == (code, key, label)
+
+
 def test_normalize_hang_sale_order_paid_when_pay_time_present():
     from app.adapters.fen95.adapter import normalize_hang_sale_order
 

@@ -11,7 +11,12 @@ from typing import Any, TypedDict
 from flask import current_app, jsonify
 from sqlalchemy import or_, select
 
-from app.adapters.fen95 import verify_token
+from app.adapters.fen95 import (
+    FEN95_AUDIT_STATUS_KEYS,
+    FEN95_AUDIT_STATUS_LABELS,
+    fen95_audit_status_info,
+    verify_token,
+)
 from app.common.credentials import decrypt_credentials
 from app.common.time import utcnow
 from app.extensions import db
@@ -511,6 +516,20 @@ def _listing_for_goods_sn(account: PlatformAccount, goods_sn: str) -> PlatformPr
     )
 
 
+def _clear_fen95_pending(meta: dict[str, Any]) -> None:
+    """清理提交修改/重新上架后的异步处理标记（收到审核/上架结果即结束等待）。"""
+    from app.services.publishing import _FEN95_AUDIT_PENDING_KEY
+
+    meta.pop(_FEN95_AUDIT_PENDING_KEY, None)
+
+
+def _mark_fen95_pending(meta: dict[str, Any], now: Any | None = None) -> None:
+    """记录审核中时间：定时核对在等待平台审核期间不覆盖本地审核中状态。"""
+    from app.services.publishing import _FEN95_AUDIT_PENDING_KEY
+
+    meta[_FEN95_AUDIT_PENDING_KEY] = (now or utcnow()).isoformat()
+
+
 def _reconcile_listing_if_exists(account: PlatformAccount, goods_sn: str) -> bool:
     listing = _listing_for_goods_sn(account, goods_sn)
     if listing is None:
@@ -521,7 +540,24 @@ def _reconcile_listing_if_exists(account: PlatformAccount, goods_sn: str) -> boo
     return True
 
 
-_FEN95_AUDIT_LABELS = {1: "审核通过", 2: "瑕疵通过", 3: "不通过"}
+def _fen95_audit_meta(
+    audit_status: int | None,
+    *,
+    reason: str,
+    retrieve_info: Any = None,
+    source: str,
+) -> dict[str, Any]:
+    """统一构造 95分审核状态（3.3：0 待审核 / 1 审核通过 / 2 审核不通过 / 3 退回修改）。"""
+    info = fen95_audit_status_info(audit_status)
+    return {
+        "status": audit_status,
+        "key": info["key"],
+        "label": info["label"],
+        "reason": reason,
+        "retrieve_info": retrieve_info,
+        "source": source,
+        "received_at": utcnow().isoformat(),
+    }
 
 
 def _append_listing_log(
@@ -585,38 +621,61 @@ def _notify_fen95_listing_issue(
 def _apply_goods_audit(
     account: PlatformAccount, payload: dict[str, Any], goods_sn: str
 ) -> dict[str, Any]:
-    """事件 6 商品审核任务：不通过标记失败；通过/瑕疵通过以 goodsInfo 实际状态为准核对。"""
+    """事件 6 商品审核任务：按 3.3 审核状态落库并更新挂售状态。
+
+    0 待审核：保持审核中；1 审核通过：以 goodsInfo 实际状态为准核对；
+    2 审核不通过：失败且不可修改；3 退回修改：失败但允许修改信息重提。
+    """
     detail: dict[str, Any] = {"goods_sn": goods_sn, "matched": False, "reconciled": False}
     listing = _listing_for_goods_sn(account, goods_sn)
     if listing is None:
         return detail
     detail["matched"] = True
-    raw_status = payload.get("audit_status")
-    try:
-        audit_status = int(raw_status) if raw_status is not None else None
-    except (TypeError, ValueError):
-        audit_status = None
+    info = fen95_audit_status_info(payload.get("audit_status"))
+    audit_status = info["code"]
     reason = str(payload.get("reason") or "").strip()
     meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
-    meta["fen95_audit"] = {
-        "status": audit_status,
-        "label": _FEN95_AUDIT_LABELS.get(audit_status, ""),
-        "reason": reason,
-        "retrieve_info": payload.get("retrieve_info"),
-        "received_at": utcnow().isoformat(),
-    }
-    listing.payload = meta
+    meta["fen95_audit"] = _fen95_audit_meta(
+        audit_status,
+        reason=reason,
+        retrieve_info=payload.get("retrieve_info"),
+        source="goods_audit",
+    )
     detail["audit_status"] = audit_status
-    if audit_status == 3:
-        listing.remote_status = "failed"
-        listing.last_synced_at = utcnow()
+    now = utcnow()
+    external_id = str(
+        payload.get("_requestId") or f"goods_audit:{goods_sn}:{audit_status}:{reason}"
+    )
+    if audit_status == 0:
+        _mark_fen95_pending(meta, now)
+        listing.payload = meta
+        listing.remote_status = "publishing"
+        listing.last_synced_at = now
         _append_listing_log(
             listing,
             action="goods_audit",
-            external_id=str(payload.get("_requestId") or f"goods_audit:{goods_sn}:{reason}"),
+            external_id=external_id,
+            result="pending",
+            error_category="audit_pending",
+            request_snapshot=payload,
+            response_snapshot={"remote_status": listing.remote_status},
+        )
+        db.session.commit()
+        detail["remote_status"] = listing.remote_status
+        return detail
+    _clear_fen95_pending(meta)
+    listing.payload = meta
+    if audit_status in (2, 3):
+        listing.remote_status = "failed"
+        listing.last_synced_at = now
+        headline = "审核不通过" if audit_status == 2 else "退回修改"
+        _append_listing_log(
+            listing,
+            action="goods_audit",
+            external_id=external_id,
             result="failed",
-            error_category="audit_rejected",
-            error=reason,
+            error_category="audit_rejected" if audit_status == 2 else "audit_returned",
+            error=reason or headline,
             request_snapshot=payload,
             response_snapshot={"remote_status": listing.remote_status},
         )
@@ -624,8 +683,8 @@ def _apply_goods_audit(
             account,
             listing,
             notice_type="listing.audit_rejected",
-            headline="审核未通过",
-            reason=reason,
+            headline=headline,
+            reason=reason or headline,
             goods_sn=goods_sn,
         )
         db.session.commit()
@@ -658,6 +717,7 @@ def _apply_listing_result(
         "shelves_time": payload.get("shelves_time"),
         "received_at": utcnow().isoformat(),
     }
+    _clear_fen95_pending(meta)
     listing.payload = meta
     detail["result"] = result_code
     if result_code == 2:
@@ -1689,14 +1749,14 @@ def handle_fen95_order_refund_callback(
 
 AUDIT_RESULT_EVENT_TYPE = "fen95.audit_result"
 
-AUDIT_STATUS_LABELS: dict[int, str] = {1: "approved", 2: "rejected", 3: "returned"}
+AUDIT_STATUS_LABELS: dict[int, str] = dict(FEN95_AUDIT_STATUS_KEYS)
 
 
 def audit_result_event_id(body: dict[str, Any], query: dict[str, str]) -> str:
     return _content_event_id("audit_result", body, query)
 
 
-_AUDIT_TITLES = {1: "审核通过", 2: "审核未通过", 3: "退回修改"}
+_AUDIT_TITLES = dict(FEN95_AUDIT_STATUS_LABELS)
 
 
 def _notify_audit_result(
@@ -1835,11 +1895,13 @@ def handle_fen95_audit_result_callback(
 
     reason = str(body.get("reason") or "").strip()
     retrieve_info = body.get("retrieve_info")
-    label = AUDIT_STATUS_LABELS[audit_status]
+    key = AUDIT_STATUS_LABELS[audit_status]
+    audit_title = FEN95_AUDIT_STATUS_LABELS.get(audit_status, key)
     detail: dict[str, Any] = {
         "goods_sn": goods_sn,
         "audit_status": audit_status,
-        "audit_label": label,
+        "audit_key": key,
+        "audit_label": audit_title,
         "matched": False,
     }
     try:
@@ -1852,27 +1914,39 @@ def handle_fen95_audit_result_callback(
         if listing is not None:
             detail["matched"] = True
             payload_meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
-            payload_meta["fen95_audit"] = {
-                "status": audit_status,
-                "label": label,
-                "reason": reason,
-                "retrieve_info": retrieve_info,
-                "received_at": utcnow().isoformat(),
-            }
-            listing.payload = payload_meta
-            # 审核通过即上架在售；不通过/退回修改均标记失败（原因写入日志供列表展示）
-            listing.remote_status = "active" if audit_status == 1 else "failed"
-            listing.last_synced_at = utcnow()
+            payload_meta["fen95_audit"] = _fen95_audit_meta(
+                audit_status,
+                reason=reason,
+                retrieve_info=retrieve_info,
+                source="audit_result",
+            )
             now = utcnow()
-            error_message = reason[:1000] if (audit_status != 1 and reason) else None
+            if audit_status == 0:
+                # 待审核：保持审核中，保留 pending 保护等待最终审核结果
+                _mark_fen95_pending(payload_meta, now)
+                listing.remote_status = "publishing"
+            else:
+                _clear_fen95_pending(payload_meta)
+                # 审核通过即上架在售；不通过/退回修改均标记失败（退回修改可编辑重提）
+                listing.remote_status = "active" if audit_status == 1 else "failed"
+            listing.payload = payload_meta
+            listing.last_synced_at = now
+            if audit_status == 0:
+                log_result, error_category, error_message = "pending", "audit_pending", None
+            elif audit_status == 1:
+                log_result, error_category, error_message = "succeeded", None, None
+            else:
+                log_result = "failed"
+                error_category = key
+                error_message = reason[:1000] if reason else None
             db.session.add(
                 PlatformProductLog(
                     platform_product_id=listing.id,
                     action="audit_result",
                     request_id=str(body.get("_requestId") or "")[:64] or None,
                     idempotency_key=external_id[:128],
-                    result="succeeded" if audit_status == 1 else "failed",
-                    error_category=None if audit_status == 1 else label,
+                    result=log_result,
+                    error_category=error_category,
                     error=error_message,
                     started_at=now,
                     finished_at=now,
@@ -1881,7 +1955,8 @@ def handle_fen95_audit_result_callback(
                 )
             )
             detail["remote_status"] = listing.remote_status
-            _notify_audit_result(account, listing, audit_status, label, reason, goods_sn)
+            if audit_status != 0:
+                _notify_audit_result(account, listing, audit_status, key, reason, goods_sn)
     except Exception as exc:  # noqa: BLE001 - 返回失败让 95分 重试
         db.session.rollback()
         failed = db.session.get(WebhookEvent, wh.id)

@@ -2,7 +2,7 @@
 
 import { useSearchParams } from "next/navigation"
 import { useCallback, useEffect, useState, type FormEvent } from "react"
-import { ExternalLink, Loader2, Plus, Store } from "lucide-react"
+import { ExternalLink, Loader2, Plus, RefreshCw, Store } from "lucide-react"
 import { toast } from "sonner"
 import { usePermissions } from "@/components/layout/permissions-context"
 import { Button } from "@/components/ui/button"
@@ -317,6 +317,13 @@ function formatTime(value: string | null | undefined) {
 
 // 店铺账号页屏蔽的平台：红布林店铺不展示，数据与授权保留
 const HIDDEN_PLATFORM_CODES = new Set(["hongbulin"])
+const HEALTH_CHECK_PLATFORMS = new Set(["fen95", "wechat_mp", "ebay"])
+
+function healthView(status: string) {
+  if (status === "healthy") return { label: "连接正常", className: "text-emerald-700 dark:text-emerald-400" }
+  if (status === "down") return { label: "连接异常", className: "text-destructive" }
+  return { label: "连接待检查", className: "" }
+}
 
 export function PlatformWorkspace() {
   const permissions = usePermissions()
@@ -329,6 +336,7 @@ export function PlatformWorkspace() {
   const [editSetup, setEditSetup] = useState<EbaySetup | null>(null)
   const [editAuthorized, setEditAuthorized] = useState(false)
   const [connecting, setConnecting] = useState(false)
+  const [healthChecking, setHealthChecking] = useState<Record<number, boolean>>({})
   const [detailOpen, setDetailOpen] = useState(false)
   const [detail, setDetail] = useState<AccountConfig | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -365,6 +373,33 @@ export function PlatformWorkspace() {
     return_policy_id: "",
   })
 
+  async function checkAccountHealth(accountId: number, options?: { silent?: boolean }) {
+    setHealthChecking((current) => ({ ...current, [accountId]: true }))
+    try {
+      const result = await apiTry<{ account_id: number; health: string; message: string }>(
+        `/platforms/accounts/${accountId}/health`,
+        { method: "POST", body: "{}" },
+      )
+      const nextHealth = result?.code === 0 ? result.data?.health || "healthy" : "down"
+      if (result?.code === 0) {
+        if (!options?.silent) toast.success(result.data?.message || "连接正常")
+      } else if (!options?.silent) {
+        toast.error(result?.message || "连接检测失败")
+      }
+      setAccounts((current) =>
+        current.map((item) => (item.id === accountId ? { ...item, health: nextHealth } : item)),
+      )
+      setDetail((current) => (current && current.id === accountId ? { ...current, health: nextHealth } : current))
+      return nextHealth === "healthy"
+    } finally {
+      setHealthChecking((current) => {
+        const next = { ...current }
+        delete next[accountId]
+        return next
+      })
+    }
+  }
+
   const load = useCallback(() => {
     setLoading(true)
     return Promise.all([
@@ -376,9 +411,21 @@ export function PlatformWorkspace() {
           setError(platformResult.message || accountResult.message)
           return
         }
+        const visibleAccounts = accountResult.data.items.filter(
+          (item) => !HIDDEN_PLATFORM_CODES.has(item.platform_code),
+        )
         setPlatforms(platformResult.data.items.filter((item) => !HIDDEN_PLATFORM_CODES.has(item.code)))
-        setAccounts(accountResult.data.items.filter((item) => !HIDDEN_PLATFORM_CODES.has(item.platform_code)))
+        setAccounts(visibleAccounts)
         setError("")
+        for (const account of visibleAccounts) {
+          if (
+            account.status === "enabled" &&
+            account.health !== "healthy" &&
+            HEALTH_CHECK_PLATFORMS.has(account.platform_code)
+          ) {
+            void checkAccountHealth(account.id, { silent: true })
+          }
+        }
       })
       .catch(() => setError("无法加载店铺账号。"))
       .finally(() => setLoading(false))
@@ -863,7 +910,9 @@ export function PlatformWorkspace() {
             </div>
             {accounts.length ? (
               <div className="divide-y">
-                {accounts.map((account) => (
+                {accounts.map((account) => {
+                  const health = healthView(account.health)
+                  return (
                   <div key={account.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 text-sm">
                     <div>
                       <p className="font-medium">{account.name}</p>
@@ -878,14 +927,24 @@ export function PlatformWorkspace() {
                         </span>
                       ) : null}
                       <span className="rounded-md border px-2 py-1">{account.status === "enabled" ? "已启用" : "未启用"}</span>
-                      <span
-                        className={cn(
-                          "rounded-md border px-2 py-1",
-                          account.health === "healthy" ? "text-emerald-700 dark:text-emerald-400" : "",
-                        )}
-                      >
-                        {account.health === "healthy" ? "连接正常" : "连接待检查"}
+                      <span className={cn("rounded-md border px-2 py-1", health.className)}>
+                        {health.label}
                       </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        disabled={Boolean(healthChecking[account.id])}
+                        onClick={() => void checkAccountHealth(account.id)}
+                      >
+                        {healthChecking[account.id] ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="size-3.5" />
+                        )}
+                        检测连接
+                      </Button>
                       <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={() => void openAccountDetail(account.id)}>
                         查看配置
                       </Button>
@@ -909,7 +968,8 @@ export function PlatformWorkspace() {
                       ) : null}
                     </div>
                   </div>
-                ))}
+                  )
+                })}
               </div>
             ) : (
               <div className="flex min-h-48 flex-col items-center justify-center text-center">
@@ -951,7 +1011,7 @@ export function PlatformWorkspace() {
                       value={environmentLabel(detail.environment, detail.platform.code) || detail.environment_label || "—"}
                     />
                     <DetailItem label="店铺状态" value={detail.status === "enabled" ? "已启用" : "未启用"} />
-                    <DetailItem label="连接状态" value={detail.health === "healthy" ? "连接正常" : "连接待检查"} />
+                    <DetailItem label="连接状态" value={healthView(detail.health).label} />
                     <DetailItem label="市场" value={detail.market || "默认市场"} />
                     <DetailItem label="币种" value={detail.currency} />
                     <DetailItem label="外部店铺 ID" value={detail.external_shop_id} mono />
@@ -959,6 +1019,22 @@ export function PlatformWorkspace() {
                     <DetailItem label="最近同步" value={formatTime(detail.last_synced_at)} />
                     <DetailItem label="更新时间" value={formatTime(detail.updated_at)} />
                   </dl>
+                  <div className="mt-3">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(healthChecking[detail.id])}
+                      onClick={() => void checkAccountHealth(detail.id)}
+                    >
+                      {healthChecking[detail.id] ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="size-3.5" />
+                      )}
+                      检测连接
+                    </Button>
+                  </div>
                 </section>
                 <section>
                   <h3 className="text-xs font-semibold text-muted-foreground">凭据与授权</h3>

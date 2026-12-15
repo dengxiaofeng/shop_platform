@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import secrets
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import uuid4
@@ -15,7 +15,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 from app.adapters import get_adapter
-from app.adapters.fen95 import yuan_int
+from app.adapters.fen95 import fen95_audit_status_info, fen95_int_code, fen95_product_status_info, yuan_int
 from app.common.time import utcnow
 from app.extensions import db
 from app.models.entities import Platform, PlatformAccount, PlatformProduct, PlatformProductLog, Product, ProductSku
@@ -1164,6 +1164,9 @@ def publish_platform_product(
         payload_meta["ebay_offer_id"] = result_data.get("offer_id") or external_id
         payload_meta["ebay_listing_id"] = result_data.get("listing_id")
         payload_meta["ebay_view_item_url"] = result_data.get("view_item_url")
+    if platform.code == "fen95":
+        # 提交成功后进入 95分 异步处理/内审窗口：清除旧审核结果并标记 pending，避免定时核对覆盖
+        _fen95_mark_audit_pending(payload_meta, utcnow())
     listing.payload = payload_meta
     listing.last_synced_at = utcnow()
     log.result = "succeeded"
@@ -1264,7 +1267,12 @@ def unpublish_platform_product(listing_id: int, *, actor_id: int | None = None) 
     listing.desired_status = "inactive"
     listing.remote_status = "inactive"
     payload_meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
-    if payload_meta.pop(_SYNC_STATE_KEY, None) is not None:
+    changed = payload_meta.pop(_SYNC_STATE_KEY, None) is not None
+    if platform.code == "fen95":
+        # 已下架：清理提交中标记与旧审核结果，后续可修改商品信息并重新上架
+        changed = payload_meta.pop(_FEN95_AUDIT_PENDING_KEY, None) is not None or changed
+        changed = payload_meta.pop("fen95_audit", None) is not None or changed
+    if changed:
         # 已下架的刊登不再需要「待同步」标记，重新挂售会使用最新资料
         listing.payload = payload_meta
     log.result = "succeeded"
@@ -1282,6 +1290,30 @@ def unpublish_platform_product(listing_id: int, *, actor_id: int | None = None) 
 
 
 _FEN95_EDITABLE_REMOTE = {"inactive", "delisted"}
+# 提交修改/重新上架后的 95分 异步处理或内审窗口：期间定时核对不得覆盖本地状态
+_FEN95_AUDIT_PENDING_KEY = "fen95_audit_pending_at"
+_FEN95_AUDIT_PENDING_TTL = timedelta(minutes=30)
+
+
+def _fen95_mark_audit_pending(meta: dict[str, Any], now: datetime) -> None:
+    """提交成功：清除旧审核结果与远端状态快照，并记录异步处理/内审开始时间。"""
+    meta.pop("fen95_audit", None)
+    meta.pop("fen95_remote_status", None)
+    meta[_FEN95_AUDIT_PENDING_KEY] = now.isoformat()
+
+
+def _fen95_audit_pending_at(meta: dict[str, Any]) -> datetime | None:
+    raw = meta.get(_FEN95_AUDIT_PENDING_KEY)
+    if not raw:
+        return None
+    try:
+        value = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+    if value.tzinfo is not None:
+        value = value.replace(tzinfo=None)
+    return value
+
 
 _FEN95_UPDATE_FIELDS = (
     "goods_sn",
@@ -1410,9 +1442,10 @@ def update_platform_product_info(
         db.session.commit()
         raise PublishingError(log.error or "修改商品信息失败")
 
-    # 提交成功：刷新挂售快照，商品重新进入内审（pending → publishing），并清除「待同步」标记
+    # 提交成功：刷新挂售快照，商品重新进入内审/异步处理，并清除「待同步」标记与旧审核结果
     meta["fen95"] = {**fen95_fields, "goods_sn": update_payload["goods_sn"], "price": update_payload.get("price")}
     meta["fen95_update_snapshot"] = update_payload
+    _fen95_mark_audit_pending(meta, now)
     meta.pop(_SYNC_STATE_KEY, None)
     listing.payload = meta
     listing.title = str(update_payload.get("title") or listing.title or "")[:255]
@@ -1459,6 +1492,9 @@ def republish_platform_product(listing_id: int, *, actor_id: int | None = None) 
     elif platform.code == "fen95":
         # 95分审核模式：已下架商品重新上架需走 updateOrderGoods 重提审核，
         # addOrderGoods（新增商品）对已存在的 goods_sn 不会恢复展示。
+        editable, _edit_label = _fen95_listing_editable(listing)
+        if not editable:
+            raise PublishingError("仅「已下架」或「审核中退回修改」状态的商品可重新上架或修改信息")
         goods_sn = (listing.external_listing_id or "").strip()
         if not goods_sn:
             raise PublishingError("缺少 95分商品编号 goods_sn，无法重新上架")
@@ -1528,6 +1564,7 @@ def republish_platform_product(listing_id: int, *, actor_id: int | None = None) 
             "price": fen95_update_payload.get("price"),
         }
         updated["fen95_update_snapshot"] = fen95_update_payload
+        _fen95_mark_audit_pending(updated, utcnow())
         updated.pop(_SYNC_STATE_KEY, None)
         listing.payload = updated
         listing.title = str(fen95_update_payload.get("title") or listing.title or "")[:255]
@@ -1556,10 +1593,101 @@ def reconcile_platform_product(listing_id: int) -> PlatformProduct:
     platform = db.session.get(Platform, account.platform_id) if account else None
     if account is None or platform is None:
         raise PublishingError("店铺或平台无效")
+    before_status = listing.remote_status
+    before_payload = listing.payload if isinstance(listing.payload, dict) else {}
+    before_audit = before_payload.get("fen95_audit") if platform.code == "fen95" else None
+    before_pending = before_payload.get(_FEN95_AUDIT_PENDING_KEY) if platform.code == "fen95" else None
     result = get_adapter(platform.code).get_product_status(account, listing.external_listing_id)
     if not result.get("success"):
         raise PublishingError(str(result.get("message") or "核对失败"))
-    listing.remote_status = normalize_remote_status(result.get("remote_status") or listing.remote_status)
+    if platform.code == "fen95":
+        # 远端查询期间可能有回调/人工操作写入了新状态（如审核退回），重新读取后再决定是否覆盖
+        db.session.refresh(listing)
+        meta = dict(listing.payload) if isinstance(listing.payload, dict) else {}
+        if (
+            listing.remote_status != before_status
+            or meta.get("fen95_audit") != before_audit
+            or meta.get(_FEN95_AUDIT_PENDING_KEY) != before_pending
+        ):
+            db.session.commit()
+            return listing
+        now = utcnow()
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        remote_status = normalize_remote_status(result.get("remote_status") or listing.remote_status)
+        product_info = fen95_product_status_info(data.get("product_status"))
+        audit_info = fen95_audit_status_info(data.get("audit_status"))
+        if data:
+            # 记录 95分 3.2 产品状态 / 3.3 审核状态最近一次核对快照（供列表展示）
+            meta["fen95_remote_status"] = {
+                "goods_info_status": data.get("goods_info_status"),
+                "goods_info_status_label": data.get("goods_info_status_label") or "",
+                "product_status": product_info["code"],
+                "product_status_key": product_info["key"],
+                "product_status_label": product_info["label"],
+                "audit_status": audit_info["code"],
+                "audit_status_key": audit_info["key"],
+                "audit_status_label": audit_info["label"],
+                "synced_at": now.isoformat(),
+            }
+            listing.payload = meta
+        audit = meta.get("fen95_audit") if isinstance(meta.get("fen95_audit"), dict) else {}
+        if listing.remote_status == "failed" and str(audit.get("status") or "") in {"2", "3"}:
+            # 审核不通过/退回修改：95分 goodsInfo 可能仍显示在售，不能被定时核对覆盖为 active
+            listing.last_synced_at = now
+            db.session.commit()
+            return listing
+        audit_code = fen95_int_code(data.get("audit_status"))
+        if audit_code in (2, 3) and remote_status not in {"active", "sold", "ordered", "inactive", "delisted"}:
+            # 3.3 远端审核不通过/退回修改且商品未在售（待定/失败等）：置为失败（退回修改可改信息并重新上架）；
+            # 已下架/在售/已售状态保持远端状态语义，避免误伤「已下架」可编辑入口
+            meta["fen95_audit"] = {
+                "status": audit_code,
+                "key": audit_info["key"],
+                "label": audit_info["label"],
+                "reason": "",
+                "retrieve_info": None,
+                "source": "order_list",
+                "received_at": now.isoformat(),
+            }
+            meta.pop(_FEN95_AUDIT_PENDING_KEY, None)
+            listing.payload = meta
+            listing.remote_status = "failed"
+            listing.last_synced_at = now
+            db.session.commit()
+            return listing
+        if (
+            audit_code == 0
+            and remote_status not in ("active", "sold")
+            and listing.remote_status in {"publishing", "pending", "unknown"}
+        ):
+            # 3.3 待审核：保持挂售中（内审期间远端可能显示待定/已下架）
+            meta["fen95_audit"] = {
+                "status": 0,
+                "key": audit_info["key"],
+                "label": audit_info["label"],
+                "reason": "",
+                "retrieve_info": None,
+                "source": "order_list",
+                "received_at": now.isoformat(),
+            }
+            meta.pop(_FEN95_AUDIT_PENDING_KEY, None)
+            listing.payload = meta
+            listing.remote_status = "publishing"
+            listing.last_synced_at = now
+            db.session.commit()
+            return listing
+        pending_at = _fen95_audit_pending_at(meta)
+        if pending_at is not None:
+            if remote_status != "active" and now - pending_at <= _FEN95_AUDIT_PENDING_TTL:
+                # 异步处理/内审尚未完成（过程中查询可能是下架状态）：保持提交后的状态
+                listing.last_synced_at = now
+                db.session.commit()
+                return listing
+            meta.pop(_FEN95_AUDIT_PENDING_KEY, None)
+            listing.payload = meta
+        listing.remote_status = remote_status
+    else:
+        listing.remote_status = normalize_remote_status(result.get("remote_status") or listing.remote_status)
     if platform.code == "ebay":
         offer = result.get("data") if isinstance(result.get("data"), dict) else {}
         listing_block = offer.get("listing") if isinstance(offer.get("listing"), dict) else {}

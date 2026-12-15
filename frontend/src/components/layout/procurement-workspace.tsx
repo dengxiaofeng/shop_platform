@@ -2599,7 +2599,7 @@ export function ProcurementWorkspace() {
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <Label>供应商</Label>
-                    <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>
+                    {permissions.includes("menu.suppliers") && <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>}
                   </div>
                   <SearchableSelect
                     value={form.supplierId}
@@ -2724,7 +2724,7 @@ export function ProcurementWorkspace() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <Label>供应商</Label>
-                  <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>
+                  {permissions.includes("menu.suppliers") && <Link href="/products/suppliers" className="text-xs text-muted-foreground hover:text-primary hover:underline">维护供应商</Link>}
                 </div>
                 <SearchableSelect
                   value={batchHeader.supplierId}

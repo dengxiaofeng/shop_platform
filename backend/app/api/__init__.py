@@ -2020,6 +2020,35 @@ def _register_publishing(bp: Blueprint) -> None:
                               "token_expires_at": account.token_expires_at.isoformat() if account.token_expires_at else None}
                              for account, platform_name, platform_code in rows], "total": len(rows)})
 
+    @bp.post("/platforms/accounts/<int:account_id>/health")
+    @permission_required("menu.platforms")
+    def check_platform_account_health(account_id):
+        from app.adapters import get_adapter
+
+        row = db.session.execute(
+            select(PlatformAccount, Platform.code)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(PlatformAccount.id == account_id)
+        ).first()
+        if row is None:
+            return fail("店铺不存在", 40400, 404)
+        account, platform_code = row
+        result = get_adapter(platform_code).authorize(account)
+        healthy = bool(result.get("success"))
+        account.health_status = "healthy" if healthy else "down"
+        db.session.commit()
+        if not healthy:
+            return fail(str(result.get("message") or "连接检测失败"), 50201, 502)
+        return ok(
+            {
+                "account_id": account.id,
+                "platform_code": platform_code,
+                "health": account.health_status,
+                "message": str(result.get("message") or "连接正常"),
+            },
+            message="连接正常",
+        )
+
     _ACCOUNT_CONFIG_LABELS = {
         "environment": "运行环境",
         "ru_name": "RuName",
@@ -2747,7 +2776,7 @@ def _register_publishing(bp: Blueprint) -> None:
 
         from app.models.entities import PlatformProductLog
         from app.services.product_media_storage import primary_images_by_product
-        from app.services.publishing import listing_offline, sync_state_from_payload
+        from app.services.publishing import _fen95_listing_editable, listing_offline, sync_state_from_payload
 
         def _int_arg(name: str, default: int) -> int:
             try:
@@ -2854,6 +2883,8 @@ def _register_publishing(bp: Blueprint) -> None:
                 "platform": platform.name,
                 "platform_code": platform.code,
                 "shop": account.shop_name,
+                "account_id": account.id,
+                "sku_id": listing.sku_id,
                 "desired_status": listing.desired_status,
                 "remote_status": listing.remote_status,
                 "price": str(listing.price),
@@ -2872,6 +2903,16 @@ def _register_publishing(bp: Blueprint) -> None:
                 row["ebay_offer_id"] = payload.get("ebay_offer_id") or listing.external_listing_id
                 row["ebay_listing_id"] = payload.get("ebay_listing_id")
                 row["ebay_view_item_url"] = payload.get("ebay_view_item_url")
+            if platform.code == "fen95":
+                audit = payload.get("fen95_audit")
+                fields = payload.get("fen95")
+                remote_status_meta = payload.get("fen95_remote_status")
+                editable, edit_label = _fen95_listing_editable(listing)
+                row["fen95_audit"] = audit if isinstance(audit, dict) else None
+                row["fen95_remote_status"] = remote_status_meta if isinstance(remote_status_meta, dict) else None
+                row["fen95_fields"] = fields if isinstance(fields, dict) else {}
+                row["fen95_editable"] = editable
+                row["fen95_edit_label"] = edit_label
             items.append(row)
         return ok(
             {
@@ -2900,7 +2941,14 @@ def _register_publishing(bp: Blueprint) -> None:
             db.session.commit()
         if not result.get("success"):
             return fail(str(result.get("message")), 50201, 502)
-        return ok(result)
+        return ok(
+            {
+                "account_id": account.id if account is not None else None,
+                "platform_code": "fen95",
+                "health": "healthy",
+                "message": str(result.get("message") or "95分连接正常"),
+            }
+        )
 
     @bp.get("/platforms/fen95/properties")
     @permission_required("publishing.publish")
@@ -3500,7 +3548,12 @@ def _register_publishing(bp: Blueprint) -> None:
             listing = republish_platform_product(int(listing_id))
         except (PublishingError, ValueError, TypeError) as exc:
             return fail(str(exc), 42202, 422)
-        return ok({"listing_id": listing.id, "remote_status": listing.remote_status}, message="已重新上架")
+        from app.models.entities import Platform, PlatformAccount
+
+        account = db.session.get(PlatformAccount, listing.account_id)
+        platform = db.session.get(Platform, account.platform_id) if account is not None else None
+        message = "已提交重新上架审核" if platform is not None and platform.code == "fen95" else "已重新上架"
+        return ok({"listing_id": listing.id, "remote_status": listing.remote_status}, message=message)
 
     @bp.post("/platform-products/update-info")
     @permission_required("publishing.publish")
@@ -3545,7 +3598,7 @@ def _register_publishing(bp: Blueprint) -> None:
             return fail(str(exc), 42202, 422)
         return ok(
             {"listing_id": listing.id, "remote_status": listing.remote_status, "price": str(listing.price)},
-            message="商品信息已提交审核",
+            message="商品信息已提交，等待平台处理",
         )
 
     @bp.delete("/platform-products/<int:listing_id>")

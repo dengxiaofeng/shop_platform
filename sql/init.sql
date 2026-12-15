@@ -1057,6 +1057,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('menu.reviews', '商品审核', 'menu'),
   ('menu.products.archived', '归档商品', 'menu'),
   ('menu.procurement', '采购管理', 'menu'),
+  ('menu.suppliers', '供应商', 'menu'),
   ('menu.ai.recognition', '图片识别', 'menu'),
   ('menu.ai.records', '识别记录', 'menu'),
   ('menu.collection', 'Job 爬虫', 'menu'),
@@ -1129,7 +1130,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type, sort_order) VALUES
 UPDATE permissions child
 JOIN permissions parent ON parent.code = CASE
   WHEN child.code = 'menu.dashboard' THEN 'group.workspace'
-  WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import', 'menu.procurement', 'menu.inventory') THEN 'group.products'
+  WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import', 'menu.procurement', 'menu.suppliers', 'menu.inventory') THEN 'group.products'
   WHEN child.code LIKE 'menu.ai.%' OR child.code LIKE 'menu.collection%' THEN 'group.ai'
   WHEN child.code LIKE 'menu.publishing%' THEN 'group.publishing'
   WHEN child.code LIKE 'menu.platforms%' THEN 'group.platforms'
