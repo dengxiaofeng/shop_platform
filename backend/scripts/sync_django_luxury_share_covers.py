@@ -57,7 +57,7 @@ def main() -> None:
         with target.cursor() as cursor:
             cursor.execute("""
                 SELECT p.id, p.source_ref, JSON_UNQUOTE(JSON_EXTRACT(p.attributes, '$.cover_url')) AS cover_url
-                FROM products p LEFT JOIN product_images i ON i.product_id = p.id AND i.is_primary = 1
+                FROM ssj_products p LEFT JOIN ssj_product_images i ON i.product_id = p.id AND i.is_primary = 1
                 WHERE (p.source_ref LIKE 'django_luxury:share:%'
                     OR p.source_ref LIKE 'django_luxury:plums:%'
                     OR p.source_ref LIKE 'django_luxury:zgyp:%'
@@ -82,11 +82,11 @@ def main() -> None:
                     if not destination.exists():
                         destination.write_bytes(data)
                     with target.cursor() as cursor:
-                        cursor.execute("SELECT id FROM product_images WHERE product_id = %s AND is_primary = 1", (row["id"],))
+                        cursor.execute("SELECT id FROM ssj_product_images WHERE product_id = %s AND is_primary = 1", (row["id"],))
                         if cursor.fetchone():
                             continue
                         cursor.execute("""
-                            INSERT INTO product_images
+                            INSERT INTO ssj_product_images
                               (product_id, object_key, sha256, mime_type, width, height, size_bytes, image_role, sort_order, is_primary)
                             VALUES (%s, %s, %s, %s, %s, %s, %s, 'detail', 0, 1)
                         """, (row["id"], key, digest, mime, width, height, len(data)))

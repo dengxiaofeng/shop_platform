@@ -59,7 +59,7 @@ def main() -> None:
                 updated = missing = 0
                 for row in rows:
                     source_ref = f"django_luxury:{platform}:{row['product_id']}"
-                    cursor.execute("SELECT id, attributes FROM products WHERE source_ref = %s", (source_ref,))
+                    cursor.execute("SELECT id, attributes FROM ssj_products WHERE source_ref = %s", (source_ref,))
                     product = cursor.fetchone()
                     if product is None:
                         missing += 1
@@ -69,7 +69,7 @@ def main() -> None:
                     attributes["source_detail"] = source_detail
                     updated += 1
                     if args.apply or args.verify:
-                        cursor.execute("UPDATE products SET attributes = %s WHERE id = %s", (json.dumps(attributes, ensure_ascii=False), product["id"]))
+                        cursor.execute("UPDATE ssj_products SET attributes = %s WHERE id = %s", (json.dumps(attributes, ensure_ascii=False), product["id"]))
                 report[platform] = {"source_details": len(rows), "matched": updated, "missing": missing}
             if args.apply:
                 target.commit()

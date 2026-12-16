@@ -2,7 +2,7 @@
 -- MySQL 8.4 LTS / InnoDB / utf8mb4
 -- 导入：mysql -uroot -p < sql/init.sql
 -- 本文件是结构基线。后续变更用 Alembic 增量迁移，不要改历史基线。
--- 补充表：user_sessions（登录刷新令牌）、exchange_rates（人民币汇总的汇率来源）。
+-- 补充表：ssj_user_sessions（登录刷新令牌）、ssj_exchange_rates（人民币汇总的汇率来源）。
 
 SET NAMES utf8mb4;
 
@@ -12,7 +12,7 @@ CREATE DATABASE IF NOT EXISTS shop_platform
 
 USE shop_platform;
 
-CREATE TABLE IF NOT EXISTS users (
+CREATE TABLE IF NOT EXISTS ssj_users (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   username VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   password_hash VARCHAR(255) NOT NULL,
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS users (
   CONSTRAINT chk_users_status CHECK (status IN ('active', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS roles (
+CREATE TABLE IF NOT EXISTS ssj_roles (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   code VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   name VARCHAR(128) NOT NULL,
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS roles (
   UNIQUE KEY uq_roles_code (code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS permissions (
+CREATE TABLE IF NOT EXISTS ssj_permissions (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   code VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   name VARCHAR(128) NOT NULL,
@@ -56,29 +56,29 @@ CREATE TABLE IF NOT EXISTS permissions (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_permissions_code (code),
-  CONSTRAINT fk_permissions_parent FOREIGN KEY (parent_id) REFERENCES permissions (id),
+  CONSTRAINT fk_permissions_parent FOREIGN KEY (parent_id) REFERENCES ssj_permissions (id),
   CONSTRAINT chk_permissions_type CHECK (perm_type IN ('menu', 'button', 'api', 'data')),
   CONSTRAINT chk_permissions_status CHECK (status IN ('active', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS user_roles (
+CREATE TABLE IF NOT EXISTS ssj_user_roles (
   user_id BIGINT UNSIGNED NOT NULL,
   role_id BIGINT UNSIGNED NOT NULL,
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (user_id, role_id),
-  CONSTRAINT fk_user_roles_user FOREIGN KEY (user_id) REFERENCES users (id),
-  CONSTRAINT fk_user_roles_role FOREIGN KEY (role_id) REFERENCES roles (id)
+  CONSTRAINT fk_user_roles_user FOREIGN KEY (user_id) REFERENCES ssj_users (id),
+  CONSTRAINT fk_user_roles_role FOREIGN KEY (role_id) REFERENCES ssj_roles (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS role_permissions (
+CREATE TABLE IF NOT EXISTS ssj_role_permissions (
   role_id BIGINT UNSIGNED NOT NULL,
   permission_id BIGINT UNSIGNED NOT NULL,
   PRIMARY KEY (role_id, permission_id),
-  CONSTRAINT fk_role_permissions_role FOREIGN KEY (role_id) REFERENCES roles (id),
-  CONSTRAINT fk_role_permissions_permission FOREIGN KEY (permission_id) REFERENCES permissions (id)
+  CONSTRAINT fk_role_permissions_role FOREIGN KEY (role_id) REFERENCES ssj_roles (id),
+  CONSTRAINT fk_role_permissions_permission FOREIGN KEY (permission_id) REFERENCES ssj_permissions (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS platforms (
+CREATE TABLE IF NOT EXISTS ssj_platforms (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   code VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   name VARCHAR(128) NOT NULL,
@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS platforms (
   UNIQUE KEY uq_platforms_code (code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS platform_accounts (
+CREATE TABLE IF NOT EXISTS ssj_platform_accounts (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   platform_id BIGINT UNSIGNED NOT NULL,
   external_shop_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -109,23 +109,23 @@ CREATE TABLE IF NOT EXISTS platform_accounts (
   PRIMARY KEY (id),
   UNIQUE KEY uq_platform_accounts_shop (platform_id, external_shop_id),
   KEY idx_platform_accounts_status (status),
-  CONSTRAINT fk_platform_accounts_platform FOREIGN KEY (platform_id) REFERENCES platforms (id),
+  CONSTRAINT fk_platform_accounts_platform FOREIGN KEY (platform_id) REFERENCES ssj_platforms (id),
   CONSTRAINT chk_platform_accounts_status CHECK (status IN ('enabled', 'disabled', 'expired', 'error')),
   CONSTRAINT chk_platform_accounts_health CHECK (health_status IN ('unknown', 'healthy', 'degraded', 'down'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS user_shop_scopes (
+CREATE TABLE IF NOT EXISTS ssj_user_shop_scopes (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id BIGINT UNSIGNED NOT NULL,
   platform_account_id BIGINT UNSIGNED NOT NULL,
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_user_shop_scopes (user_id, platform_account_id),
-  CONSTRAINT fk_user_shop_scopes_user FOREIGN KEY (user_id) REFERENCES users (id),
-  CONSTRAINT fk_user_shop_scopes_account FOREIGN KEY (platform_account_id) REFERENCES platform_accounts (id)
+  CONSTRAINT fk_user_shop_scopes_user FOREIGN KEY (user_id) REFERENCES ssj_users (id),
+  CONSTRAINT fk_user_shop_scopes_account FOREIGN KEY (platform_account_id) REFERENCES ssj_platform_accounts (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS user_sessions (
+CREATE TABLE IF NOT EXISTS ssj_user_sessions (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id BIGINT UNSIGNED NOT NULL,
   token_hash CHAR(64) NOT NULL,
@@ -137,10 +137,10 @@ CREATE TABLE IF NOT EXISTS user_sessions (
   PRIMARY KEY (id),
   UNIQUE KEY uq_user_sessions_token_hash (token_hash),
   KEY idx_user_sessions_user (user_id, expires_at),
-  CONSTRAINT fk_user_sessions_user FOREIGN KEY (user_id) REFERENCES users (id)
+  CONSTRAINT fk_user_sessions_user FOREIGN KEY (user_id) REFERENCES ssj_users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS product_categories (
+CREATE TABLE IF NOT EXISTS ssj_product_categories (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   parent_id BIGINT UNSIGNED NULL,
   name VARCHAR(128) NOT NULL,
@@ -152,11 +152,11 @@ CREATE TABLE IF NOT EXISTS product_categories (
   PRIMARY KEY (id),
   UNIQUE KEY uq_product_categories_code (code),
   KEY idx_product_categories_parent (parent_id, sort_order),
-  CONSTRAINT fk_product_categories_parent FOREIGN KEY (parent_id) REFERENCES product_categories (id),
+  CONSTRAINT fk_product_categories_parent FOREIGN KEY (parent_id) REFERENCES ssj_product_categories (id),
   CONSTRAINT chk_product_categories_status CHECK (status IN ('enabled', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS product_brands (
+CREATE TABLE IF NOT EXISTS ssj_product_brands (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(128) NOT NULL,
   normalized_name VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -172,7 +172,7 @@ CREATE TABLE IF NOT EXISTS product_brands (
   CONSTRAINT chk_product_brands_status CHECK (status IN ('enabled', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS products (
+CREATE TABLE IF NOT EXISTS ssj_products (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   product_no VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   title VARCHAR(255) NOT NULL,
@@ -206,16 +206,16 @@ CREATE TABLE IF NOT EXISTS products (
   KEY idx_products_category (category_id),
   KEY idx_products_article_no (article_no),
   KEY idx_products_title (title),
-  CONSTRAINT fk_products_brand FOREIGN KEY (brand_id) REFERENCES product_brands (id),
-  CONSTRAINT fk_products_category FOREIGN KEY (category_id) REFERENCES product_categories (id),
-  CONSTRAINT fk_products_created_by FOREIGN KEY (created_by) REFERENCES users (id),
-  CONSTRAINT fk_products_updated_by FOREIGN KEY (updated_by) REFERENCES users (id),
+  CONSTRAINT fk_products_brand FOREIGN KEY (brand_id) REFERENCES ssj_product_brands (id),
+  CONSTRAINT fk_products_category FOREIGN KEY (category_id) REFERENCES ssj_product_categories (id),
+  CONSTRAINT fk_products_created_by FOREIGN KEY (created_by) REFERENCES ssj_users (id),
+  CONSTRAINT fk_products_updated_by FOREIGN KEY (updated_by) REFERENCES ssj_users (id),
   CONSTRAINT chk_products_review_status CHECK (review_status IN ('draft', 'pending_review', 'approved', 'rejected')),
   CONSTRAINT chk_products_lifecycle_status CHECK (lifecycle_status IN ('available', 'sold', 'archived')),
   CONSTRAINT chk_products_source_type CHECK (source_type IS NULL OR source_type IN ('manual', 'ai', 'collection', 'excel'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS product_skus (
+CREATE TABLE IF NOT EXISTS ssj_product_skus (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   product_id BIGINT UNSIGNED NOT NULL,
   sku_code VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -229,12 +229,12 @@ CREATE TABLE IF NOT EXISTS product_skus (
   PRIMARY KEY (id),
   UNIQUE KEY uq_product_skus_sku_code (sku_code),
   KEY idx_product_skus_product (product_id),
-  CONSTRAINT fk_product_skus_product FOREIGN KEY (product_id) REFERENCES products (id),
+  CONSTRAINT fk_product_skus_product FOREIGN KEY (product_id) REFERENCES ssj_products (id),
   CONSTRAINT chk_product_skus_prices CHECK (cost_price >= 0 AND sale_price >= 0),
   CONSTRAINT chk_product_skus_status CHECK (status IN ('active', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS product_images (
+CREATE TABLE IF NOT EXISTS ssj_product_images (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   product_id BIGINT UNSIGNED NOT NULL,
   object_key VARCHAR(512) NOT NULL,
@@ -250,11 +250,11 @@ CREATE TABLE IF NOT EXISTS product_images (
   PRIMARY KEY (id),
   KEY idx_product_images_product (product_id, sort_order),
   KEY idx_product_images_sha (sha256),
-  CONSTRAINT fk_product_images_product FOREIGN KEY (product_id) REFERENCES products (id),
+  CONSTRAINT fk_product_images_product FOREIGN KEY (product_id) REFERENCES ssj_products (id),
   CONSTRAINT chk_product_images_role CHECK (image_role IN ('primary', 'detail', 'label', 'defect'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS product_reviews (
+CREATE TABLE IF NOT EXISTS ssj_product_reviews (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   product_id BIGINT UNSIGNED NOT NULL,
   product_version INT UNSIGNED NOT NULL,
@@ -265,12 +265,12 @@ CREATE TABLE IF NOT EXISTS product_reviews (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_product_reviews_product (product_id, created_at),
-  CONSTRAINT fk_product_reviews_product FOREIGN KEY (product_id) REFERENCES products (id),
-  CONSTRAINT fk_product_reviews_reviewer FOREIGN KEY (reviewer_id) REFERENCES users (id),
+  CONSTRAINT fk_product_reviews_product FOREIGN KEY (product_id) REFERENCES ssj_products (id),
+  CONSTRAINT fk_product_reviews_reviewer FOREIGN KEY (reviewer_id) REFERENCES ssj_users (id),
   CONSTRAINT chk_product_reviews_decision CHECK (decision IN ('approved', 'rejected'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS warehouses (
+CREATE TABLE IF NOT EXISTS ssj_warehouses (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   code VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   name VARCHAR(128) NOT NULL,
@@ -282,7 +282,7 @@ CREATE TABLE IF NOT EXISTS warehouses (
   CONSTRAINT chk_warehouses_status CHECK (status IN ('enabled', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS jobs (
+CREATE TABLE IF NOT EXISTS ssj_jobs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `type` VARCHAR(32) NOT NULL,
   status VARCHAR(32) NOT NULL DEFAULT 'queued',
@@ -300,7 +300,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   UNIQUE KEY uq_jobs_idempotency_key (idempotency_key),
   KEY idx_jobs_status (status, created_at, id),
   KEY idx_jobs_type_status (`type`, status, created_at),
-  CONSTRAINT fk_jobs_created_by FOREIGN KEY (created_by) REFERENCES users (id),
+  CONSTRAINT fk_jobs_created_by FOREIGN KEY (created_by) REFERENCES ssj_users (id),
   CONSTRAINT chk_jobs_type CHECK (`type` IN (
     'recognition', 'collection', 'publish', 'unpublish', 'reconcile',
     'order_sync', 'inventory_sync', 'price_sync', 'import', 'export'
@@ -311,7 +311,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS scheduled_jobs (
+CREATE TABLE IF NOT EXISTS ssj_scheduled_jobs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(64) NOT NULL,
   job_group VARCHAR(32) NOT NULL DEFAULT 'default',
@@ -331,12 +331,12 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
   PRIMARY KEY (id),
   UNIQUE KEY uq_scheduled_jobs_name (name),
   KEY idx_scheduled_jobs_status (status, next_run_at),
-  CONSTRAINT fk_scheduled_jobs_created_by FOREIGN KEY (created_by) REFERENCES users (id),
+  CONSTRAINT fk_scheduled_jobs_created_by FOREIGN KEY (created_by) REFERENCES ssj_users (id),
   CONSTRAINT chk_scheduled_jobs_status CHECK (status IN ('running', 'paused')),
   CONSTRAINT chk_scheduled_jobs_misfire CHECK (misfire_policy IN ('immediate', 'skip'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS scheduled_job_logs (
+CREATE TABLE IF NOT EXISTS ssj_scheduled_job_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   scheduled_job_id BIGINT UNSIGNED NULL,
   job_name VARCHAR(64) NOT NULL,
@@ -353,10 +353,10 @@ CREATE TABLE IF NOT EXISTS scheduled_job_logs (
   PRIMARY KEY (id),
   KEY idx_scheduled_job_logs_job (scheduled_job_id, id),
   KEY idx_scheduled_job_logs_status (status, created_at),
-  CONSTRAINT fk_scheduled_job_logs_job FOREIGN KEY (scheduled_job_id) REFERENCES scheduled_jobs (id) ON DELETE SET NULL
+  CONSTRAINT fk_scheduled_job_logs_job FOREIGN KEY (scheduled_job_id) REFERENCES ssj_scheduled_jobs (id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS ai_recognition_tasks (
+CREATE TABLE IF NOT EXISTS ssj_ai_recognition_tasks (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   job_id BIGINT UNSIGNED NULL,
   status VARCHAR(32) NOT NULL DEFAULT 'queued',
@@ -372,14 +372,14 @@ CREATE TABLE IF NOT EXISTS ai_recognition_tasks (
   PRIMARY KEY (id),
   KEY idx_ai_tasks_status (status, created_at),
   KEY idx_ai_tasks_input_hash (input_hash),
-  CONSTRAINT fk_ai_tasks_job FOREIGN KEY (job_id) REFERENCES jobs (id),
-  CONSTRAINT fk_ai_tasks_created_by FOREIGN KEY (created_by) REFERENCES users (id),
+  CONSTRAINT fk_ai_tasks_job FOREIGN KEY (job_id) REFERENCES ssj_jobs (id),
+  CONSTRAINT fk_ai_tasks_created_by FOREIGN KEY (created_by) REFERENCES ssj_users (id),
   CONSTRAINT chk_ai_tasks_status CHECK (status IN (
     'queued', 'running', 'retrying', 'succeeded', 'failed', 'cancelled', 'needs_review'
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS ai_recognition_images (
+CREATE TABLE IF NOT EXISTS ssj_ai_recognition_images (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   task_id BIGINT UNSIGNED NOT NULL,
   object_key VARCHAR(512) NOT NULL,
@@ -390,10 +390,10 @@ CREATE TABLE IF NOT EXISTS ai_recognition_images (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_ai_images_task (task_id, sort_order),
-  CONSTRAINT fk_ai_images_task FOREIGN KEY (task_id) REFERENCES ai_recognition_tasks (id)
+  CONSTRAINT fk_ai_images_task FOREIGN KEY (task_id) REFERENCES ssj_ai_recognition_tasks (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS ai_recognition_results (
+CREATE TABLE IF NOT EXISTS ssj_ai_recognition_results (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   task_id BIGINT UNSIGNED NOT NULL,
   attempt_no INT UNSIGNED NOT NULL DEFAULT 1,
@@ -407,12 +407,12 @@ CREATE TABLE IF NOT EXISTS ai_recognition_results (
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_ai_results_attempt (task_id, attempt_no),
-  CONSTRAINT fk_ai_results_task FOREIGN KEY (task_id) REFERENCES ai_recognition_tasks (id),
-  CONSTRAINT fk_ai_results_product FOREIGN KEY (confirmed_product_id) REFERENCES products (id),
+  CONSTRAINT fk_ai_results_task FOREIGN KEY (task_id) REFERENCES ssj_ai_recognition_tasks (id),
+  CONSTRAINT fk_ai_results_product FOREIGN KEY (confirmed_product_id) REFERENCES ssj_products (id),
   CONSTRAINT chk_ai_results_cost CHECK (cost IS NULL OR cost >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS ai_recognition_fields (
+CREATE TABLE IF NOT EXISTS ssj_ai_recognition_fields (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   result_id BIGINT UNSIGNED NOT NULL,
   field_code VARCHAR(64) NOT NULL,
@@ -426,13 +426,13 @@ CREATE TABLE IF NOT EXISTS ai_recognition_fields (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_ai_fields_result_code (result_id, field_code),
-  CONSTRAINT fk_ai_fields_result FOREIGN KEY (result_id) REFERENCES ai_recognition_results (id),
-  CONSTRAINT fk_ai_fields_reviewer FOREIGN KEY (reviewer_id) REFERENCES users (id),
+  CONSTRAINT fk_ai_fields_result FOREIGN KEY (result_id) REFERENCES ssj_ai_recognition_results (id),
+  CONSTRAINT fk_ai_fields_reviewer FOREIGN KEY (reviewer_id) REFERENCES ssj_users (id),
   CONSTRAINT chk_ai_fields_source CHECK (source IN ('vision', 'ocr', 'vector', 'rule', 'manual', 'inference')),
   CONSTRAINT chk_ai_fields_confidence CHECK (confidence IS NULL OR (confidence >= 0 AND confidence <= 1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS product_image_embeddings (
+CREATE TABLE IF NOT EXISTS ssj_product_image_embeddings (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   image_id BIGINT UNSIGNED NULL,
   recognition_image_id BIGINT UNSIGNED NULL,
@@ -444,8 +444,8 @@ CREATE TABLE IF NOT EXISTS product_image_embeddings (
   PRIMARY KEY (id),
   UNIQUE KEY uq_embeddings_image_model (image_id, model_version),
   UNIQUE KEY uq_embeddings_recognition_model (recognition_image_id, model_version),
-  CONSTRAINT fk_embeddings_image FOREIGN KEY (image_id) REFERENCES product_images (id),
-  CONSTRAINT fk_embeddings_recognition_image FOREIGN KEY (recognition_image_id) REFERENCES ai_recognition_images (id),
+  CONSTRAINT fk_embeddings_image FOREIGN KEY (image_id) REFERENCES ssj_product_images (id),
+  CONSTRAINT fk_embeddings_recognition_image FOREIGN KEY (recognition_image_id) REFERENCES ssj_ai_recognition_images (id),
   CONSTRAINT chk_embeddings_owner CHECK (
     (image_id IS NOT NULL AND recognition_image_id IS NULL)
     OR (image_id IS NULL AND recognition_image_id IS NOT NULL)
@@ -453,7 +453,7 @@ CREATE TABLE IF NOT EXISTS product_image_embeddings (
   CONSTRAINT chk_embeddings_dimension CHECK (dimension > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS collection_sources (
+CREATE TABLE IF NOT EXISTS ssj_collection_sources (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   code VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   name VARCHAR(128) NOT NULL,
@@ -465,7 +465,7 @@ CREATE TABLE IF NOT EXISTS collection_sources (
   UNIQUE KEY uq_collection_sources_code (code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS collection_tasks (
+CREATE TABLE IF NOT EXISTS ssj_collection_tasks (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   job_id BIGINT UNSIGNED NULL,
   source_id BIGINT UNSIGNED NOT NULL,
@@ -480,15 +480,15 @@ CREATE TABLE IF NOT EXISTS collection_tasks (
   PRIMARY KEY (id),
   KEY idx_collection_tasks_status (status, created_at),
   KEY idx_collection_tasks_url_hash (url_hash),
-  CONSTRAINT fk_collection_tasks_job FOREIGN KEY (job_id) REFERENCES jobs (id),
-  CONSTRAINT fk_collection_tasks_source FOREIGN KEY (source_id) REFERENCES collection_sources (id),
-  CONSTRAINT fk_collection_tasks_created_by FOREIGN KEY (created_by) REFERENCES users (id),
+  CONSTRAINT fk_collection_tasks_job FOREIGN KEY (job_id) REFERENCES ssj_jobs (id),
+  CONSTRAINT fk_collection_tasks_source FOREIGN KEY (source_id) REFERENCES ssj_collection_sources (id),
+  CONSTRAINT fk_collection_tasks_created_by FOREIGN KEY (created_by) REFERENCES ssj_users (id),
   CONSTRAINT chk_collection_tasks_status CHECK (status IN (
     'queued', 'running', 'retrying', 'succeeded', 'failed', 'cancelled', 'needs_review'
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS collection_results (
+CREATE TABLE IF NOT EXISTS ssj_collection_results (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   task_id BIGINT UNSIGNED NOT NULL,
   external_product_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
@@ -500,11 +500,11 @@ CREATE TABLE IF NOT EXISTS collection_results (
   PRIMARY KEY (id),
   KEY idx_collection_results_task (task_id),
   KEY idx_collection_results_external (external_product_id),
-  CONSTRAINT fk_collection_results_task FOREIGN KEY (task_id) REFERENCES collection_tasks (id),
-  CONSTRAINT fk_collection_results_product FOREIGN KEY (confirmed_product_id) REFERENCES products (id)
+  CONSTRAINT fk_collection_results_task FOREIGN KEY (task_id) REFERENCES ssj_collection_tasks (id),
+  CONSTRAINT fk_collection_results_product FOREIGN KEY (confirmed_product_id) REFERENCES ssj_products (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS collection_images (
+CREATE TABLE IF NOT EXISTS ssj_collection_images (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   result_id BIGINT UNSIGNED NOT NULL,
   object_key VARCHAR(512) NOT NULL,
@@ -514,10 +514,10 @@ CREATE TABLE IF NOT EXISTS collection_images (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_collection_images_result (result_id, sort_order),
-  CONSTRAINT fk_collection_images_result FOREIGN KEY (result_id) REFERENCES collection_results (id)
+  CONSTRAINT fk_collection_images_result FOREIGN KEY (result_id) REFERENCES ssj_collection_results (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS platform_category_mappings (
+CREATE TABLE IF NOT EXISTS ssj_platform_category_mappings (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   account_id BIGINT UNSIGNED NOT NULL,
   local_key VARCHAR(128) NOT NULL,
@@ -527,10 +527,10 @@ CREATE TABLE IF NOT EXISTS platform_category_mappings (
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_platform_category_mappings (account_id, local_key),
-  CONSTRAINT fk_platform_category_mappings_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id)
+  CONSTRAINT fk_platform_category_mappings_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS platform_field_mappings (
+CREATE TABLE IF NOT EXISTS ssj_platform_field_mappings (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   account_id BIGINT UNSIGNED NOT NULL,
   local_key VARCHAR(128) NOT NULL,
@@ -540,10 +540,10 @@ CREATE TABLE IF NOT EXISTS platform_field_mappings (
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_platform_field_mappings (account_id, local_key),
-  CONSTRAINT fk_platform_field_mappings_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id)
+  CONSTRAINT fk_platform_field_mappings_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS fen95_base_data (
+CREATE TABLE IF NOT EXISTS ssj_fen95_base_data (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   account_id BIGINT UNSIGNED NOT NULL,
   data_type VARCHAR(16) NOT NULL,
@@ -558,11 +558,11 @@ CREATE TABLE IF NOT EXISTS fen95_base_data (
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_fen95_base_data (account_id, data_type, remote_id, biz_line),
-  CONSTRAINT fk_fen95_base_data_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id),
+  CONSTRAINT fk_fen95_base_data_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id),
   CONSTRAINT chk_fen95_base_data_type CHECK (data_type IN ('category', 'brand', 'quality'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS ebay_categories (
+CREATE TABLE IF NOT EXISTS ssj_ebay_categories (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   marketplace_id VARCHAR(16) NOT NULL,
   category_tree_id VARCHAR(32) NOT NULL,
@@ -581,7 +581,7 @@ CREATE TABLE IF NOT EXISTS ebay_categories (
   UNIQUE KEY uq_ebay_categories (marketplace_id, category_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS ebay_category_aspects (
+CREATE TABLE IF NOT EXISTS ssj_ebay_category_aspects (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   marketplace_id VARCHAR(16) NOT NULL,
   category_id VARCHAR(32) NOT NULL,
@@ -600,7 +600,7 @@ CREATE TABLE IF NOT EXISTS ebay_category_aspects (
   UNIQUE KEY uq_ebay_category_aspects (marketplace_id, category_id, aspect_name)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS ebay_category_mappings (
+CREATE TABLE IF NOT EXISTS ssj_ebay_category_mappings (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   local_category_id BIGINT UNSIGNED NOT NULL,
   marketplace_id VARCHAR(16) NOT NULL,
@@ -612,10 +612,10 @@ CREATE TABLE IF NOT EXISTS ebay_category_mappings (
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_ebay_category_mappings (local_category_id, marketplace_id),
-  CONSTRAINT fk_ebay_category_mappings_local FOREIGN KEY (local_category_id) REFERENCES product_categories (id)
+  CONSTRAINT fk_ebay_category_mappings_local FOREIGN KEY (local_category_id) REFERENCES ssj_product_categories (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS platform_products (
+CREATE TABLE IF NOT EXISTS ssj_platform_products (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   sku_id BIGINT UNSIGNED NOT NULL,
   account_id BIGINT UNSIGNED NOT NULL,
@@ -635,8 +635,8 @@ CREATE TABLE IF NOT EXISTS platform_products (
   UNIQUE KEY uq_platform_products_account_sku (account_id, sku_id),
   KEY idx_platform_products_listing (account_id, external_listing_id),
   KEY idx_platform_products_remote (account_id, remote_status),
-  CONSTRAINT fk_platform_products_sku FOREIGN KEY (sku_id) REFERENCES product_skus (id),
-  CONSTRAINT fk_platform_products_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id),
+  CONSTRAINT fk_platform_products_sku FOREIGN KEY (sku_id) REFERENCES ssj_product_skus (id),
+  CONSTRAINT fk_platform_products_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id),
   CONSTRAINT chk_platform_products_price CHECK (price >= 0),
   CONSTRAINT chk_platform_products_desired CHECK (desired_status IN (
     'draft', 'publishing', 'active', 'unpublishing', 'inactive', 'sold', 'failed', 'unknown'
@@ -646,7 +646,7 @@ CREATE TABLE IF NOT EXISTS platform_products (
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS platform_product_logs (
+CREATE TABLE IF NOT EXISTS ssj_platform_product_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   platform_product_id BIGINT UNSIGNED NOT NULL,
   action VARCHAR(32) NOT NULL,
@@ -665,11 +665,11 @@ CREATE TABLE IF NOT EXISTS platform_product_logs (
   PRIMARY KEY (id),
   KEY idx_platform_product_logs_product (platform_product_id, created_at),
   KEY idx_platform_product_logs_request (request_id),
-  CONSTRAINT fk_platform_product_logs_product FOREIGN KEY (platform_product_id) REFERENCES platform_products (id),
-  CONSTRAINT fk_platform_product_logs_actor FOREIGN KEY (actor_id) REFERENCES users (id)
+  CONSTRAINT fk_platform_product_logs_product FOREIGN KEY (platform_product_id) REFERENCES ssj_platform_products (id),
+  CONSTRAINT fk_platform_product_logs_actor FOREIGN KEY (actor_id) REFERENCES ssj_users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS orders (
+CREATE TABLE IF NOT EXISTS ssj_orders (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   account_id BIGINT UNSIGNED NOT NULL,
   external_order_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -689,7 +689,7 @@ CREATE TABLE IF NOT EXISTS orders (
   UNIQUE KEY uq_orders_account_external (account_id, external_order_id),
   KEY idx_orders_payment (payment_status, paid_at, id),
   KEY idx_orders_fulfillment (fulfillment_status, created_at, id),
-  CONSTRAINT fk_orders_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id),
+  CONSTRAINT fk_orders_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id),
   CONSTRAINT chk_orders_amount CHECK (amount >= 0),
   CONSTRAINT chk_orders_payment CHECK (payment_status IN (
     'unpaid', 'paid', 'partially_refunded', 'refunded', 'cancelled'
@@ -702,7 +702,7 @@ CREATE TABLE IF NOT EXISTS orders (
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS order_items (
+CREATE TABLE IF NOT EXISTS ssj_order_items (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   order_id BIGINT UNSIGNED NOT NULL,
   external_line_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -715,13 +715,13 @@ CREATE TABLE IF NOT EXISTS order_items (
   PRIMARY KEY (id),
   UNIQUE KEY uq_order_items_line (order_id, external_line_id),
   KEY idx_order_items_sku (sku_id),
-  CONSTRAINT fk_order_items_order FOREIGN KEY (order_id) REFERENCES orders (id),
-  CONSTRAINT fk_order_items_sku FOREIGN KEY (sku_id) REFERENCES product_skus (id),
+  CONSTRAINT fk_order_items_order FOREIGN KEY (order_id) REFERENCES ssj_orders (id),
+  CONSTRAINT fk_order_items_sku FOREIGN KEY (sku_id) REFERENCES ssj_product_skus (id),
   CONSTRAINT chk_order_items_qty CHECK (quantity > 0),
   CONSTRAINT chk_order_items_price CHECK (unit_price >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS order_shipments (
+CREATE TABLE IF NOT EXISTS ssj_order_shipments (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   order_id BIGINT UNSIGNED NOT NULL,
   external_reference VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
@@ -733,11 +733,11 @@ CREATE TABLE IF NOT EXISTS order_shipments (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_order_shipments_order (order_id),
-  CONSTRAINT fk_order_shipments_order FOREIGN KEY (order_id) REFERENCES orders (id),
+  CONSTRAINT fk_order_shipments_order FOREIGN KEY (order_id) REFERENCES ssj_orders (id),
   CONSTRAINT chk_order_shipments_status CHECK (status IN ('pending', 'shipped', 'failed', 'cancelled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS order_refunds (
+CREATE TABLE IF NOT EXISTS ssj_order_refunds (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   order_id BIGINT UNSIGNED NOT NULL,
   external_reference VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
@@ -749,12 +749,12 @@ CREATE TABLE IF NOT EXISTS order_refunds (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_order_refunds_order (order_id),
-  CONSTRAINT fk_order_refunds_order FOREIGN KEY (order_id) REFERENCES orders (id),
+  CONSTRAINT fk_order_refunds_order FOREIGN KEY (order_id) REFERENCES ssj_orders (id),
   CONSTRAINT chk_order_refunds_amount CHECK (amount >= 0),
   CONSTRAINT chk_order_refunds_status CHECK (status IN ('requested', 'processing', 'succeeded', 'failed', 'rejected'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS order_sync_logs (
+CREATE TABLE IF NOT EXISTS ssj_order_sync_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   account_id BIGINT UNSIGNED NOT NULL,
   job_id BIGINT UNSIGNED NULL,
@@ -766,11 +766,11 @@ CREATE TABLE IF NOT EXISTS order_sync_logs (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_order_sync_logs_account (account_id, created_at),
-  CONSTRAINT fk_order_sync_logs_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id),
-  CONSTRAINT fk_order_sync_logs_job FOREIGN KEY (job_id) REFERENCES jobs (id)
+  CONSTRAINT fk_order_sync_logs_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id),
+  CONSTRAINT fk_order_sync_logs_job FOREIGN KEY (job_id) REFERENCES ssj_jobs (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS inventories (
+CREATE TABLE IF NOT EXISTS ssj_inventories (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   sku_id BIGINT UNSIGNED NOT NULL,
   warehouse_id BIGINT UNSIGNED NOT NULL,
@@ -781,12 +781,12 @@ CREATE TABLE IF NOT EXISTS inventories (
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_inventories_sku_warehouse (sku_id, warehouse_id),
-  CONSTRAINT fk_inventories_sku FOREIGN KEY (sku_id) REFERENCES product_skus (id),
-  CONSTRAINT fk_inventories_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses (id),
+  CONSTRAINT fk_inventories_sku FOREIGN KEY (sku_id) REFERENCES ssj_product_skus (id),
+  CONSTRAINT fk_inventories_warehouse FOREIGN KEY (warehouse_id) REFERENCES ssj_warehouses (id),
   CONSTRAINT chk_inventories_reserved CHECK (reserved <= on_hand)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS inventory_locks (
+CREATE TABLE IF NOT EXISTS ssj_inventory_locks (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   order_item_id BIGINT UNSIGNED NOT NULL,
   inventory_id BIGINT UNSIGNED NOT NULL,
@@ -797,13 +797,13 @@ CREATE TABLE IF NOT EXISTS inventory_locks (
   PRIMARY KEY (id),
   UNIQUE KEY uq_inventory_locks_item_inventory (order_item_id, inventory_id),
   KEY idx_inventory_locks_inventory (inventory_id, status),
-  CONSTRAINT fk_inventory_locks_item FOREIGN KEY (order_item_id) REFERENCES order_items (id),
-  CONSTRAINT fk_inventory_locks_inventory FOREIGN KEY (inventory_id) REFERENCES inventories (id),
+  CONSTRAINT fk_inventory_locks_item FOREIGN KEY (order_item_id) REFERENCES ssj_order_items (id),
+  CONSTRAINT fk_inventory_locks_inventory FOREIGN KEY (inventory_id) REFERENCES ssj_inventories (id),
   CONSTRAINT chk_inventory_locks_qty CHECK (qty > 0),
   CONSTRAINT chk_inventory_locks_status CHECK (status IN ('locked', 'released', 'consumed'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS inventory_logs (
+CREATE TABLE IF NOT EXISTS ssj_inventory_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   inventory_id BIGINT UNSIGNED NOT NULL,
   event_key VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -819,14 +819,14 @@ CREATE TABLE IF NOT EXISTS inventory_logs (
   PRIMARY KEY (id),
   UNIQUE KEY uq_inventory_logs_event_key (event_key),
   KEY idx_inventory_logs_inventory (inventory_id, created_at),
-  CONSTRAINT fk_inventory_logs_inventory FOREIGN KEY (inventory_id) REFERENCES inventories (id),
-  CONSTRAINT fk_inventory_logs_operator FOREIGN KEY (operator_id) REFERENCES users (id),
+  CONSTRAINT fk_inventory_logs_inventory FOREIGN KEY (inventory_id) REFERENCES ssj_inventories (id),
+  CONSTRAINT fk_inventory_logs_operator FOREIGN KEY (operator_id) REFERENCES ssj_users (id),
   CONSTRAINT chk_inventory_logs_type CHECK (`type` IN (
     'inbound', 'outbound', 'adjust', 'stocktake', 'reserve', 'release'
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS suppliers (
+CREATE TABLE IF NOT EXISTS ssj_suppliers (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(128) NOT NULL,
   contact VARCHAR(64) NULL,
@@ -841,7 +841,7 @@ CREATE TABLE IF NOT EXISTS suppliers (
   CONSTRAINT chk_suppliers_status CHECK (status IN ('active', 'disabled'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS procurement_orders (
+CREATE TABLE IF NOT EXISTS ssj_procurement_orders (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   procurement_no VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   product_id BIGINT UNSIGNED NOT NULL,
@@ -868,18 +868,18 @@ CREATE TABLE IF NOT EXISTS procurement_orders (
   KEY idx_procurement_orders_product (product_id),
   KEY idx_procurement_orders_supplier (supplier_name),
   KEY idx_procurement_orders_supplier_id (supplier_id),
-  CONSTRAINT fk_procurement_orders_product FOREIGN KEY (product_id) REFERENCES products (id),
-  CONSTRAINT fk_procurement_orders_sku FOREIGN KEY (sku_id) REFERENCES product_skus (id),
-  CONSTRAINT fk_procurement_orders_supplier FOREIGN KEY (supplier_id) REFERENCES suppliers (id),
-  CONSTRAINT fk_procurement_orders_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses (id),
-  CONSTRAINT fk_procurement_orders_created_by FOREIGN KEY (created_by) REFERENCES users (id),
-  CONSTRAINT fk_procurement_orders_updated_by FOREIGN KEY (updated_by) REFERENCES users (id),
+  CONSTRAINT fk_procurement_orders_product FOREIGN KEY (product_id) REFERENCES ssj_products (id),
+  CONSTRAINT fk_procurement_orders_sku FOREIGN KEY (sku_id) REFERENCES ssj_product_skus (id),
+  CONSTRAINT fk_procurement_orders_supplier FOREIGN KEY (supplier_id) REFERENCES ssj_suppliers (id),
+  CONSTRAINT fk_procurement_orders_warehouse FOREIGN KEY (warehouse_id) REFERENCES ssj_warehouses (id),
+  CONSTRAINT fk_procurement_orders_created_by FOREIGN KEY (created_by) REFERENCES ssj_users (id),
+  CONSTRAINT fk_procurement_orders_updated_by FOREIGN KEY (updated_by) REFERENCES ssj_users (id),
   CONSTRAINT chk_procurement_orders_status CHECK (status IN ('draft', 'ordered', 'received', 'cancelled')),
   CONSTRAINT chk_procurement_orders_quantity CHECK (quantity > 0),
   CONSTRAINT chk_procurement_orders_cost CHECK (unit_cost >= 0 AND total_cost >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS job_items (
+CREATE TABLE IF NOT EXISTS ssj_job_items (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   job_id BIGINT UNSIGNED NOT NULL,
   target_type VARCHAR(32) NOT NULL,
@@ -895,14 +895,14 @@ CREATE TABLE IF NOT EXISTS job_items (
   PRIMARY KEY (id),
   KEY idx_job_items_job (job_id, status),
   KEY idx_job_items_retry (status, next_retry_at),
-  CONSTRAINT fk_job_items_job FOREIGN KEY (job_id) REFERENCES jobs (id),
-  CONSTRAINT fk_job_items_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id),
+  CONSTRAINT fk_job_items_job FOREIGN KEY (job_id) REFERENCES ssj_jobs (id),
+  CONSTRAINT fk_job_items_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id),
   CONSTRAINT chk_job_items_status CHECK (status IN (
     'queued', 'running', 'retrying', 'succeeded', 'failed', 'cancelled', 'needs_review', 'unknown'
   ))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS task_execution_logs (
+CREATE TABLE IF NOT EXISTS ssj_task_execution_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   job_item_id BIGINT UNSIGNED NOT NULL,
   request_id VARCHAR(64) NULL,
@@ -913,10 +913,10 @@ CREATE TABLE IF NOT EXISTS task_execution_logs (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_task_execution_logs_item (job_item_id, attempt),
-  CONSTRAINT fk_task_execution_logs_item FOREIGN KEY (job_item_id) REFERENCES job_items (id)
+  CONSTRAINT fk_task_execution_logs_item FOREIGN KEY (job_item_id) REFERENCES ssj_job_items (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS webhook_events (
+CREATE TABLE IF NOT EXISTS ssj_webhook_events (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   account_id BIGINT UNSIGNED NOT NULL,
   external_event_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
@@ -929,11 +929,11 @@ CREATE TABLE IF NOT EXISTS webhook_events (
   PRIMARY KEY (id),
   UNIQUE KEY uq_webhook_events_external (account_id, external_event_id),
   KEY idx_webhook_events_status (status, created_at),
-  CONSTRAINT fk_webhook_events_account FOREIGN KEY (account_id) REFERENCES platform_accounts (id),
+  CONSTRAINT fk_webhook_events_account FOREIGN KEY (account_id) REFERENCES ssj_platform_accounts (id),
   CONSTRAINT chk_webhook_events_status CHECK (status IN ('received', 'processed', 'ignored', 'failed'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS outbox_events (
+CREATE TABLE IF NOT EXISTS ssj_outbox_events (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   event_key VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   event_type VARCHAR(64) NOT NULL,
@@ -950,7 +950,7 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   CONSTRAINT chk_outbox_events_status CHECK (status IN ('pending', 'published', 'failed'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS operation_logs (
+CREATE TABLE IF NOT EXISTS ssj_operation_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   actor_id BIGINT UNSIGNED NULL,
   action VARCHAR(64) NOT NULL,
@@ -964,10 +964,10 @@ CREATE TABLE IF NOT EXISTS operation_logs (
   PRIMARY KEY (id),
   KEY idx_operation_logs_object (object_type, object_id, created_at),
   KEY idx_operation_logs_actor (actor_id, created_at),
-  CONSTRAINT fk_operation_logs_actor FOREIGN KEY (actor_id) REFERENCES users (id)
+  CONSTRAINT fk_operation_logs_actor FOREIGN KEY (actor_id) REFERENCES ssj_users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS api_traces (
+CREATE TABLE IF NOT EXISTS ssj_api_traces (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   request_id VARCHAR(64) NOT NULL,
   method VARCHAR(10) NOT NULL,
@@ -987,7 +987,7 @@ CREATE TABLE IF NOT EXISTS api_traces (
   KEY idx_api_traces_path (path, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS business_events (
+CREATE TABLE IF NOT EXISTS ssj_business_events (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   trace_id VARCHAR(64) NULL,
   entity_type VARCHAR(32) NOT NULL,
@@ -1005,7 +1005,7 @@ CREATE TABLE IF NOT EXISTS business_events (
   KEY idx_business_events_action (action, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS system_configs (
+CREATE TABLE IF NOT EXISTS ssj_system_configs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   config_key VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   `value` JSON NOT NULL,
@@ -1014,10 +1014,10 @@ CREATE TABLE IF NOT EXISTS system_configs (
   updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   UNIQUE KEY uq_system_configs_key (config_key),
-  CONSTRAINT fk_system_configs_updated_by FOREIGN KEY (updated_by) REFERENCES users (id)
+  CONSTRAINT fk_system_configs_updated_by FOREIGN KEY (updated_by) REFERENCES ssj_users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS notification_records (
+CREATE TABLE IF NOT EXISTS ssj_notification_records (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   recipient_id BIGINT UNSIGNED NOT NULL,
   level VARCHAR(32) NOT NULL DEFAULT 'info',
@@ -1028,11 +1028,11 @@ CREATE TABLE IF NOT EXISTS notification_records (
   created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (id),
   KEY idx_notifications_recipient (recipient_id, read_at, created_at),
-  CONSTRAINT fk_notifications_recipient FOREIGN KEY (recipient_id) REFERENCES users (id),
+  CONSTRAINT fk_notifications_recipient FOREIGN KEY (recipient_id) REFERENCES ssj_users (id),
   CONSTRAINT chk_notifications_level CHECK (level IN ('info', 'warning', 'error'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-CREATE TABLE IF NOT EXISTS exchange_rates (
+CREATE TABLE IF NOT EXISTS ssj_exchange_rates (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   base_currency CHAR(3) NOT NULL,
   quote_currency CHAR(3) NOT NULL DEFAULT 'CNY',
@@ -1045,10 +1045,10 @@ CREATE TABLE IF NOT EXISTS exchange_rates (
   CONSTRAINT chk_exchange_rates_rate CHECK (rate > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
-INSERT IGNORE INTO roles (code, name, description, is_system) VALUES
+INSERT IGNORE INTO ssj_roles (code, name, description, is_system) VALUES
   ('super_admin', '超级管理员', '全部模块、员工、角色、授权及配置', 1);
 
-INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
+INSERT IGNORE INTO ssj_permissions (code, name, perm_type) VALUES
   ('menu.dashboard', '数据概览', 'menu'),
   ('menu.products', '全部商品', 'menu'),
   ('menu.products.create', '新增商品', 'menu'),
@@ -1116,7 +1116,7 @@ INSERT IGNORE INTO permissions (code, name, perm_type) VALUES
   ('settings.manage', '修改系统配置', 'button');
 
 -- 菜单目录节点（只用于组织菜单/按钮树，不参与前端路由）
-INSERT IGNORE INTO permissions (code, name, perm_type, sort_order) VALUES
+INSERT IGNORE INTO ssj_permissions (code, name, perm_type, sort_order) VALUES
   ('group.workspace', '工作台', 'menu', 10),
   ('group.products', '商品管理', 'menu', 20),
   ('group.ai', 'AI 与采集', 'menu', 30),
@@ -1127,8 +1127,8 @@ INSERT IGNORE INTO permissions (code, name, perm_type, sort_order) VALUES
   ('group.system', '系统管理', 'menu', 90);
 
 -- 菜单节点挂到目录下
-UPDATE permissions child
-JOIN permissions parent ON parent.code = CASE
+UPDATE ssj_permissions child
+JOIN ssj_permissions parent ON parent.code = CASE
   WHEN child.code = 'menu.dashboard' THEN 'group.workspace'
   WHEN child.code LIKE 'menu.products%' OR child.code IN ('menu.categories', 'menu.brands', 'menu.reviews', 'menu.import', 'menu.procurement', 'menu.suppliers', 'menu.inventory') THEN 'group.products'
   WHEN child.code LIKE 'menu.ai.%' OR child.code LIKE 'menu.collection%' THEN 'group.ai'
@@ -1143,8 +1143,8 @@ SET child.parent_id = parent.id
 WHERE child.parent_id IS NULL;
 
 -- 按钮节点挂到对应菜单下
-UPDATE permissions child
-JOIN permissions parent ON parent.code = CASE
+UPDATE ssj_permissions child
+JOIN ssj_permissions parent ON parent.code = CASE
   WHEN child.code LIKE 'product.%' THEN 'menu.products'
   WHEN child.code LIKE 'procurement.%' THEN 'menu.procurement'
   WHEN child.code LIKE 'publishing.%' THEN 'menu.publishing'
@@ -1162,13 +1162,13 @@ END
 SET child.parent_id = parent.id
 WHERE child.parent_id IS NULL AND child.code NOT LIKE 'menu.%' AND child.code NOT LIKE 'group.%';
 
-INSERT IGNORE INTO role_permissions (role_id, permission_id)
+INSERT IGNORE INTO ssj_role_permissions (role_id, permission_id)
 SELECT r.id, p.id
-FROM roles r
-CROSS JOIN permissions p
+FROM ssj_roles r
+CROSS JOIN ssj_permissions p
 WHERE r.code = 'super_admin';
 
-INSERT IGNORE INTO platforms (code, name, capabilities, enabled) VALUES
+INSERT IGNORE INTO ssj_platforms (code, name, capabilities, enabled) VALUES
   ('wechat_mp', '微信小程序', JSON_OBJECT(
     'publish', TRUE, 'unpublish', TRUE, 'update_stock', TRUE, 'orders', TRUE,
     'oauth', FALSE, 'automation_enabled', FALSE, 'mode', 'manual'
@@ -1186,15 +1186,15 @@ INSERT IGNORE INTO platforms (code, name, capabilities, enabled) VALUES
     'oauth', FALSE, 'automation_enabled', FALSE, 'mode', 'manual'
   ), 1);
 
-INSERT IGNORE INTO collection_sources (code, name, allowed_domains, enabled) VALUES
+INSERT IGNORE INTO ssj_collection_sources (code, name, allowed_domains, enabled) VALUES
   ('url', '通用站点爬虫', JSON_ARRAY('95fen.cn', '95fen.com', 'plum.red', 'hongbulin.com', 'erp.zhier.com', 'goofish.com', 'item.taobao.com', 'detail.tmall.com'), 1),
   ('excel', 'Excel 链接', JSON_ARRAY(), 0),
   ('official_api', '官方 API', JSON_ARRAY(), 0);
 
-INSERT IGNORE INTO warehouses (code, name, status) VALUES
+INSERT IGNORE INTO ssj_warehouses (code, name, status) VALUES
   ('MAIN', '默认仓', 'enabled');
 
-INSERT IGNORE INTO system_configs (config_key, `value`, description) VALUES
+INSERT IGNORE INTO ssj_system_configs (config_key, `value`, description) VALUES
   ('schema.version', JSON_QUOTE('1.1.0'), 'init.sql 基线版本'),
   ('upload.max_files', CAST(20 AS JSON), '单组识别图片数量上限'),
   ('upload.max_bytes', CAST(10485760 AS JSON), '单张图片大小上限，字节'),
@@ -1220,7 +1220,7 @@ INSERT IGNORE INTO system_configs (config_key, `value`, description) VALUES
   ('ai.model.max_tokens', CAST(2048 AS JSON), '单次生成的最大输出 tokens');
 
 -- 默认定时任务：由 Celery beat 的调度扫描器（每 30 秒）按 cron 触发
-INSERT IGNORE INTO scheduled_jobs
+INSERT IGNORE INTO ssj_scheduled_jobs
   (name, job_group, task_key, parameters, cron_expression, misfire_policy, concurrent, status, remark)
 VALUES
   ('小程序订单同步', '订单同步', 'orders.sync_miniprogram', NULL, '*/5 * * * *', 'immediate', 1, 'running',

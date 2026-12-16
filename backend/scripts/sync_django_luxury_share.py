@@ -64,11 +64,11 @@ def category_id(cursor, name: str) -> int | None:
     if not name:
         return None
     code = "share-" + hashlib.sha256(name.encode()).hexdigest()[:24]
-    cursor.execute("SELECT id FROM product_categories WHERE code = %s", (code,))
+    cursor.execute("SELECT id FROM ssj_product_categories WHERE code = %s", (code,))
     existing = cursor.fetchone()
     if existing:
         return existing["id"]
-    cursor.execute("INSERT INTO product_categories (name, code, status) VALUES (%s, %s, 'enabled')", (name, code))
+    cursor.execute("INSERT INTO ssj_product_categories (name, code, status) VALUES (%s, %s, 'enabled')", (name, code))
     return cursor.lastrowid
 
 
@@ -79,7 +79,7 @@ def import_rows(connection, rows: list[dict], write: bool, apply: bool) -> dict:
         for row in rows:
             ref = f"django_luxury:share:{row['id']}"
             number = product_no(row["platform_item_id"])
-            cursor.execute("SELECT id, source_ref FROM products WHERE product_no = %s OR source_ref = %s", (number, ref))
+            cursor.execute("SELECT id, source_ref FROM ssj_products WHERE product_no = %s OR source_ref = %s", (number, ref))
             existing = cursor.fetchone()
             if existing:
                 if existing["source_ref"] != ref:
@@ -112,7 +112,7 @@ def import_rows(connection, rows: list[dict], write: bool, apply: bool) -> dict:
                 "flaw_image_urls": as_json(row["flaw_images"]),
             }
             cursor.execute("""
-                INSERT INTO products
+                INSERT INTO ssj_products
                   (product_no, title, brand_id, category_id, series, condition_grade,
                    defects, review_status, lifecycle_status, description, attributes,
                    source_type, source_ref, archived_at)
@@ -126,13 +126,13 @@ def import_rows(connection, rows: list[dict], write: bool, apply: bool) -> dict:
                 (row["off_shelf_at"] or row["updated_at"]) if lifecycle == "archived" else None,
             ))
             cursor.execute("""
-                INSERT INTO product_skus (product_id, sku_code, cost_price, sale_price, currency, status)
+                INSERT INTO ssj_product_skus (product_id, sku_code, cost_price, sale_price, currency, status)
                 VALUES (%s, %s, 0, %s, 'CNY', 'active')
             """, (cursor.lastrowid, number, row["price"] or 0))
         if write:
-            cursor.execute("SELECT COUNT(*) AS n FROM product_brands")
+            cursor.execute("SELECT COUNT(*) AS n FROM ssj_product_brands")
             report["brands_total"] = cursor.fetchone()["n"]
-            cursor.execute("SELECT COUNT(*) AS n FROM product_categories")
+            cursor.execute("SELECT COUNT(*) AS n FROM ssj_product_categories")
             report["categories_total"] = cursor.fetchone()["n"]
         if apply:
             connection.commit()

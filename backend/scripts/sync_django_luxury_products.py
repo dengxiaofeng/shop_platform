@@ -84,11 +84,11 @@ def upsert_brand(cursor, name: str | None) -> int | None:
     normalized = name.strip().casefold()
     if not normalized or len(normalized) > 128:
         raise ValueError("Invalid brand name")
-    cursor.execute("SELECT id FROM product_brands WHERE normalized_name = %s", (normalized,))
+    cursor.execute("SELECT id FROM ssj_product_brands WHERE normalized_name = %s", (normalized,))
     existing = cursor.fetchone()
     if existing:
         return existing["id"]
-    cursor.execute("INSERT INTO product_brands (name, normalized_name, status) VALUES (%s, %s, 'enabled')", (name.strip(), normalized))
+    cursor.execute("INSERT INTO ssj_product_brands (name, normalized_name, status) VALUES (%s, %s, 'enabled')", (name.strip(), normalized))
     return cursor.lastrowid
 
 
@@ -97,7 +97,7 @@ def import_products(connection, rows: list[dict], apply: bool, verify: bool = Fa
     with connection.cursor() as cursor:
         cursor.execute("START TRANSACTION")
         for row in rows:
-            cursor.execute("SELECT id, source_ref FROM products WHERE product_no = %s", (row["sku"],))
+            cursor.execute("SELECT id, source_ref FROM ssj_products WHERE product_no = %s", (row["sku"],))
             existing = cursor.fetchone()
             source_ref = f"django_luxury:procurement_purchaseitem:{row['id']}"
             if existing:
@@ -122,7 +122,7 @@ def import_products(connection, rows: list[dict], apply: bool, verify: bool = Fa
                 "remark": row["remark"] or "",
             }
             cursor.execute("""
-                INSERT INTO products
+                INSERT INTO ssj_products
                   (product_no, title, brand_id, color, material, specification,
                    condition_grade, defects, review_status, lifecycle_status,
                    description, attributes, source_ref)
@@ -138,11 +138,11 @@ def import_products(connection, rows: list[dict], apply: bool, verify: bool = Fa
             ))
             product_id = cursor.lastrowid
             cursor.execute("""
-                INSERT INTO product_skus (product_id, sku_code, cost_price, sale_price, currency, status)
+                INSERT INTO ssj_product_skus (product_id, sku_code, cost_price, sale_price, currency, status)
                 VALUES (%s, %s, %s, 0, 'CNY', 'active')
             """, (product_id, row["sku"], row["purchase_price"] or Decimal("0")))
         if apply or verify:
-            cursor.execute("SELECT COUNT(*) AS n FROM product_brands")
+            cursor.execute("SELECT COUNT(*) AS n FROM ssj_product_brands")
             result["brands"] = cursor.fetchone()["n"]
         if apply:
             connection.commit()

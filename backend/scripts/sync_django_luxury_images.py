@@ -83,12 +83,12 @@ def main() -> None:
             cursor.execute("START TRANSACTION")
             for ref, path, digest, width, height, image_format in prepared:
                 source_ref = f"django_luxury:procurement_purchaseitem:{ref['item_id']}"
-                cursor.execute("SELECT id FROM products WHERE source_ref = %s", (source_ref,))
+                cursor.execute("SELECT id FROM ssj_products WHERE source_ref = %s", (source_ref,))
                 product = cursor.fetchone()
                 if product is None:
                     raise ValueError(f"Missing target product for source item {ref['item_id']}")
                 product_id = product["id"]
-                cursor.execute("SELECT id FROM product_images WHERE product_id = %s AND sha256 = %s", (product_id, digest))
+                cursor.execute("SELECT id FROM ssj_product_images WHERE product_id = %s AND sha256 = %s", (product_id, digest))
                 if cursor.fetchone():
                     skipped += 1
                     continue
@@ -100,7 +100,7 @@ def main() -> None:
                         shutil.copy2(path, destination)
                     is_primary = product_id not in first_by_item
                     cursor.execute("""
-                        INSERT INTO product_images
+                        INSERT INTO ssj_product_images
                           (product_id, object_key, sha256, mime_type, width, height, size_bytes, image_role, sort_order, is_primary)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, 'detail', %s, %s)
                     """, (product_id, key, digest, MIME[image_format], width, height, path.stat().st_size, ref["position"], is_primary))

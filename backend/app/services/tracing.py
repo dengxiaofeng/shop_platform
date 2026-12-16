@@ -205,7 +205,7 @@ def record_model_call(
         with db.engine.begin() as conn:
             conn.execute(
                 text(
-                    "INSERT INTO api_traces "
+                    "INSERT INTO ssj_api_traces "
                     "(request_id, method, path, status_code, duration_ms, user_id, username, client_ip, "
                     "request_query, request_body, response_body, created_at) "
                     "VALUES (:request_id, :method, :path, :status_code, :duration_ms, :user_id, :username, :client_ip, "
@@ -258,7 +258,7 @@ def persist_api_trace(response) -> None:
         with db.engine.begin() as conn:
             conn.execute(
                 text(
-                    "INSERT INTO api_traces "
+                    "INSERT INTO ssj_api_traces "
                     "(request_id, method, path, status_code, duration_ms, user_id, username, client_ip, "
                     "request_query, request_body, response_body, created_at) "
                     "VALUES (:request_id, :method, :path, :status_code, :duration_ms, :user_id, :username, :client_ip, "

@@ -15,7 +15,7 @@ def _pk():
 
 
 class User(TimestampMixin, db.Model):
-    __tablename__ = "users"
+    __tablename__ = "ssj_users"
 
     id: Mapped[int] = _pk()
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -30,7 +30,7 @@ class User(TimestampMixin, db.Model):
 
 
 class Role(TimestampMixin, db.Model):
-    __tablename__ = "roles"
+    __tablename__ = "ssj_roles"
 
     id: Mapped[int] = _pk()
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -40,13 +40,13 @@ class Role(TimestampMixin, db.Model):
 
 
 class Permission(CreatedAtMixin, db.Model):
-    __tablename__ = "permissions"
+    __tablename__ = "ssj_permissions"
 
     id: Mapped[int] = _pk()
     code: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     perm_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    parent_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("permissions.id"))
+    parent_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_permissions.id"))
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="active")
     visible: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="1")
@@ -55,23 +55,23 @@ class Permission(CreatedAtMixin, db.Model):
 
 
 class UserRole(CreatedAtMixin, db.Model):
-    __tablename__ = "user_roles"
+    __tablename__ = "ssj_user_roles"
 
-    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), primary_key=True)
-    role_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("roles.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_users.id"), primary_key=True)
+    role_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_roles.id"), primary_key=True)
 
 
 class RolePermission(db.Model):
-    __tablename__ = "role_permissions"
+    __tablename__ = "ssj_role_permissions"
 
-    role_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("roles.id"), primary_key=True)
+    role_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_roles.id"), primary_key=True)
     permission_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("permissions.id"), primary_key=True
+        BigInteger, ForeignKey("ssj_permissions.id"), primary_key=True
     )
 
 
 class Platform(TimestampMixin, db.Model):
-    __tablename__ = "platforms"
+    __tablename__ = "ssj_platforms"
 
     id: Mapped[int] = _pk()
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -81,10 +81,10 @@ class Platform(TimestampMixin, db.Model):
 
 
 class PlatformAccount(TimestampMixin, db.Model):
-    __tablename__ = "platform_accounts"
+    __tablename__ = "ssj_platform_accounts"
 
     id: Mapped[int] = _pk()
-    platform_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platforms.id"), nullable=False)
+    platform_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platforms.id"), nullable=False)
     external_shop_id: Mapped[str] = mapped_column(String(128), nullable=False)
     shop_name: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="disabled")
@@ -99,20 +99,20 @@ class PlatformAccount(TimestampMixin, db.Model):
 
 
 class UserShopScope(CreatedAtMixin, db.Model):
-    __tablename__ = "user_shop_scopes"
+    __tablename__ = "ssj_user_shop_scopes"
 
     id: Mapped[int] = _pk()
-    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_users.id"), nullable=False)
     platform_account_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("platform_accounts.id"), nullable=False
+        BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False
     )
 
 
 class UserSession(CreatedAtMixin, db.Model):
-    __tablename__ = "user_sessions"
+    __tablename__ = "ssj_user_sessions"
 
     id: Mapped[int] = _pk()
-    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_users.id"), nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -121,10 +121,10 @@ class UserSession(CreatedAtMixin, db.Model):
 
 
 class ProductCategory(TimestampMixin, db.Model):
-    __tablename__ = "product_categories"
+    __tablename__ = "ssj_product_categories"
 
     id: Mapped[int] = _pk()
-    parent_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("product_categories.id"))
+    parent_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_product_categories.id"))
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
@@ -132,7 +132,7 @@ class ProductCategory(TimestampMixin, db.Model):
 
 
 class ProductBrand(TimestampMixin, db.Model):
-    __tablename__ = "product_brands"
+    __tablename__ = "ssj_product_brands"
 
     id: Mapped[int] = _pk()
     name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -148,13 +148,13 @@ class ProductBrand(TimestampMixin, db.Model):
 
 
 class Product(TimestampMixin, db.Model):
-    __tablename__ = "products"
+    __tablename__ = "ssj_products"
 
     id: Mapped[int] = _pk()
     product_no: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
-    brand_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("product_brands.id"))
-    category_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("product_categories.id"))
+    brand_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_product_brands.id"))
+    category_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_product_categories.id"))
     series: Mapped[str | None] = mapped_column(String(128))
     article_no: Mapped[str | None] = mapped_column(String(128))
     model_name: Mapped[str | None] = mapped_column(String(128))
@@ -170,16 +170,16 @@ class Product(TimestampMixin, db.Model):
     source_type: Mapped[str | None] = mapped_column(String(32))
     source_ref: Mapped[str | None] = mapped_column(String(512))
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
-    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
-    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     archived_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class ProductSku(TimestampMixin, db.Model):
-    __tablename__ = "product_skus"
+    __tablename__ = "ssj_product_skus"
 
     id: Mapped[int] = _pk()
-    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("products.id"), nullable=False)
+    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_products.id"), nullable=False)
     sku_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     attributes: Mapped[Any | None] = mapped_column(JSON)
     cost_price: Mapped[Any] = mapped_column(Numeric(18, 4), nullable=False, server_default="0")
@@ -189,10 +189,10 @@ class ProductSku(TimestampMixin, db.Model):
 
 
 class ProductImage(CreatedAtMixin, db.Model):
-    __tablename__ = "product_images"
+    __tablename__ = "ssj_product_images"
 
     id: Mapped[int] = _pk()
-    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("products.id"), nullable=False)
+    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_products.id"), nullable=False)
     object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -205,19 +205,19 @@ class ProductImage(CreatedAtMixin, db.Model):
 
 
 class ProductReview(CreatedAtMixin, db.Model):
-    __tablename__ = "product_reviews"
+    __tablename__ = "ssj_product_reviews"
 
     id: Mapped[int] = _pk()
-    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("products.id"), nullable=False)
+    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_products.id"), nullable=False)
     product_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    reviewer_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    reviewer_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_users.id"), nullable=False)
     decision: Mapped[str] = mapped_column(String(32), nullable=False)
     reason: Mapped[str | None] = mapped_column(String(1000))
     diff: Mapped[Any | None] = mapped_column(JSON)
 
 
 class Warehouse(TimestampMixin, db.Model):
-    __tablename__ = "warehouses"
+    __tablename__ = "ssj_warehouses"
 
     id: Mapped[int] = _pk()
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -226,13 +226,13 @@ class Warehouse(TimestampMixin, db.Model):
 
 
 class Job(TimestampMixin, db.Model):
-    __tablename__ = "jobs"
+    __tablename__ = "ssj_jobs"
 
     id: Mapped[int] = _pk()
     job_type: Mapped[str] = mapped_column("type", String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="queued")
     idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
-    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -242,25 +242,25 @@ class Job(TimestampMixin, db.Model):
 
 
 class AiRecognitionTask(TimestampMixin, db.Model):
-    __tablename__ = "ai_recognition_tasks"
+    __tablename__ = "ssj_ai_recognition_tasks"
 
     id: Mapped[int] = _pk()
-    job_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("jobs.id"))
+    job_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_jobs.id"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="queued")
     provider: Mapped[str | None] = mapped_column(String(64))
     model_version: Mapped[str | None] = mapped_column(String(64))
     prompt_version: Mapped[str | None] = mapped_column(String(64))
     input_hash: Mapped[str | None] = mapped_column(String(64))
     image_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     error: Mapped[str | None] = mapped_column(String(1000))
 
 
 class AiRecognitionImage(CreatedAtMixin, db.Model):
-    __tablename__ = "ai_recognition_images"
+    __tablename__ = "ssj_ai_recognition_images"
 
     id: Mapped[int] = _pk()
-    task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ai_recognition_tasks.id"), nullable=False)
+    task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_ai_recognition_tasks.id"), nullable=False)
     object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -269,41 +269,41 @@ class AiRecognitionImage(CreatedAtMixin, db.Model):
 
 
 class AiRecognitionResult(TimestampMixin, db.Model):
-    __tablename__ = "ai_recognition_results"
+    __tablename__ = "ssj_ai_recognition_results"
 
     id: Mapped[int] = _pk()
-    task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ai_recognition_tasks.id"), nullable=False)
+    task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_ai_recognition_tasks.id"), nullable=False)
     attempt_no: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     raw_result: Mapped[Any | None] = mapped_column(JSON)
     normalized_result: Mapped[Any | None] = mapped_column(JSON)
     image_quality: Mapped[str | None] = mapped_column(String(32))
     cost: Mapped[Any | None] = mapped_column(Numeric(18, 4))
     latency_ms: Mapped[int | None] = mapped_column(Integer)
-    confirmed_product_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("products.id"))
+    confirmed_product_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_products.id"))
 
 
 class AiRecognitionField(CreatedAtMixin, db.Model):
-    __tablename__ = "ai_recognition_fields"
+    __tablename__ = "ssj_ai_recognition_fields"
 
     id: Mapped[int] = _pk()
-    result_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ai_recognition_results.id"), nullable=False)
+    result_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_ai_recognition_results.id"), nullable=False)
     field_code: Mapped[str] = mapped_column(String(64), nullable=False)
     suggested_value: Mapped[Any | None] = mapped_column(JSON)
     confidence: Mapped[Any | None] = mapped_column(Numeric(6, 4))
     source: Mapped[str] = mapped_column(String(32), nullable=False)
     review_required: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="1")
     confirmed_value: Mapped[Any | None] = mapped_column(JSON)
-    reviewer_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    reviewer_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class ProductImageEmbedding(CreatedAtMixin, db.Model):
-    __tablename__ = "product_image_embeddings"
+    __tablename__ = "ssj_product_image_embeddings"
 
     id: Mapped[int] = _pk()
-    image_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("product_images.id"))
+    image_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_product_images.id"))
     recognition_image_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("ai_recognition_images.id")
+        BigInteger, ForeignKey("ssj_ai_recognition_images.id")
     )
     model_version: Mapped[str] = mapped_column(String(64), nullable=False)
     dimension: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -312,7 +312,7 @@ class ProductImageEmbedding(CreatedAtMixin, db.Model):
 
 
 class CollectionSource(TimestampMixin, db.Model):
-    __tablename__ = "collection_sources"
+    __tablename__ = "ssj_collection_sources"
 
     id: Mapped[int] = _pk()
     code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -322,36 +322,36 @@ class CollectionSource(TimestampMixin, db.Model):
 
 
 class CollectionTask(TimestampMixin, db.Model):
-    __tablename__ = "collection_tasks"
+    __tablename__ = "ssj_collection_tasks"
 
     id: Mapped[int] = _pk()
-    job_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("jobs.id"))
-    source_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("collection_sources.id"), nullable=False)
+    job_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_jobs.id"))
+    source_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_collection_sources.id"), nullable=False)
     url: Mapped[str] = mapped_column(String(2048), nullable=False)
     normalized_url: Mapped[str | None] = mapped_column(String(768))
     url_hash: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="queued")
-    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     error: Mapped[str | None] = mapped_column(String(1000))
 
 
 class CollectionResult(CreatedAtMixin, db.Model):
-    __tablename__ = "collection_results"
+    __tablename__ = "ssj_collection_results"
 
     id: Mapped[int] = _pk()
-    task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("collection_tasks.id"), nullable=False)
+    task_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_collection_tasks.id"), nullable=False)
     external_product_id: Mapped[str | None] = mapped_column(String(128))
     raw_data: Mapped[Any | None] = mapped_column(JSON)
     normalized_data: Mapped[Any | None] = mapped_column(JSON)
-    confirmed_product_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("products.id"))
+    confirmed_product_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_products.id"))
     collected_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class CollectionImage(CreatedAtMixin, db.Model):
-    __tablename__ = "collection_images"
+    __tablename__ = "ssj_collection_images"
 
     id: Mapped[int] = _pk()
-    result_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("collection_results.id"), nullable=False)
+    result_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_collection_results.id"), nullable=False)
     object_key: Mapped[str] = mapped_column(String(512), nullable=False)
     source_url: Mapped[str | None] = mapped_column(String(2048))
     sha256: Mapped[str | None] = mapped_column(String(64))
@@ -359,20 +359,20 @@ class CollectionImage(CreatedAtMixin, db.Model):
 
 
 class PlatformCategoryMapping(TimestampMixin, db.Model):
-    __tablename__ = "platform_category_mappings"
+    __tablename__ = "ssj_platform_category_mappings"
 
     id: Mapped[int] = _pk()
-    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False)
     local_key: Mapped[str] = mapped_column(String(128), nullable=False)
     remote_key: Mapped[str] = mapped_column(String(128), nullable=False)
     mapping_rule: Mapped[Any | None] = mapped_column(JSON)
 
 
 class PlatformFieldMapping(TimestampMixin, db.Model):
-    __tablename__ = "platform_field_mappings"
+    __tablename__ = "ssj_platform_field_mappings"
 
     id: Mapped[int] = _pk()
-    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False)
     local_key: Mapped[str] = mapped_column(String(128), nullable=False)
     remote_key: Mapped[str] = mapped_column(String(128), nullable=False)
     mapping_rule: Mapped[Any | None] = mapped_column(JSON)
@@ -381,7 +381,7 @@ class PlatformFieldMapping(TimestampMixin, db.Model):
 class EbayCategory(TimestampMixin, db.Model):
     """eBay Taxonomy 类目树缓存（按站点存储，支持本地搜索与类目映射）。"""
 
-    __tablename__ = "ebay_categories"
+    __tablename__ = "ssj_ebay_categories"
     __table_args__ = (UniqueConstraint("marketplace_id", "category_id", name="uq_ebay_categories"),)
 
     id: Mapped[int] = _pk()
@@ -401,7 +401,7 @@ class EbayCategory(TimestampMixin, db.Model):
 class EbayCategoryAspect(TimestampMixin, db.Model):
     """eBay 类目属性缓存（get_item_aspects_for_category 结果）。"""
 
-    __tablename__ = "ebay_category_aspects"
+    __tablename__ = "ssj_ebay_category_aspects"
     __table_args__ = (
         UniqueConstraint("marketplace_id", "category_id", "aspect_name", name="uq_ebay_category_aspects"),
     )
@@ -423,14 +423,14 @@ class EbayCategoryAspect(TimestampMixin, db.Model):
 class EbayCategoryMapping(TimestampMixin, db.Model):
     """本地商品类目 -> eBay 类目映射（按站点，挂售时自动带出）。"""
 
-    __tablename__ = "ebay_category_mappings"
+    __tablename__ = "ssj_ebay_category_mappings"
     __table_args__ = (
         UniqueConstraint("local_category_id", "marketplace_id", name="uq_ebay_category_mappings"),
     )
 
     id: Mapped[int] = _pk()
     local_category_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("product_categories.id"), nullable=False
+        BigInteger, ForeignKey("ssj_product_categories.id"), nullable=False
     )
     marketplace_id: Mapped[str] = mapped_column(String(16), nullable=False)
     ebay_category_id: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -446,13 +446,13 @@ class Fen95BaseData(TimestampMixin, db.Model):
     因此唯一键包含 biz_line；品牌与类目的 biz_line 为空字符串。
     """
 
-    __tablename__ = "fen95_base_data"
+    __tablename__ = "ssj_fen95_base_data"
     __table_args__ = (
         UniqueConstraint("account_id", "data_type", "remote_id", "biz_line", name="uq_fen95_base_data"),
     )
 
     id: Mapped[int] = _pk()
-    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False)
     data_type: Mapped[str] = mapped_column(String(16), nullable=False)
     remote_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     biz_line: Mapped[str] = mapped_column(String(16), nullable=False, server_default="")
@@ -464,11 +464,11 @@ class Fen95BaseData(TimestampMixin, db.Model):
 
 
 class PlatformProduct(TimestampMixin, db.Model):
-    __tablename__ = "platform_products"
+    __tablename__ = "ssj_platform_products"
 
     id: Mapped[int] = _pk()
-    sku_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("product_skus.id"), nullable=False)
-    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
+    sku_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_product_skus.id"), nullable=False)
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False)
     external_listing_id: Mapped[str | None] = mapped_column(String(128))
     external_sku: Mapped[str | None] = mapped_column(String(128))
     desired_status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
@@ -482,11 +482,11 @@ class PlatformProduct(TimestampMixin, db.Model):
 
 
 class PlatformProductLog(CreatedAtMixin, db.Model):
-    __tablename__ = "platform_product_logs"
+    __tablename__ = "ssj_platform_product_logs"
 
     id: Mapped[int] = _pk()
     platform_product_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("platform_products.id"), nullable=False
+        BigInteger, ForeignKey("ssj_platform_products.id"), nullable=False
     )
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     request_id: Mapped[str | None] = mapped_column(String(64))
@@ -495,7 +495,7 @@ class PlatformProductLog(CreatedAtMixin, db.Model):
     error_category: Mapped[str | None] = mapped_column(String(64))
     error: Mapped[str | None] = mapped_column(String(1000))
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
-    actor_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    actor_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
     request_snapshot: Mapped[Any | None] = mapped_column(JSON)
@@ -503,10 +503,10 @@ class PlatformProductLog(CreatedAtMixin, db.Model):
 
 
 class Order(TimestampMixin, db.Model):
-    __tablename__ = "orders"
+    __tablename__ = "ssj_orders"
 
     id: Mapped[int] = _pk()
-    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False)
     external_order_id: Mapped[str] = mapped_column(String(128), nullable=False)
     order_no: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     buyer_name_masked: Mapped[str | None] = mapped_column(String(128))
@@ -520,12 +520,12 @@ class Order(TimestampMixin, db.Model):
 
 
 class OrderItem(CreatedAtMixin, db.Model):
-    __tablename__ = "order_items"
+    __tablename__ = "ssj_order_items"
 
     id: Mapped[int] = _pk()
-    order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("orders.id"), nullable=False)
+    order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_orders.id"), nullable=False)
     external_line_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    sku_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("product_skus.id"))
+    sku_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_product_skus.id"))
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     unit_price: Mapped[Any] = mapped_column(Numeric(18, 4), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="CNY")
@@ -533,10 +533,10 @@ class OrderItem(CreatedAtMixin, db.Model):
 
 
 class OrderShipment(CreatedAtMixin, db.Model):
-    __tablename__ = "order_shipments"
+    __tablename__ = "ssj_order_shipments"
 
     id: Mapped[int] = _pk()
-    order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("orders.id"), nullable=False)
+    order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_orders.id"), nullable=False)
     external_reference: Mapped[str | None] = mapped_column(String(128))
     carrier: Mapped[str | None] = mapped_column(String(64))
     tracking_no: Mapped[str | None] = mapped_column(String(128))
@@ -546,10 +546,10 @@ class OrderShipment(CreatedAtMixin, db.Model):
 
 
 class OrderRefund(CreatedAtMixin, db.Model):
-    __tablename__ = "order_refunds"
+    __tablename__ = "ssj_order_refunds"
 
     id: Mapped[int] = _pk()
-    order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("orders.id"), nullable=False)
+    order_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_orders.id"), nullable=False)
     external_reference: Mapped[str | None] = mapped_column(String(128))
     amount: Mapped[Any] = mapped_column(Numeric(18, 4), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="CNY")
@@ -559,11 +559,11 @@ class OrderRefund(CreatedAtMixin, db.Model):
 
 
 class OrderSyncLog(CreatedAtMixin, db.Model):
-    __tablename__ = "order_sync_logs"
+    __tablename__ = "ssj_order_sync_logs"
 
     id: Mapped[int] = _pk()
-    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
-    job_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("jobs.id"))
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False)
+    job_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_jobs.id"))
     sync_cursor: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     error: Mapped[str | None] = mapped_column(String(1000))
@@ -572,11 +572,11 @@ class OrderSyncLog(CreatedAtMixin, db.Model):
 
 
 class Inventory(db.Model):
-    __tablename__ = "inventories"
+    __tablename__ = "ssj_inventories"
 
     id: Mapped[int] = _pk()
-    sku_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("product_skus.id"), nullable=False)
-    warehouse_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("warehouses.id"), nullable=False)
+    sku_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_product_skus.id"), nullable=False)
+    warehouse_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_warehouses.id"), nullable=False)
     on_hand: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     reserved: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     available: Mapped[int] = mapped_column(
@@ -590,21 +590,21 @@ class Inventory(db.Model):
 
 
 class InventoryLock(CreatedAtMixin, db.Model):
-    __tablename__ = "inventory_locks"
+    __tablename__ = "ssj_inventory_locks"
 
     id: Mapped[int] = _pk()
-    order_item_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("order_items.id"), nullable=False)
-    inventory_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("inventories.id"), nullable=False)
+    order_item_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_order_items.id"), nullable=False)
+    inventory_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_inventories.id"), nullable=False)
     qty: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="locked")
     released_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class InventoryLog(CreatedAtMixin, db.Model):
-    __tablename__ = "inventory_logs"
+    __tablename__ = "ssj_inventory_logs"
 
     id: Mapped[int] = _pk()
-    inventory_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("inventories.id"), nullable=False)
+    inventory_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_inventories.id"), nullable=False)
     event_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     log_type: Mapped[str] = mapped_column("type", String(32), nullable=False)
     qty: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -612,14 +612,14 @@ class InventoryLog(CreatedAtMixin, db.Model):
     after_on_hand: Mapped[int] = mapped_column(Integer, nullable=False)
     before_reserved: Mapped[int] = mapped_column(Integer, nullable=False)
     after_reserved: Mapped[int] = mapped_column(Integer, nullable=False)
-    operator_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    operator_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     remark: Mapped[str | None] = mapped_column(String(500))
 
 
 class Supplier(TimestampMixin, db.Model):
     """供应商档案：采购单选择时快照名称并带出联系人。"""
 
-    __tablename__ = "suppliers"
+    __tablename__ = "ssj_suppliers"
 
     id: Mapped[int] = _pk()
     name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
@@ -632,13 +632,13 @@ class Supplier(TimestampMixin, db.Model):
 class ProcurementOrder(TimestampMixin, db.Model):
     """采购单：登记商品采购、跟踪到货并入库。"""
 
-    __tablename__ = "procurement_orders"
+    __tablename__ = "ssj_procurement_orders"
 
     id: Mapped[int] = _pk()
     procurement_no: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("products.id"), nullable=False)
-    sku_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("product_skus.id"))
-    supplier_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("suppliers.id"))
+    product_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_products.id"), nullable=False)
+    sku_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_product_skus.id"))
+    supplier_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_suppliers.id"))
     supplier_name: Mapped[str] = mapped_column(String(128), nullable=False)
     supplier_contact: Mapped[str | None] = mapped_column(String(128))
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
@@ -646,22 +646,22 @@ class ProcurementOrder(TimestampMixin, db.Model):
     total_cost: Mapped[Any] = mapped_column(Numeric(18, 4), nullable=False, server_default="0")
     currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="CNY")
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="draft")
-    warehouse_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("warehouses.id"))
+    warehouse_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_warehouses.id"))
     expected_at: Mapped[datetime | None] = mapped_column(DateTime)
     received_at: Mapped[datetime | None] = mapped_column(DateTime)
     remark: Mapped[str | None] = mapped_column(String(1000))
-    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
-    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
 
 
 class JobItem(TimestampMixin, db.Model):
-    __tablename__ = "job_items"
+    __tablename__ = "ssj_job_items"
 
     id: Mapped[int] = _pk()
-    job_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("jobs.id"), nullable=False)
+    job_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_jobs.id"), nullable=False)
     target_type: Mapped[str] = mapped_column(String(32), nullable=False)
     target_id: Mapped[int | None] = mapped_column(BigInteger)
-    account_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"))
+    account_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, server_default="queued")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     error: Mapped[str | None] = mapped_column(String(1000))
@@ -670,10 +670,10 @@ class JobItem(TimestampMixin, db.Model):
 
 
 class TaskExecutionLog(CreatedAtMixin, db.Model):
-    __tablename__ = "task_execution_logs"
+    __tablename__ = "ssj_task_execution_logs"
 
     id: Mapped[int] = _pk()
-    job_item_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("job_items.id"), nullable=False)
+    job_item_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_job_items.id"), nullable=False)
     request_id: Mapped[str | None] = mapped_column(String(64))
     attempt: Mapped[int] = mapped_column(Integer, nullable=False)
     result: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -684,7 +684,7 @@ class TaskExecutionLog(CreatedAtMixin, db.Model):
 class ScheduledJob(TimestampMixin, db.Model):
     """定时任务定义，参考 mars-admin 的 sys_job。"""
 
-    __tablename__ = "scheduled_jobs"
+    __tablename__ = "ssj_scheduled_jobs"
 
     id: Mapped[int] = _pk()
     name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
@@ -699,17 +699,17 @@ class ScheduledJob(TimestampMixin, db.Model):
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_status: Mapped[str | None] = mapped_column(String(16))
     remark: Mapped[str | None] = mapped_column(String(255))
-    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
 
 
 class ScheduledJobLog(CreatedAtMixin, db.Model):
     """定时任务执行日志，参考 mars-admin 的 sys_job_log。"""
 
-    __tablename__ = "scheduled_job_logs"
+    __tablename__ = "ssj_scheduled_job_logs"
 
     id: Mapped[int] = _pk()
     scheduled_job_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("scheduled_jobs.id", ondelete="SET NULL")
+        BigInteger, ForeignKey("ssj_scheduled_jobs.id", ondelete="SET NULL")
     )
     job_name: Mapped[str] = mapped_column(String(64), nullable=False)
     job_group: Mapped[str] = mapped_column(String(32), nullable=False, server_default="default")
@@ -724,10 +724,10 @@ class ScheduledJobLog(CreatedAtMixin, db.Model):
 
 
 class WebhookEvent(CreatedAtMixin, db.Model):
-    __tablename__ = "webhook_events"
+    __tablename__ = "ssj_webhook_events"
 
     id: Mapped[int] = _pk()
-    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("platform_accounts.id"), nullable=False)
+    account_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_platform_accounts.id"), nullable=False)
     external_event_id: Mapped[str] = mapped_column(String(128), nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     payload: Mapped[Any] = mapped_column(JSON, nullable=False)
@@ -737,7 +737,7 @@ class WebhookEvent(CreatedAtMixin, db.Model):
 
 
 class OutboxEvent(CreatedAtMixin, db.Model):
-    __tablename__ = "outbox_events"
+    __tablename__ = "ssj_outbox_events"
 
     id: Mapped[int] = _pk()
     event_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
@@ -751,10 +751,10 @@ class OutboxEvent(CreatedAtMixin, db.Model):
 
 
 class OperationLog(CreatedAtMixin, db.Model):
-    __tablename__ = "operation_logs"
+    __tablename__ = "ssj_operation_logs"
 
     id: Mapped[int] = _pk()
-    actor_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    actor_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     object_type: Mapped[str] = mapped_column(String(64), nullable=False)
     object_id: Mapped[str | None] = mapped_column(String(64))
@@ -765,23 +765,23 @@ class OperationLog(CreatedAtMixin, db.Model):
 
 
 class SystemConfig(db.Model):
-    __tablename__ = "system_configs"
+    __tablename__ = "ssj_system_configs"
 
     id: Mapped[int] = _pk()
     config_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     config_value: Mapped[Any] = mapped_column("value", JSON, nullable=False)
     description: Mapped[str | None] = mapped_column(String(255))
-    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id"))
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("ssj_users.id"))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP(6)")
     )
 
 
 class NotificationRecord(CreatedAtMixin, db.Model):
-    __tablename__ = "notification_records"
+    __tablename__ = "ssj_notification_records"
 
     id: Mapped[int] = _pk()
-    recipient_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), nullable=False)
+    recipient_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("ssj_users.id"), nullable=False)
     level: Mapped[str] = mapped_column(String(32), nullable=False, server_default="info")
     notice_type: Mapped[str] = mapped_column("type", String(64), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -790,7 +790,7 @@ class NotificationRecord(CreatedAtMixin, db.Model):
 
 
 class ExchangeRate(CreatedAtMixin, db.Model):
-    __tablename__ = "exchange_rates"
+    __tablename__ = "ssj_exchange_rates"
 
     id: Mapped[int] = _pk()
     base_currency: Mapped[str] = mapped_column(String(3), nullable=False)
@@ -801,7 +801,7 @@ class ExchangeRate(CreatedAtMixin, db.Model):
 
 
 class ApiTrace(db.Model):
-    __tablename__ = "api_traces"
+    __tablename__ = "ssj_api_traces"
 
     id: Mapped[int] = _pk()
     request_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -821,7 +821,7 @@ class ApiTrace(db.Model):
 
 
 class BusinessEvent(CreatedAtMixin, db.Model):
-    __tablename__ = "business_events"
+    __tablename__ = "ssj_business_events"
 
     id: Mapped[int] = _pk()
     trace_id: Mapped[str | None] = mapped_column(String(64))

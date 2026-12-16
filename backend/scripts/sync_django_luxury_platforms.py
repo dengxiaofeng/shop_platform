@@ -72,7 +72,7 @@ def import_all(connection, source: dict[str, list[dict]], apply: bool, verify: b
             for row in rows:
                 number = product_number(platform, row["platform_item_id"])
                 ref = f"django_luxury:{platform}:{row['id']}"
-                cursor.execute("SELECT id, source_ref FROM products WHERE product_no = %s OR source_ref = %s", (number, ref))
+                cursor.execute("SELECT id, source_ref FROM ssj_products WHERE product_no = %s OR source_ref = %s", (number, ref))
                 existing = cursor.fetchone()
                 if existing:
                     if existing["source_ref"] != ref:
@@ -93,7 +93,7 @@ def import_all(connection, source: dict[str, list[dict]], apply: bool, verify: b
                               "cover_url": row.get("cover_url"),
                               "source_record": {key: json_value(value) for key, value in row.items()}}
                 cursor.execute("""
-                    INSERT INTO products
+                    INSERT INTO ssj_products
                       (product_no, title, brand_id, category_id, series, condition_grade,
                        review_status, lifecycle_status, attributes, source_type, source_ref, archived_at)
                     VALUES (%s, %s, %s, %s, %s, %s, 'draft', %s, %s, 'collection', %s, %s)
@@ -102,7 +102,7 @@ def import_all(connection, source: dict[str, list[dict]], apply: bool, verify: b
                       json.dumps(attributes, ensure_ascii=False), ref,
                       row.get("off_shelf_at") or row.get("updated_at") if lifecycle == "archived" else None))
                 cursor.execute("""
-                    INSERT INTO product_skus (product_id, sku_code, cost_price, sale_price, currency, status)
+                    INSERT INTO ssj_product_skus (product_id, sku_code, cost_price, sale_price, currency, status)
                     VALUES (%s, %s, 0, %s, 'CNY', 'active')
                 """, (cursor.lastrowid, number, price_for(platform, row)))
             report[platform] = {"source": len(rows), "new": added, "already_present": skipped}
