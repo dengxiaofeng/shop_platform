@@ -650,22 +650,16 @@ def register_procurement_routes(bp: Blueprint) -> None:
             except ValueError:
                 return None
 
-        # 本地类目本身即 95分 叶子类目（二级）；只选到一级类目时退到父级
-        child_id = _fen95_remote_id(category)
-        if child_id is None and category.parent_id:
-            child_id = _fen95_remote_id(db.session.get(ProductCategory, category.parent_id))
-        if child_id is None:
-            return ok(
-                {
-                    "child_category_id": None,
-                    "list": [],
-                    "qualities": [],
-                    "warning": "当前类目未映射 95分类目，无法加载 95分属性",
-                }
-            )
+        parent = db.session.get(ProductCategory, category.parent_id) if category.parent_id else None
+        # 属性接口仅接受二级类目 ID，一级类目仍可用于匹配成色业务线。
+        root_id = _fen95_remote_id(parent if category.parent_id else category)
+        child_id = _fen95_remote_id(category) if category.parent_id else None
 
         account = get_fen95_account()
-        qualities = fen95_quality_options(account.id if account is not None else None, None, child_id)
+        qualities = fen95_quality_options(account.id if account is not None else None, root_id, child_id)
+        if child_id is None:
+            return ok({"child_category_id": None, "list": [], "qualities": qualities, "warning": None})
+
         cached = _FEN95_PROPERTY_CACHE.get(child_id)
         if cached is not None and (time.monotonic() - cached[0]) < _FEN95_PROPERTY_TTL:
             return ok({"child_category_id": child_id, "list": cached[1], "qualities": qualities, "warning": None})

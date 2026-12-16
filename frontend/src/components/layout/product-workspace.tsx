@@ -251,14 +251,10 @@ function ProductPublishMenu({ productId, listings }: { productId: number; listin
     PUBLISH_PLATFORM_OPTIONS.some((platform) => platform.code === row.code),
   )
   const byCode = new Map(visibleListings?.map((row) => [row.code, row.status]) ?? [])
-  // 存在待同步的渠道（与渠道徽标条件一致）时，按钮文案改为「重新挂售」
-  const hasPendingSync =
-    visibleListings?.some((row) => row.needs_sync && row.status !== "inactive") ?? false
-
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button type="button" variant="outline" size="sm" className="gap-1 pr-2" />}>
-        {hasPendingSync ? "重新挂售" : "挂售"}
+        挂售
         <ChevronDown className="size-3.5 opacity-60" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-52">
@@ -618,8 +614,6 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
               { value: "share", label: "只二" },
               { value: "plums", label: "红布林" },
               { value: "zgyp", label: "中古优品" },
-              { value: "huimai", label: "会麦" },
-              { value: "eco", label: "ECO" },
             ]}
           />
         ) : null}
@@ -645,10 +639,6 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
                 <th className="px-5 py-3 font-medium">SKU</th>
                 <th className="px-5 py-3 font-medium">商品类目</th>
                 <th className="px-5 py-3 font-medium">品牌</th>
-                <th className="px-5 py-3 font-medium">颜色</th>
-                <th className="px-5 py-3 font-medium">材质</th>
-                <th className="px-5 py-3 font-medium">成色</th>
-                <th className="px-5 py-3 font-medium">规格</th>
                 <th className="px-5 py-3 font-medium">来源</th>
                 <th className="px-5 py-3 font-medium">渠道挂售</th>
                 <th className="px-5 py-3 font-medium">状态</th>
@@ -673,10 +663,6 @@ export function ProductWorkspace({ pathname }: { pathname: string }) {
                   <td className="px-5 py-3 font-mono text-xs">{textCell(skuText(item))}</td>
                   <td className="px-5 py-3">{textCell(item.category)}</td>
                   <td className="px-5 py-3">{textCell(item.brand)}</td>
-                  <td className="px-5 py-3">{textCell(item.color)}</td>
-                  <td className="px-5 py-3">{textCell(item.material)}</td>
-                  <td className="px-5 py-3">{textCell(item.condition)}</td>
-                  <td className="px-5 py-3">{textCell(item.specification)}</td>
                   <td className="px-5 py-3"><span className="whitespace-nowrap rounded-md border bg-muted/30 px-2 py-1 text-xs">{sourceLabel[item.origin] ?? "其他"}</span></td>
                   <td className="px-5 py-3">
                     <ProductChannelListings listings={item.channel_listings} />

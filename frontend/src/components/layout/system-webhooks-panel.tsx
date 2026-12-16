@@ -58,6 +58,33 @@ const STATUS_DOT: Record<string, "neutral" | "success" | "muted" | "warning" | "
   rejected: "warning",
 }
 
+const EVENT_TYPE_LABELS: Record<string, string> = {
+  "fen95.audit_result": "95分审核结果",
+  "fen95.order_create": "95分订单创建",
+  "fen95.order_paid": "95分订单支付",
+  "fen95.order_cancel": "95分订单取消",
+  "fen95.order_refund": "95分订单退款",
+  "fen95.platform_ship": "95分平台发货",
+  "fen95.seller_ship": "95分卖家发货",
+  "fen95.aftersale_return": "95分售后退货",
+  "fen95.aftersale_push": "95分售后推送",
+  "fen95.aftersale_created": "95分售后创建",
+  "fen95.buyer_submit": "95分买家下单",
+  "fen95.buyer_paid": "95分买家付款",
+  "fen95.buyer_cancel": "95分买家取消",
+  "fen95.buyer_refund": "95分买家退款",
+  "fen95.buyer_address_changed": "95分买家修改地址",
+  "fen95.goods_audit": "95分商品审核",
+  "fen95.listing_result": "95分上架结果",
+  "fen95.batch_inspect_done": "95分批量查验完成",
+  "fen95.callback": "95分回调",
+  "fen95.unknown": "95分未知事件",
+}
+
+function eventTypeLabel(eventType: string) {
+  return EVENT_TYPE_LABELS[eventType] ?? eventType
+}
+
 export function WebhooksPanel() {
   const [range, setRange] = useState("7d")
   const [status, setStatus] = useState("all")
@@ -142,7 +169,7 @@ export function WebhooksPanel() {
       </section>
 
       <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-4">
           <FilterField label="时间范围">
             <FilterSelect
               label="时间范围"
@@ -175,7 +202,7 @@ export function WebhooksPanel() {
               value={eventType}
               onValueChange={(value) => { setEventType(value); setPage(1) }}
               className="w-full"
-              options={[{ value: "", label: "全部事件" }, ...eventTypes.map((item) => ({ value: item, label: item }))]}
+              options={[{ value: "", label: "全部事件" }, ...eventTypes.map((item) => ({ value: item, label: eventTypeLabel(item) }))]}
             />
           </FilterField>
           <FilterField label="关键词">
@@ -187,17 +214,6 @@ export function WebhooksPanel() {
               className={cn(toolbarFieldClass, "w-full px-3")}
             />
           </FilterField>
-          <div className="flex items-end">
-            <Button
-              type="button"
-              variant="ghost"
-              className="h-9 w-full"
-              disabled={!filtered}
-              onClick={() => { setStatus("all"); setEventType(""); setKeyword(""); setPage(1) }}
-            >
-              重置条件
-            </Button>
-          </div>
         </div>
 
         {error ? <p className="p-8 text-center text-sm text-destructive">{error}</p> : loading && !data ? (
@@ -233,7 +249,7 @@ export function WebhooksPanel() {
                         {webhookClock(row.created_at)}
                       </time>
                       <span className="flex min-w-0 flex-col gap-0.5">
-                        <span className="min-w-0 truncate font-mono text-sm">{row.event_type}</span>
+                        <span className="min-w-0 truncate text-sm">{eventTypeLabel(row.event_type)}</span>
                         <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
                           {row.external_event_id}
                         </span>
@@ -257,7 +273,7 @@ export function WebhooksPanel() {
                         <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
                           <span>接收时间 <span className="font-mono text-foreground">{webhookClock(row.created_at)}</span></span>
                           <span>处理时间 <span className="font-mono text-foreground">{webhookClock(row.processed_at)}</span></span>
-                          <span>事件 <span className="font-mono text-foreground">{row.event_type}</span></span>
+                          <span>事件 <span className="text-foreground">{eventTypeLabel(row.event_type)}</span></span>
                           <span>店铺 <span className="text-foreground">{row.shop_name || `#${row.account_id}`}</span></span>
                         </div>
                         {row.error ? (

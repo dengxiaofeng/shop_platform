@@ -14,6 +14,7 @@ import {
 import { toast } from "sonner"
 
 import { useConfirm } from "@/components/layout/confirm-provider"
+import { usePermissions } from "@/components/layout/permissions-context"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
@@ -27,6 +28,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { api } from "@/lib/api"
+import { parseServerTime } from "@/lib/datetime"
 import { cn } from "@/lib/utils"
 
 type TaskParam = { key: string; label: string; type: string; placeholder?: string }
@@ -108,8 +110,156 @@ function formatDuration(ms: number | null) {
 export function TasksWorkspace({ pathname }: { pathname: string }) {
   return (
     <div className="space-y-4">
-      {pathname === "/tasks/logs" ? <ScheduleLogsPanel /> : <ScheduledJobsPanel />}
+      {pathname === "/tasks/failed" ? <FailedJobsPanel /> : pathname === "/tasks/logs" ? <ScheduleLogsPanel /> : <ScheduledJobsPanel />}
     </div>
+  )
+}
+
+type FailedJob = {
+  id: number
+  type: string
+  platform: string | null
+  error: string | null
+  failed_at: string
+  retry: { platform_code: string; account_id: number; since: string } | null
+}
+type FailedJobList = { items: FailedJob[]; total: number; page: number; page_size: number; types: string[] }
+
+const failedJobTypeLabels: Record<string, string> = {
+  order_sync: "订单同步",
+  recognition: "商品识别",
+  collection: "商品采集",
+}
+const failedJobPlatformLabels: Record<string, string> = {
+  wechat_mp: "微信小程序",
+  fen95: "95分",
+  ebay: "eBay",
+}
+const failedJobTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" })
+
+function FailedJobsPanel() {
+  const permissions = usePermissions()
+  const [data, setData] = useState<FailedJobList | null>(null)
+  const [type, setType] = useState("")
+  const [page, setPage] = useState(1)
+  const [refresh, setRefresh] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState("")
+  const [retrying, setRetrying] = useState<number | null>(null)
+  const [submitted, setSubmitted] = useState<number[]>([])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const params = new URLSearchParams({ page: String(page) })
+    if (type) params.set("type", type)
+    void api<FailedJobList>(`/tasks/failed?${params}`, { signal: controller.signal })
+      .then((result) => {
+        if (controller.signal.aborted) return
+        if (result.code !== 0 || !result.data) {
+          setError(result.message || "无法加载失败任务")
+          return
+        }
+        setData(result.data)
+        setError("")
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setError("无法加载失败任务，请重试。")
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [page, type, refresh])
+
+  async function retry(job: FailedJob) {
+    if (!job.retry || retrying !== null || submitted.includes(job.id)) return
+    setRetrying(job.id)
+    try {
+      const result = await api<{ job_id: number; mode: string; stats?: { status: string } }>("/orders/sync", {
+        method: "POST",
+        body: JSON.stringify(job.retry),
+      })
+      if (result.code !== 0 || !result.data) {
+        toast.error(result.message || "无法重新同步订单")
+        return
+      }
+      if (result.data.mode === "inline") {
+        if (result.data.stats?.status !== "succeeded") {
+          toast.error("订单同步已执行，部分订单处理失败")
+          return
+        }
+        toast.success(`订单同步完成，任务 #${result.data.job_id}`)
+      } else {
+        toast.success(`已提交订单同步，任务 #${result.data.job_id}`)
+      }
+      setSubmitted((current) => [...current, job.id])
+    } catch {
+      toast.error("无法重新同步订单，请检查服务连接。")
+    } finally {
+      setRetrying(null)
+    }
+  }
+
+  const types = [...new Set([...(data?.types ?? []), ...(type ? [type] : [])])]
+  const canSync = permissions.includes("menu.orders")
+  return (
+    <section className="min-w-0 overflow-hidden rounded-xl border bg-card shadow-xs" aria-labelledby="failed-jobs-title" aria-busy={loading}>
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-4">
+        <h1 id="failed-jobs-title" className="text-base font-semibold">失败任务</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <FilterSelect label="任务类型" value={type} options={[
+            { value: "", label: "全部类型" },
+            ...types.map((value) => ({ value, label: failedJobTypeLabels[value] ?? value })),
+          ]} onValueChange={(value) => { setType(value); setPage(1); setLoading(true) }} />
+          <Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => { setLoading(true); setRefresh((current) => current + 1) }}>
+            <RefreshCw className={cn("size-3.5", loading && "motion-safe:animate-spin")} />刷新
+          </Button>
+        </div>
+      </header>
+      {loading ? <p role="status" className="p-8 text-center text-sm text-muted-foreground">正在加载失败任务…</p>
+        : error ? <p role="alert" className="p-8 text-center text-sm text-destructive">{error}</p>
+        : !data?.items.length ? <p className="p-8 text-center text-sm text-muted-foreground">{type ? "该类型暂无失败任务" : "暂无失败任务"}</p>
+        : <>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[620px] text-left text-sm">
+              <thead className="border-b bg-muted/35 text-xs text-muted-foreground">
+                <tr>
+                  <th scope="col" className="w-24 px-5 py-3 font-medium">任务编号</th>
+                  <th scope="col" className="w-40 px-5 py-3 font-medium">类型 / 平台</th>
+                  <th scope="col" className="px-5 py-3 font-medium">失败原因</th>
+                  <th scope="col" className="w-40 px-5 py-3 font-medium">失败时间</th>
+                  {canSync && <th scope="col" className="w-32 px-5 py-3 font-medium">操作</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {data.items.map((job) => {
+                  const failedAt = parseServerTime(job.failed_at)
+                  const wasSubmitted = submitted.includes(job.id)
+                  return (
+                    <tr key={job.id} className="align-top hover:bg-muted/20">
+                      <td className="px-5 py-3 font-mono text-xs">#{job.id}</td>
+                      <td className="px-5 py-3">
+                        <span className="font-medium">{failedJobTypeLabels[job.type] ?? job.type}</span>
+                        {job.platform && <span className="mt-1 block text-xs text-muted-foreground">{failedJobPlatformLabels[job.platform] ?? job.platform}</span>}
+                      </td>
+                      <td className="whitespace-pre-wrap wrap-anywhere px-5 py-3 text-muted-foreground">{job.error || "未记录失败原因"}</td>
+                      <td className="px-5 py-3 text-xs whitespace-nowrap text-muted-foreground">
+                        <time dateTime={failedAt?.toISOString()}>{failedAt ? failedJobTime.format(failedAt) : "—"}</time>
+                      </td>
+                      {canSync && <td className="px-5 py-3 text-xs text-muted-foreground">
+                        {job.retry ? <Button type="button" variant="outline" size="xs" disabled={retrying !== null || wasSubmitted} onClick={() => void retry(job)}>
+                          {retrying === job.id ? "提交中…" : wasSubmitted ? "已提交" : "重新同步"}
+                        </Button> : "—"}
+                      </td>}
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+          <Pager page={data.page} pageSize={data.page_size} total={data.total} onPage={(value) => { setPage(value); setLoading(true) }} />
+        </>}
+    </section>
   )
 }
 
@@ -579,9 +729,9 @@ function JobFormSheet({
       <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-xl">
         <SheetHeader>
           <SheetTitle>{editing ? "编辑定时任务" : "新建定时任务"}</SheetTitle>
-          <SheetDescription>
+          {/* <SheetDescription>
             参考 mars-admin 的调度模型：cron 表达式、暂停恢复、立即执行与执行日志。
-          </SheetDescription>
+          </SheetDescription> */}
         </SheetHeader>
         <form className="flex flex-1 flex-col gap-4 p-4 pt-0" onSubmit={submit}>
           <div className="grid gap-2">

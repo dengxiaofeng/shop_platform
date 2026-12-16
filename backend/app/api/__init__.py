@@ -5050,11 +5050,11 @@ def _register_dashboard(bp: Blueprint) -> None:
     from decimal import Decimal
 
     from flask import request
-    from sqlalchemy import case, func, select
+    from sqlalchemy import case, func, or_, select
 
     from app.common.time import utcnow
     from app.extensions import db
-    from app.models.entities import BusinessEvent, Job, Order, PlatformProduct, Product
+    from app.models.entities import BusinessEvent, Job, Order, Platform, PlatformAccount, PlatformProduct, Product
     from app.services.tracing import serialize_event
 
     def _day_start(offset_days: int = 0) -> datetime:
@@ -5070,25 +5070,20 @@ def _register_dashboard(bp: Blueprint) -> None:
         sales_day = func.date(Order.paid_at)
         event_day = func.date(BusinessEvent.created_at)
         order_rows = {
-            str(day): (count, _money(amount))
-            for day, count, amount in db.session.execute(
-                select(
-                    order_day,
-                    func.count(Order.id),
-                    func.coalesce(func.sum(case((Order.payment_status == "paid", Order.amount), else_=0)), 0),
-                )
+            str(day): count
+            for day, count in db.session.execute(
+                select(order_day, func.count(Order.id))
                 .where(Order.created_at >= start)
                 .group_by(order_day)
             ).all()
         }
-        sales_rows = {
-            str(day): _money(amount)
-            for day, amount in db.session.execute(
-                select(sales_day, func.coalesce(func.sum(Order.amount), 0))
-                .where(Order.payment_status == "paid", Order.paid_at >= start)
-                .group_by(sales_day)
-            ).all()
-        }
+        sales_rows: dict[str, dict[str, str]] = {}
+        for day, currency, amount in db.session.execute(
+            select(sales_day, Order.currency, func.sum(Order.amount))
+            .where(Order.payment_status == "paid", Order.paid_at >= start)
+            .group_by(sales_day, Order.currency)
+        ):
+            sales_rows.setdefault(str(day), {})[currency] = _money(amount)
         event_rows = {
             (str(day), action): count
             for day, action, count in db.session.execute(
@@ -5103,12 +5098,13 @@ def _register_dashboard(bp: Blueprint) -> None:
         series = []
         for index in range(days):
             day = (start + timedelta(days=index)).strftime("%Y-%m-%d")
-            count, paid_amount = order_rows.get(day, (0, "0.00"))
+            sales = sales_rows.get(day, {})
             series.append(
                 {
                     "date": day,
-                    "orders": int(count),
-                    "sales": sales_rows.get(day) or paid_amount,
+                    "orders": int(order_rows.get(day, 0)),
+                    "sales": sales.get("CNY", "0.00"),
+                    "sales_by_currency": sales,
                     "shelf_up": int(event_rows.get((day, "product.shelf_up"), 0)),
                     "shelf_down": int(event_rows.get((day, "product.shelf_down"), 0)),
                     "syncs": int(event_rows.get((day, "order.sync"), 0)),
@@ -5121,6 +5117,44 @@ def _register_dashboard(bp: Blueprint) -> None:
     def dashboard_summary():
         today = _day_start()
         order_count = select(func.count(Order.id))
+        created_today = Order.created_at >= today
+        paid_today = (Order.payment_status == "paid") & (Order.paid_at >= today)
+        pending_shipment = (Order.payment_status == "paid") & Order.fulfillment_status.in_(
+            ("unfulfilled", "pending_shipment")
+        )
+        sales_today = {
+            currency: _money(amount)
+            for currency, amount in db.session.execute(
+                select(Order.currency, func.sum(Order.amount))
+                .where(paid_today)
+                .group_by(Order.currency)
+                .order_by(Order.currency)
+            )
+        }
+        channels = {}
+        for code, name, currency, created, paid, amount, pending in db.session.execute(
+            select(
+                Platform.code,
+                Platform.name,
+                Order.currency,
+                func.sum(case((created_today, 1), else_=0)),
+                func.sum(case((paid_today, 1), else_=0)),
+                func.sum(case((paid_today, Order.amount), else_=0)),
+                func.sum(case((pending_shipment, 1), else_=0)),
+            )
+            .join_from(Order, PlatformAccount, PlatformAccount.id == Order.account_id)
+            .join(Platform, Platform.id == PlatformAccount.platform_id)
+            .where(or_(created_today, paid_today, pending_shipment))
+            .group_by(Platform.code, Platform.name, Order.currency)
+            .order_by(Platform.name, Platform.code, Order.currency)
+        ):
+            channel = channels.setdefault(code, {
+                "code": code, "name": name, "orders_today": 0, "pending_shipment": 0, "sales_by_currency": {},
+            })
+            channel["orders_today"] += int(created)
+            channel["pending_shipment"] += int(pending)
+            if paid:
+                channel["sales_by_currency"][currency] = _money(amount)
         metrics = {
             "products_total": db.session.scalar(select(func.count(Product.id))) or 0,
             "products_available": db.session.scalar(
@@ -5129,22 +5163,11 @@ def _register_dashboard(bp: Blueprint) -> None:
             or 0,
             "listings_total": db.session.scalar(select(func.count(PlatformProduct.id))) or 0,
             "orders_total": db.session.scalar(order_count) or 0,
-            "orders_today": db.session.scalar(order_count.where(Order.created_at >= today)) or 0,
-            "sales_today": _money(
-                db.session.scalar(
-                    select(func.coalesce(func.sum(Order.amount), 0)).where(
-                        Order.payment_status == "paid", Order.paid_at >= today
-                    )
-                )
-            ),
+            "orders_today": db.session.scalar(order_count.where(created_today)) or 0,
+            "sales_today": sales_today.get("CNY", "0.00"),
+            "sales_today_by_currency": sales_today,
             "currency": "CNY",
-            "pending_shipment": db.session.scalar(
-                order_count.where(
-                    Order.payment_status == "paid",
-                    Order.fulfillment_status.in_(("unfulfilled", "pending_shipment")),
-                )
-            )
-            or 0,
+            "pending_shipment": db.session.scalar(order_count.where(pending_shipment)) or 0,
             "aftersales": db.session.scalar(order_count.where(Order.aftersale_status != "none")) or 0,
             "failed_tasks": db.session.scalar(select(func.count(Job.id)).where(Job.status == "failed")) or 0,
             "running_tasks": db.session.scalar(
@@ -5163,6 +5186,7 @@ def _register_dashboard(bp: Blueprint) -> None:
         return ok(
             {
                 "metrics": metrics,
+                "channels": list(channels.values()),
                 "sparkline": _daily_series(7),
                 "recent_events": [serialize_event(event) for event in recent],
                 "generated_at": utcnow().isoformat(),
@@ -5178,12 +5202,12 @@ def _register_dashboard(bp: Blueprint) -> None:
 
 
 def _register_tasks(bp: Blueprint) -> None:
-    """定时任务调度，参考 mars-admin 的 sys_job / sys_job_log。"""
+    """定时任务调度与后台任务失败记录。"""
     from flask import g, request
     from sqlalchemy import func, or_, select
 
     from app.extensions import db
-    from app.models.entities import ScheduledJob, ScheduledJobLog
+    from app.models.entities import Job, ScheduledJob, ScheduledJobLog
     from app.services.scheduler import (
         JOB_STATUSES,
         LOG_STATUSES,
@@ -5197,6 +5221,50 @@ def _register_tasks(bp: Blueprint) -> None:
         task_definitions,
         trigger_job,
     )
+
+    @bp.get("/tasks/failed")
+    @permission_required("menu.tasks")
+    def list_failed_jobs():
+        page = max(request.args.get("page", 1, type=int), 1)
+        page_size = min(max(request.args.get("page_size", 20, type=int), 1), 100)
+        job_type = (request.args.get("type") or "").strip()[:32]
+        failed = Job.status == "failed"
+        filters = [failed]
+        if job_type:
+            filters.append(Job.job_type == job_type)
+        total = db.session.scalar(select(func.count(Job.id)).where(*filters)) or 0
+        page = min(page, max(1, (total + page_size - 1) // page_size))
+        jobs = db.session.scalars(
+            select(Job).where(*filters).order_by(Job.id.desc()).offset((page - 1) * page_size).limit(page_size)
+        ).all()
+        types = db.session.scalars(select(Job.job_type).where(failed).distinct().order_by(Job.job_type)).all()
+        items = []
+        for job in jobs:
+            payload = job.payload if isinstance(job.payload, dict) else {}
+            platform = payload.get("platform") if job.job_type == "order_sync" else None
+            account_id = payload.get("account_id")
+            error = job.error or ""
+            is_transient = bool(re.search(
+                r"HTTP\s+(?:429|50[234])\b|timed?\s*out|timeout|connection reset|无法连接|连接超时|请求超时",
+                error,
+                re.IGNORECASE,
+            ))
+            retry = None
+            if (
+                platform in ("wechat_mp", "fen95", "ebay")
+                and type(account_id) is int and account_id > 0
+                and is_transient
+            ):
+                retry = {"platform_code": platform, "account_id": account_id, "since": str(payload.get("since") or "")}
+            items.append({
+                "id": job.id,
+                "type": job.job_type,
+                "platform": platform,
+                "error": job.error,
+                "failed_at": (job.finished_at or job.updated_at or job.created_at).isoformat(),
+                "retry": retry,
+            })
+        return ok({"items": items, "total": total, "page": page, "page_size": page_size, "types": types})
 
     @bp.get("/tasks/meta")
     @permission_required("menu.tasks")

@@ -56,41 +56,44 @@ export function FilterSelect({
   const showDots = options.some((option) => option.dot)
 
   return (
-    <DropdownMenu modal={false}>
-      <DropdownMenuTrigger
-        disabled={disabled}
-        render={
-          <button
-            id={id}
-            type="button"
-            disabled={disabled}
-            aria-label={`${label}：${text}`}
-            className={cn(
-              toolbarFieldClass,
-              "inline-flex min-w-36 shrink-0 items-center justify-between gap-2 px-3 hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50 data-popup-open:border-ring data-popup-open:[&_svg]:rotate-180",
-              emphasized && "border-foreground/25 bg-muted/40",
-              className,
-            )}
-          />
-        }
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          {showDots ? <FilterDotMark tone={current?.dot ?? "neutral"} /> : null}
-          <span className="truncate">{text}</span>
-        </span>
-        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-150" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-36">
-        <DropdownMenuRadioGroup value={value} onValueChange={onValueChange}>
-          {options.map((option) => (
-            <DropdownMenuRadioItem key={option.value || option.label} value={option.value} closeOnClick>
-              {showDots ? <FilterDotMark tone={option.dot ?? "neutral"} /> : null}
-              {option.label}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    // Keep the popup's focus guards inside the field so they cannot add spacing between form fields.
+    <span className="inline-flex max-w-full shrink-0 has-[>.w-full]:w-full">
+      <DropdownMenu modal={false}>
+        <DropdownMenuTrigger
+          disabled={disabled}
+          render={
+            <button
+              id={id}
+              type="button"
+              disabled={disabled}
+              aria-label={`${label}：${text}`}
+              className={cn(
+                toolbarFieldClass,
+                "inline-flex min-w-36 shrink-0 items-center justify-between gap-2 px-3 hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-50 data-popup-open:border-ring data-popup-open:[&_svg]:rotate-180",
+                emphasized && "border-foreground/25 bg-muted/40",
+                className,
+              )}
+            />
+          }
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            {showDots ? <FilterDotMark tone={current?.dot ?? "neutral"} /> : null}
+            <span className="truncate">{text}</span>
+          </span>
+          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-150" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-36">
+          <DropdownMenuRadioGroup value={value} onValueChange={onValueChange}>
+            {options.map((option) => (
+              <DropdownMenuRadioItem key={option.value || option.label} value={option.value} closeOnClick>
+                {showDots ? <FilterDotMark tone={option.dot ?? "neutral"} /> : null}
+                {option.label}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </span>
   )
 }
 

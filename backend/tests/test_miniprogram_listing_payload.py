@@ -78,7 +78,7 @@ def _product(**overrides):
     return SimpleNamespace(**base)
 
 
-def _build_payload(product, *, price_cents=1280000, stock=1):
+def _build_payload(product, *, price_cents=1280000, stock=1, fields=None):
     fake_db = SimpleNamespace(
         session=_FakeSession(
             {7: SimpleNamespace(name="Chanel"), 9: SimpleNamespace(name="包袋")}
@@ -93,6 +93,7 @@ def _build_payload(product, *, price_cents=1280000, stock=1):
             product,
             price_cents=price_cents,
             stock=stock,
+            fields=fields,
         )
 
 
@@ -140,6 +141,53 @@ def test_build_wechat_mp_payload_maps_specs():
         {"label": "颜色", "value": "黑色"},
         {"label": "尺寸", "value": "25cm"},
     ]
+
+
+def test_build_wechat_mp_payload_prefers_specs_material_and_size():
+    # AI 识别建档的商品资料可能是英文（Leather / Medium），小程序材质 / 尺寸默认取规格参数里的中文值
+    product = _product(
+        material="Leather",
+        specification="Medium",
+        attributes={
+            "wechat_mp_specs": [
+                {"label": "颜色", "value": "黑色"},
+                {"label": "材质", "value": "皮革"},
+                {"label": "尺寸", "value": "中号"},
+            ]
+        },
+    )
+    payload = _build_payload(product)
+    assert payload["material"] == "皮革"
+    assert payload["size"] == "中号"
+
+
+def test_build_wechat_mp_payload_explicit_fields_override_specs():
+    product = _product(
+        material="Leather",
+        specification="Medium",
+        attributes={
+            "wechat_mp_specs": [{"label": "材质", "value": "皮革"}, {"label": "尺寸", "value": "中号"}]
+        },
+    )
+    payload = _build_payload(product, fields={"material": "小羊皮", "size": "小号"})
+    assert payload["material"] == "小羊皮"
+    assert payload["size"] == "小号"
+
+
+def test_wechat_mp_listing_fields_falls_back_to_specs_material_and_size():
+    from app.services.publishing import _wechat_mp_listing_fields
+
+    listing = SimpleNamespace(payload={"title": "Chanel 口盖包", "price": 12800}, price=12800, title="Chanel 口盖包")
+    product = _product(
+        material="Leather",
+        specification="Medium",
+        attributes={
+            "wechat_mp_specs": [{"label": "材质", "value": "皮革"}, {"label": "尺寸", "value": "中号"}]
+        },
+    )
+    fields = _wechat_mp_listing_fields(listing, product)
+    assert fields["material"] == "皮革"
+    assert fields["size"] == "中号"
 
 
 def test_build_wechat_mp_payload_maps_series_id():

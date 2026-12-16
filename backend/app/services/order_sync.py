@@ -164,6 +164,15 @@ def _money(cents) -> Decimal:
     return value.quantize(Decimal("0.0001"))
 
 
+def order_shipping_address(remote: dict) -> str:
+    """提取订单收货地址：优先 shipping_address（95分 / eBay），回退小程序订单的 address 字段。"""
+    for key in ("shipping_address", "address"):
+        value = str(remote.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
 def _parse_dt(value) -> datetime | None:
     text = str(value or "").strip()
     if not text:
@@ -319,7 +328,7 @@ def _upsert_order(
         item.unit_price = _money(line.get("price"))
         item.currency = order.currency
         item.sku_id = _sku_id_by_code(code or None, sku_cache, account.id)
-        ship_addr = str(remote.get("shipping_address") or "").strip()
+        ship_addr = order_shipping_address(remote)
         previous_snap = item.snapshot if isinstance(item.snapshot, dict) else {}
         if not ship_addr:
             ship_addr = str(previous_snap.get("shipping_address") or "").strip()

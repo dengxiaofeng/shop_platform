@@ -8,7 +8,7 @@ import { SettingsPanel } from "@/components/layout/system-settings-panel"
 import { TracesPanel } from "@/components/layout/system-traces-panel"
 import { UsersPanel } from "@/components/layout/system-users-panel"
 import { WebhooksPanel } from "@/components/layout/system-webhooks-panel"
-import { Button } from "@/components/ui/button"
+import { DatePicker } from "@/components/ui/date-picker"
 import { FilterSelect, toolbarFieldClass } from "@/components/ui/filter-select"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -109,7 +109,7 @@ function LogsPanel() {
 
   return (
     <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
-      <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-4">
         <FilterField label="操作人或对象">
           <input aria-label="搜索日志" value={query} onChange={(event) => { setQuery(event.target.value); setPage(1) }} placeholder="姓名、用户名或对象" className={cn(toolbarFieldClass, "w-full px-3")} />
         </FilterField>
@@ -123,22 +123,11 @@ function LogsPanel() {
           />
         </FilterField>
         <FilterField label="开始日期">
-          <input type="date" aria-label="开始日期" value={createdFrom} onChange={(event) => { setCreatedFrom(event.target.value); setPage(1) }} className={cn(toolbarFieldClass, "w-full px-3")} />
+          <DatePicker ariaLabel="开始日期" value={createdFrom} onValueChange={(value) => { setCreatedFrom(value); setPage(1) }} placeholder="选择开始日期" />
         </FilterField>
         <FilterField label="结束日期">
-          <input type="date" aria-label="结束日期" value={createdTo} onChange={(event) => { setCreatedTo(event.target.value); setPage(1) }} className={cn(toolbarFieldClass, "w-full px-3")} />
+          <DatePicker ariaLabel="结束日期" value={createdTo} onValueChange={(value) => { setCreatedTo(value); setPage(1) }} placeholder="选择结束日期" />
         </FilterField>
-        <div className="flex items-end">
-          <Button
-            type="button"
-            variant="ghost"
-            className="h-9 w-full"
-            disabled={!filtered}
-            onClick={() => { setQuery(""); setAction(""); setCreatedFrom(""); setCreatedTo(""); setPage(1) }}
-          >
-            重置条件
-          </Button>
-        </div>
       </div>
       {error ? <p className="p-8 text-center text-sm text-destructive">{error}</p> : loading ? <p className="p-12 text-center text-sm text-muted-foreground">正在加载…</p> : !items.length ? (
         <div className="px-6 py-16 text-center">

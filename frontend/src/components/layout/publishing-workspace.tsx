@@ -460,6 +460,12 @@ const PLATFORM_HINT: Record<string, string> = {
 
 // 挂售可选平台；红布林暂不开放挂售（平台管理入口保留）
 const SELL_PLATFORM_CODES = ["wechat_mp", "fen95", "ebay"] as const
+const LIST_PLATFORM_OPTIONS = [
+  { value: "all", label: "全部平台" },
+  { value: "fen95", label: "95分" },
+  { value: "wechat_mp", label: "微信小程序" },
+  { value: "ebay", label: "eBay" },
+] as const
 
 function isSellPlatformCode(code: string): boolean {
   return (SELL_PLATFORM_CODES as readonly string[]).includes(code)
@@ -913,7 +919,6 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
   const [listQuery, setListQuery] = useState("")
   const [listAppliedQuery, setListAppliedQuery] = useState("")
   const [platformFilter, setPlatformFilter] = useState("all")
-  const [listPlatforms, setListPlatforms] = useState<{ code: string; name: string }[]>([])
   // eBay 美元定价折算汇率（1 USD = usdCnyRate CNY），由后端按 exchange_rates / 系统配置下发
   const [usdCnyRate, setUsdCnyRate] = useState<number | null>(null)
 
@@ -1054,7 +1059,6 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
         }
         const data = result.data as Listings
         setListings(data)
-        if (data.platforms) setListPlatforms(data.platforms)
         setError("")
       })
       .catch(() => {
@@ -2428,12 +2432,30 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
     })
   }
 
+  // 顶部「材质」「尺寸」与规格参数同名项同义：改一边时同步另一边，避免小程序顶部卡片与规格参数展示不一致
+  function updateWechatEditAttr(key: "material" | "size", value: string) {
+    const label = key === "material" ? "材质" : "尺寸"
+    setWechatEdit((current) => {
+      if (!current) return current
+      return {
+        ...current,
+        [key]: value,
+        specs: current.specs.map((item) => (item.label === label ? { ...item, value } : item)),
+      }
+    })
+  }
+
   function updateWechatEditSpecValue(label: string, value: string) {
-    setWechatEdit((current) =>
-      current
-        ? { ...current, specs: current.specs.map((item) => (item.label === label ? { ...item, value } : item)) }
-        : current,
-    )
+    setWechatEdit((current) => {
+      if (!current) return current
+      const next = {
+        ...current,
+        specs: current.specs.map((item) => (item.label === label ? { ...item, value } : item)),
+      }
+      if (label === "材质") next.material = value
+      if (label === "尺寸") next.size = value
+      return next
+    })
   }
 
   function addWechatEditCustomSpec() {
@@ -2695,10 +2717,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                     setPlatformFilter(value)
                     setListPage(1)
                   }}
-                  options={[
-                    { value: "all", label: "全部平台" },
-                    ...listPlatforms.map((platform) => ({ value: platform.code, label: platform.name })),
-                  ]}
+                  options={LIST_PLATFORM_OPTIONS}
                   highlight={platformFilter !== "all"}
                 />
               </div>
@@ -3888,11 +3907,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                         value={wechatEdit.material}
                         maxLength={128}
                         placeholder="如：小牛皮"
-                        onChange={(event) =>
-                          setWechatEdit((current) =>
-                            current ? { ...current, material: event.target.value } : current,
-                          )
-                        }
+                        onChange={(event) => updateWechatEditAttr("material", event.target.value)}
                       />
                     </div>
                     <div className="space-y-1.5">
@@ -3902,9 +3917,7 @@ export function PublishingWorkspace({ pathname }: { pathname: string }) {
                         value={wechatEdit.size}
                         maxLength={128}
                         placeholder="如：25cm"
-                        onChange={(event) =>
-                          setWechatEdit((current) => (current ? { ...current, size: event.target.value } : current))
-                        }
+                        onChange={(event) => updateWechatEditAttr("size", event.target.value)}
                       />
                     </div>
                     <div className="space-y-3 rounded-md border bg-background/60 p-3 sm:col-span-2">

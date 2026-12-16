@@ -8,7 +8,7 @@ from app.services.miniprogram_webhook import (
     resolve_event_type,
     verify_signature,
 )
-from app.services.order_sync import AFTERSALE_RANK, PAYMENT_RANK, advance_status
+from app.services.order_sync import AFTERSALE_RANK, PAYMENT_RANK, advance_status, order_shipping_address
 
 
 def _sign(secret: str, timestamp: str, body: bytes) -> str:
@@ -79,3 +79,16 @@ def test_advance_status_never_regresses():
     assert advance_status("refunded", "cancelled", PAYMENT_RANK) == "refunded"
     assert advance_status("completed", "none", AFTERSALE_RANK) == "completed"
     assert advance_status(None, "paid", PAYMENT_RANK) == "paid"
+
+
+def test_order_shipping_address_prefers_shipping_address_then_address():
+    # 95分 / eBay 直接用 shipping_address
+    assert order_shipping_address({"shipping_address": "上海市浦东新区世纪大道 1 号"}) == "上海市浦东新区世纪大道 1 号"
+    # 甄选商城小程序订单对象字段名为 address
+    assert (
+        order_shipping_address({"address": "湖北省 武汉市 江夏区 万科魅力之城"})
+        == "湖北省 武汉市 江夏区 万科魅力之城"
+    )
+    # shipping_address 为空白时回退 address
+    assert order_shipping_address({"shipping_address": "  ", "address": "北京市东城区"}) == "北京市东城区"
+    assert order_shipping_address({}) == ""

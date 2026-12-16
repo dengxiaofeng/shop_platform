@@ -2113,12 +2113,8 @@ export function ProcurementWorkspace() {
                     <th className="px-5 py-3 font-medium whitespace-nowrap">商品</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">商品类目</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">品牌</th>
-                    <th className="px-5 py-3 font-medium whitespace-nowrap">颜色</th>
-                    <th className="px-5 py-3 font-medium whitespace-nowrap">材质</th>
-                    <th className="px-5 py-3 font-medium whitespace-nowrap">成色</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">供应商</th>
                     <th className="px-5 py-3 text-right font-medium whitespace-nowrap">售价</th>
-                    <th className="px-5 py-3 font-medium whitespace-nowrap">规格</th>
                     <th className="px-5 py-3 text-right font-medium whitespace-nowrap">数量</th>
                     <th className="px-5 py-3 text-right font-medium whitespace-nowrap">采购金额</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">状态</th>
@@ -2157,15 +2153,11 @@ export function ProcurementWorkspace() {
                         </td>
                         <td className="px-5 py-3">{textCell(row.category_name)}</td>
                         <td className="px-5 py-3">{textCell(row.brand_name)}</td>
-                        <td className="px-5 py-3">{textCell(row.color)}</td>
-                        <td className="px-5 py-3">{textCell(row.material)}</td>
-                        <td className="px-5 py-3">{textCell(row.condition_grade)}</td>
                         <td className="px-5 py-3">
                           <span className="block">{row.supplier_name}</span>
                           {row.supplier_contact ? <span className="mt-1 block text-xs text-muted-foreground">{row.supplier_contact}</span> : null}
                         </td>
                         <td className="px-5 py-3 text-right tabular-nums">{row.sale_price ? money(row.sale_price, row.currency) : "—"}</td>
-                        <td className="px-5 py-3">{textCell(row.specification)}</td>
                         <td className="px-5 py-3 text-right tabular-nums">×{row.quantity}</td>
                         <td className="px-5 py-3 text-right">
                           <span className="block font-medium tabular-nums">{money(row.total_cost, row.currency)}</span>
@@ -2670,13 +2662,7 @@ export function ProcurementWorkspace() {
                       )
                     })}
                   </div>
-                  {fen95Attributes.length ? (
-                    fen95Warning ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null
-                  ) : (
-                    <p className={cn("text-xs leading-5", fen95Warning ? "text-amber-600" : "text-muted-foreground")}>
-                      {fen95Warning || "当前类目暂无 95 分属性"}
-                    </p>
-                  )}
+                  {fen95Warning ? <p className="text-xs leading-5 text-amber-600">{fen95Warning}</p> : null}
                 </div>
               ) : (
                 <div className="space-y-3 rounded-lg border bg-muted/20 p-3">

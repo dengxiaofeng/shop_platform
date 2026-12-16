@@ -195,7 +195,7 @@ export function TracesPanel() {
       </section>
 
       <section className="overflow-hidden rounded-xl border bg-card shadow-xs">
-        <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-6">
+        <div className="grid gap-3 border-b p-4 sm:grid-cols-2 lg:grid-cols-5">
           <FilterField label="时间范围">
             <FilterSelect
               label="时间范围"
@@ -240,11 +240,6 @@ export function TracesPanel() {
           <FilterField label="接口路径">
             <input aria-label="搜索路径" value={path} onChange={(event) => { setPath(event.target.value); setPage(1) }} placeholder="如 /orders 或 /settings" className={cn(toolbarFieldClass, "w-full px-3 font-mono")} />
           </FilterField>
-          <div className="flex items-end">
-            <Button type="button" variant="ghost" className="h-9 w-full" disabled={!filtered} onClick={() => { setMethod(""); setStatus("all"); setSource("all"); setPath(""); setPage(1) }}>
-              重置条件
-            </Button>
-          </div>
         </div>
 
         {error ? <p className="p-8 text-center text-sm text-destructive">{error}</p> : loading && !data ? (

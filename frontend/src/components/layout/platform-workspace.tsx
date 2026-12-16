@@ -926,7 +926,7 @@ export function PlatformWorkspace() {
                           {environmentLabel(account.environment, account.platform_code)}
                         </span>
                       ) : null}
-                      <span className="rounded-md border px-2 py-1">{account.status === "enabled" ? "已启用" : "未启用"}</span>
+                      {account.status !== "enabled" ? <span className="rounded-md border px-2 py-1">未启用</span> : null}
                       <span className={cn("rounded-md border px-2 py-1", health.className)}>
                         {health.label}
                       </span>

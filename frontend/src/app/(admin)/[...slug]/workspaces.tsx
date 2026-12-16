@@ -52,7 +52,7 @@ const registrations: WorkspaceRegistration[] = [
     render: (pathname) => <PublishingWorkspace key={pathname} pathname={pathname} />,
   },
   {
-    paths: ["/tasks", "/tasks/logs"],
+    paths: ["/tasks", "/tasks/logs", "/tasks/failed"],
     render: (pathname) => <TasksWorkspace key={pathname} pathname={pathname} />,
   },
   {

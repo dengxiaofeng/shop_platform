@@ -586,9 +586,15 @@ def build_wechat_mp_listing_payload(
         )
     if category_label:
         payload["categoryLabel"] = category_label[:128]
+    attrs = product.attributes if isinstance(product.attributes, dict) else {}
+    specs_raw = _wechat_mp_field_value(extra, "specs", default=attrs.get("wechat_mp_specs"))
+    spec_entries = _normalize_wechat_mp_specs(specs_raw)
+    spec_defaults = {entry["label"]: entry["value"] for entry in spec_entries}
     for target, value, keys, limit in (
-        ("material", product.material, ("material",), 128),
-        ("size", product.specification, ("size",), 128),
+        # 小程序详情页顶部卡片展示材质 / 尺寸：默认优先取规格参数里的中文值，
+        # 避免 AI 识别建档的英文商品资料（如 Leather / Medium）直接展示给买家
+        ("material", spec_defaults.get("材质") or product.material, ("material",), 128),
+        ("size", spec_defaults.get("尺寸") or product.specification, ("size",), 128),
         ("defects", product.defects, ("defects",), 1000),
     ):
         raw = _wechat_mp_field_value(extra, *keys, default=value)
@@ -596,7 +602,6 @@ def build_wechat_mp_listing_payload(
         if text:
             payload[target] = text[:limit]
 
-    attrs = product.attributes if isinstance(product.attributes, dict) else {}
     for target, keys, fallback in (
         ("accessories", ("accessories",), attrs.get("accessories")),
         ("careNote", ("careNote", "care_note"), attrs.get("care_note")),
@@ -605,8 +610,6 @@ def build_wechat_mp_listing_payload(
         text = str(raw or "").strip()
         if text:
             payload[target] = text[:1000]
-    specs_raw = _wechat_mp_field_value(extra, "specs", default=attrs.get("wechat_mp_specs"))
-    spec_entries = _normalize_wechat_mp_specs(specs_raw)
     if spec_entries:
         payload["specs"] = spec_entries
     auth_raw = _wechat_mp_field_value(extra, "authenticated", default=attrs.get("authenticated"))
@@ -723,15 +726,22 @@ def _wechat_mp_listing_fields(
         score = _wechat_mp_condition(product, attrs.get("wechat_mp_condition"))
         condition = _format_wechat_mp_condition(score) if score is not None else ""
 
+    specs_raw = _pick("specs") if _has("specs") else attrs.get("wechat_mp_specs")
+    specs = _normalize_wechat_mp_specs(specs_raw)
+    spec_defaults = {entry["label"]: entry["value"] for entry in specs}
     material = (
         _first_wechat_mp_text(_pick("material"))
         if _has("material")
-        else _first_wechat_mp_text(product.material if product is not None else "")
+        else _first_wechat_mp_text(
+            spec_defaults.get("材质"), product.material if product is not None else ""
+        )
     )
     size = (
         _first_wechat_mp_text(_pick("size"))
         if _has("size")
-        else _first_wechat_mp_text(product.specification if product is not None else "")
+        else _first_wechat_mp_text(
+            spec_defaults.get("尺寸"), product.specification if product is not None else ""
+        )
     )
     defects = (
         _first_wechat_mp_text(_pick("defects"))
@@ -768,8 +778,6 @@ def _wechat_mp_listing_fields(
         if _has("category_name", "categoryLabel", "categoryName")
         else _first_wechat_mp_text(attrs.get("wechat_mp_category_name"))
     )
-    specs_raw = _pick("specs") if _has("specs") else attrs.get("wechat_mp_specs")
-    specs = _normalize_wechat_mp_specs(specs_raw)
     auth_raw = _pick("authenticated") if _has("authenticated") else attrs.get("authenticated")
     authenticated = auth_raw if isinstance(auth_raw, bool) else None
 
